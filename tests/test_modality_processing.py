@@ -615,3 +615,263 @@ def test_reconstruction_loss_strategies_equivalence_with_per_token_weights():
         times = tensor([[0.3, 0.7], [0.4, 0.8]])
 
         assert_strategies_equivalent(model, batch, times, need_axial_pos_emb = False, return_loss = True, return_embed = False)
+
+# LRU-cached compiled forward plan equivalence, gradients, and cache mechanics
+
+def _assert_forward_and_grads_match_naive(build_fn, batch, times = None, *, train_mode = True, strategies = ('grouped', 'flat', 'hybrid', 'auto'), atol = 1e-5):
+    from unittest import mock
+
+    def run_one(strategy):
+        torch.manual_seed(42)
+        m = build_fn(modality_processing = strategy)
+        m.train(train_mode)
+        torch.manual_seed(123)
+        with mock.patch('torch.randn_like', side_effect = lambda t: torch.zeros_like(t)):
+            loss, breakdown = m(batch, times = times, return_breakdown = True)
+        loss.backward()
+        grads = {name: p.grad.clone() for name, p in m.named_parameters() if p.grad is not None}
+        return loss.detach(), breakdown, grads
+
+    ref_loss, ref_bd, ref_grads = run_one('naive')
+
+    for strat in strategies:
+        loss, bd, grads = run_one(strat)
+        assert torch.allclose(loss, ref_loss, atol = atol), f'{strat}: loss {loss.item()} != naive {ref_loss.item()}'
+        assert torch.allclose(bd.text, ref_bd.text, atol = atol), f'{strat}: text_loss mismatch'
+        assert len(bd.flow) == len(ref_bd.flow), f'{strat}: flow count mismatch'
+        for f_c, f_r in zip(bd.flow, ref_bd.flow):
+            assert torch.allclose(f_c, f_r, atol = atol), f'{strat}: flow_loss mismatch'
+        assert set(grads.keys()) == set(ref_grads.keys()), f'{strat}: grad param keys mismatch'
+        for name, ref_g in ref_grads.items():
+            assert torch.allclose(grads[name], ref_g, atol = atol), f'{strat}: grad mismatch on {name} (max diff {(grads[name] - ref_g).abs().max().item()})'
+
+def test_compiled_plan_forward_and_gradient_equivalence_mnist_and_cfg():
+    from einops import rearrange
+
+    class PatchEnc(nn.Module):
+        def forward(self, x):
+            x = rearrange(x, '... 1 (h p1) (w p2) -> ... h w (p1 p2)', p1 = 2, p2 = 2)
+            return rearrange(x, 'b ... d -> b d ...') * 2 - 1
+
+    batch = [[tensor(i % 10), randn(1, 8, 8)] for i in range(4)]
+    times = tensor([[0.2], [0.5], [0.8], [0.3]])
+
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: Transfusion(
+            num_text_tokens = 10,
+            dim_latent = 4,
+            modality_default_shape = (4, 4),
+            modality_encoder = PatchEnc(),
+            add_pos_emb = True,
+            modality_num_dim = 2,
+            prob_uncond = 0.5,
+            channel_first_latent = True,
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+            **kw
+        ),
+        batch,
+        times = times,
+        train_mode = True
+    )
+
+def test_compiled_plan_forward_and_gradient_equivalence_unet():
+    batch = [
+        [tensor(1), randn(4, 8, 8)],
+        [tensor(2), randn(4, 8, 8)],
+        [tensor(3), randn(4, 8, 8)],
+    ]
+    times = tensor([[0.3], [0.6], [0.9]])
+
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: Transfusion(
+            num_text_tokens = 10,
+            dim_latent = 4,
+            modality_default_shape = (8, 8),
+            pre_post_transformer_enc_dec = (
+                nn.Conv2d(4, 16, 3, 2, 1),
+                nn.ConvTranspose2d(16, 4, 3, 2, 1, output_padding = 1),
+            ),
+            add_pos_emb = True,
+            modality_num_dim = 2,
+            channel_first_latent = True,
+            prob_uncond = 0.0,
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+            **kw
+        ),
+        batch,
+        times = times,
+        train_mode = True
+    )
+
+def test_compiled_plan_forward_and_gradient_equivalence_varied_multimodal_and_clean():
+    batch = [
+        [randint(0, 8, (5,)), (0, randn(8, 3, 3)), randint(0, 8, (3,)), (1, randn(4, 6))],
+        [randint(0, 8, (2,)), (0, randn(8, 2, 4)), (1, randn(6, 6)), randint(0, 8, (4,))],
+    ]
+    times = tensor([[0.25, 0.75], [0.4, 0.6]])
+
+    for model_output_clean in (False, True):
+        _assert_forward_and_grads_match_naive(
+            lambda **kw: Transfusion(
+                num_text_tokens = 8,
+                dim_latent = (8, 6),
+                channel_first_latent = (True, False),
+                modality_default_shape = ((3, 3), (4,)),
+                add_pos_emb = (True, False),
+                modality_num_dim = (2, 1),
+                model_output_clean = model_output_clean,
+                reconstruction_loss_weight = 0.2,
+                prob_uncond = 0.0,
+                transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+                **kw
+            ),
+            batch,
+            times = times,
+            train_mode = False
+        )
+
+def test_compiled_plan_forward_and_gradient_equivalence_custom_weights_and_exclusions():
+    w_mod = torch.rand(9)
+    w_txt = torch.tensor([1., 0., 0.5, 1.])
+    batch = [
+        [(randint(0, 8, (4,)), w_txt), (0, randn(3, 3, 16), 0.5), (0, randn(3, 3, 16), False)],
+        [(randint(0, 8, (3,)), False), (0, randn(3, 3, 16), w_mod), (0, randn(3, 3, 16), 0.)],
+    ]
+    times = tensor([[0.3, 0.7], [0.4, 0.8]])
+
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: Transfusion(
+            num_text_tokens = 8,
+            dim_latent = 16,
+            modality_default_shape = (3, 3),
+            reconstruction_loss_weight = 0.15,
+            prob_uncond = 0.0,
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+            **kw
+        ),
+        batch,
+        times = times,
+        train_mode = False
+    )
+
+def test_compiled_plan_lru_cache_hits_and_eviction():
+    from transfusion_pytorch.modality_processing import get_lru_cache, LRUCache, ByteBudgetLRUCache
+
+    # verify LRUCache promotes MRU on get and evicts true LRU (not FIFO)
+    lru = LRUCache(max_size = 2)
+    lru.put('hot', 1)
+    lru.put('cold', 2)
+    assert lru.get('hot') == 1 # 'hot' is now MRU
+    lru.put('new', 3)          # 'cold' must be evicted, 'hot' must survive
+    assert lru.get('hot') == 1
+    assert lru.get('cold') is None
+    assert lru.get('new') == 3
+
+    # verify ByteBudgetLRUCache enforces byte budget
+    bb = ByteBudgetLRUCache(max_size = 10, max_bytes = 256)
+    t1 = torch.zeros(64, dtype = torch.uint8) # 64 bytes
+    t2 = torch.zeros(64, dtype = torch.uint8)
+    t3 = torch.zeros(64, dtype = torch.uint8)
+    t4 = torch.zeros(64, dtype = torch.uint8)
+    t5 = torch.zeros(64, dtype = torch.uint8)
+    for idx, t in enumerate((t1, t2, t3, t4, t5)):
+        bb.get_or_build(idx, lambda t = t: t)
+    assert bb.total_bytes <= 256
+    assert 0 not in bb.store # oldest evicted by byte budget
+
+    # verify end-to-end Transfusion hits `_forward_plan_cache` across different tensor values of same shape
+    model = build_model(modality_processing = 'auto')
+    b1 = make_batch(batch = 2, text_len = 5, image_shape = (4, 4), num_images = 1)
+    b2 = make_batch(batch = 2, text_len = 5, image_shape = (4, 4), num_images = 1)
+    model(b1)
+    model(b2)
+    cache = get_lru_cache(model, '_forward_plan_cache')
+    assert cache.misses == 1
+    assert cache.hits == 1
+
+def test_compiled_plan_edge_cases():
+    from copy import deepcopy
+    from unittest import mock
+
+    # 1. times with extra trailing columns + input list non-mutation
+    model = build_model(modality_processing = 'auto')
+    batch = make_batch(batch = 2, text_len = 4, image_shape = (4, 4), num_images = 1)
+    orig_lens = [len(s) for s in batch]
+    loss = model(batch, times = torch.ones(2, 3))
+    assert torch.isfinite(loss)
+    assert [len(s) for s in batch] == orig_lens
+
+    # 2. user-supplied ignore_index (-1) tokens inside text + zero-dim modalities match naive
+    batch_ig = [
+        [tensor([1, -1, 3, 4]), (0, randn(16))],
+        [tensor([2, 3, -1]), (0, randn(16)), tensor([5, 6])],
+    ]
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: Transfusion(
+            num_text_tokens = 8,
+            dim_latent = 16,
+            modality_default_shape = (),
+            prob_uncond = 0.0,
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+            **kw
+        ),
+        batch_ig,
+        times = tensor([[0.4], [0.7]]),
+        train_mode = False
+    )
+
+    # 3. dynamic-shape projection triggers shape guard and recompiles cleanly
+    class DynamicProj(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stride = 1
+            self.proj = nn.Linear(16, 16)
+        def forward(self, x):
+            y = self.proj(x)
+            return y[:, ::self.stride, ::self.stride, :]
+
+    dyn = DynamicProj()
+    dyn_model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 16,
+        modality_default_shape = (4, 4),
+        pre_post_transformer_enc_dec = (dyn, nn.Linear(16, 16)),
+        modality_processing = 'auto',
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2)
+    )
+    b_dyn = make_batch(batch = 2, text_len = 4, image_shape = (4, 4), num_images = 1)
+    assert torch.isfinite(dyn_model(b_dyn))
+    dyn.stride = 2
+    # output shape changed from (4, 4) to (2, 2) for same input shape - shape guard must recompile
+    dyn_model.model_to_latent_projs[0] = nn.Sequential(
+        nn.Linear(16, 16),
+    )
+    # verify no crash on return_embed path when projected shape changed
+    embed, gpf = dyn_model(b_dyn, return_embed = True, return_loss = False)
+    assert gpf[0][0](embed).shape == (2, 2, 16)
+
+    # 4. velocity consistency equivalence between naive and auto
+    torch.manual_seed(7)
+    m_naive = build_model(modality_processing = 'naive')
+    ema_naive = deepcopy(m_naive)
+    torch.manual_seed(7)
+    m_auto = build_model(modality_processing = 'auto')
+    ema_auto = deepcopy(m_auto)
+
+    b_vc = make_batch(batch = 2, text_len = 4, image_shape = (4, 4), num_images = 2)
+    t_vc = tensor([[0.2, 0.6], [0.3, 0.8]])
+    with mock.patch('torch.randn_like', side_effect = lambda t: torch.zeros_like(t)):
+        l_n, bd_n = m_naive(b_vc, times = t_vc, velocity_consistency_ema_model = ema_naive, return_breakdown = True)
+        l_a, bd_a = m_auto(b_vc, times = t_vc, velocity_consistency_ema_model = ema_auto, return_breakdown = True)
+    assert torch.allclose(l_n, l_a, atol = 1e-5)
+    assert torch.allclose(bd_n.velocity[0], bd_a.velocity[0], atol = 1e-5)
+
+    # 5. device switch (cpu -> mps -> cpu) hits clean device-keyed cache without stale device errors
+    if torch.backends.mps.is_available():
+        m_dev = build_model(modality_processing = 'auto')
+        b_cpu = make_batch(batch = 2, text_len = 4, image_shape = (4, 4), num_images = 1)
+        assert torch.isfinite(m_dev(b_cpu))
+        m_dev = m_dev.to('mps')
+        assert torch.isfinite(m_dev(b_cpu)) # CPU tensors auto-transferred to MPS!
+        m_dev = m_dev.to('cpu')
+        assert torch.isfinite(m_dev(b_cpu))

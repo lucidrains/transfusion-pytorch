@@ -67,7 +67,9 @@ from .modality_processing import (
     evaluate_modality_pos_emb,
     get_cached_meta_tokens,
     DEFAULT_PROCESSING_STRATEGY,
-    get_processing_strategy
+    get_processing_strategy,
+    get_lru_cache,
+    run_compiled_forward_prep
 )
 
 # tensor typing
@@ -204,14 +206,18 @@ def default_modality_length_to_time_fn(num_modalities: Int['b']) -> Float['b m']
     if total_modalities == 0:
         return torch.empty((batch, 0), device = device, dtype = torch.float)
 
-    rand_num_modalities = torch.floor(torch.rand_like(num_modalities.float()) * num_modalities)
+    if total_modalities == 1:
+        return torch.rand((batch, 1), device = device)
+
+    num_modalities_float = num_modalities.float()
+    rand_num_modalities = torch.floor(torch.rand_like(num_modalities_float) * num_modalities)
     seq = torch.arange(total_modalities, device = device)
 
-    prev_decoded_modality = einx.less('m, b -> b m', seq, rand_num_modalities)
-    curr_modality_rand_time = torch.rand_like(num_modalities.float())
+    prev_decoded_modality = seq.unsqueeze(0) < rand_num_modalities.unsqueeze(1)
+    curr_modality_rand_time = torch.rand_like(num_modalities_float)
 
     # in paper, they fix previous decoded modalities to 500 / 1000 steps for discrete ddpm, here using flow matching with times 0 - 1 so corresponds to 0.5
-    return einx.where('b m, , b -> b m', prev_decoded_modality, 0.5, curr_modality_rand_time)
+    return torch.where(prev_decoded_modality, 0.5, curr_modality_rand_time.unsqueeze(1))
 
 # pretty print
 
@@ -1198,6 +1204,7 @@ class Transformer(Module):
         x,
         times: Scalar | Float['b'] | Float['b n'] | None = None,
         attn_mask: Bool['b i j'] | None = None,
+        block_mask = None,
         modality_positions: RawModalityPositions | Int['b m 3'] | None = None,
         excluded_spans: Int['b m 2'] | None = None,
         is_any_modality: bool | Bool['b n'] | None = None,
@@ -1217,6 +1224,7 @@ class Transformer(Module):
         should_use_flex_attn = input_is_cuda and needs_masking and self.use_flex_attn
 
         assert not (exists(attn_mask) and exists(modality_positions))
+        assert not (exists(block_mask) and exists(modality_positions))
 
         # handle time
 
@@ -1255,6 +1263,9 @@ class Transformer(Module):
 
         if exists(attn_mask):
             attn_mask_kwargs.update(attn_mask = attn_mask)
+
+        if exists(block_mask):
+            attn_mask_kwargs.update(block_mask = block_mask)
 
         if not exists(is_any_modality) and exists(modality_positions):
             num_modalities = modality_positions[..., 0].amax().item() + 1
@@ -1638,15 +1649,23 @@ class Transfusion(Module):
 
     @property
     def device(self):
-        return next(self.parameters()).device
+        return self.zero.device
 
-    @cache
     def get_modality_info(
         self,
         modality_type: int | None = None
     ) -> ModalityInfo:
 
         modality_type = default(modality_type, 0)
+
+        cache = getattr(self, '_modality_info_cache', None)
+        if cache is None:
+            cache = [None] * self.num_modalities
+            self._modality_info_cache = cache
+
+        info = cache[modality_type]
+        if info is not None:
+            return info
 
         modality_encoder = self.modality_encoder[modality_type]
         modality_decoder = self.modality_decoder[modality_type]
@@ -1668,7 +1687,7 @@ class Transfusion(Module):
 
         channel_first_latent = self.channel_first_latent[modality_type]
 
-        return ModalityInfo(
+        info = ModalityInfo(
             encoder = modality_encoder,
             decoder = modality_decoder,
             latent_to_model = latent_to_model,
@@ -1684,6 +1703,8 @@ class Transfusion(Module):
             channel_first_latent = channel_first_latent,
             modality_type = modality_type
         )
+        cache[modality_type] = info
+        return info
 
     def get_all_modality_info(self) -> list[ModalityInfo]:
         return [self.get_modality_info(i) for i in range(self.num_modalities)]
@@ -3114,194 +3135,231 @@ class Transfusion(Module):
 
         batch = len(modalities)
         device = self.device
-        tensor_ = partial(tensor, device = device)
-
-        # save a copy for ema model for velocity matching, before sos / eos and cfg are added
-
-        velocity_modalities = modalities
-
-        if need_velocity_matching and isinstance(velocity_modalities, list):
-            velocity_modalities = [modality.copy() for modality in velocity_modalities]
-
-        # defensively shallow copy out inner lists to prevent in-place mutation of user input
-        if isinstance(modalities, list):
-            modalities = [list(batch) if isinstance(batch, list) else batch for batch in modalities]
-
-        # add "sentence" start and end tokens when training
-
-        if return_loss or need_velocity_matching:
-            if isinstance(modalities, list):
-                for i, modality in enumerate(modalities):
-                    modalities[i] = [
-                        tensor_([self.sos_id]),
-                        *modality,
-                        tensor_([self.eos_id])
-                    ]
-
-        # classifier free guidance
-
         prob_uncond = default(prob_uncond, self.prob_uncond)
-
-        if self.training and prob_uncond > 0 and isinstance(modalities, list):
-            rand_mask = torch.rand(len(modalities), device = self.device) < prob_uncond
-
-            modalities = [
-                [null_text_tokens(item, self.null_text_id) for item in sample] if is_uncond else sample
-                for sample, is_uncond in zip(modalities, rand_mask)
-            ]
-
-        # need axial pos emb
-
         need_axial_pos_emb = any(self.add_pos_emb)
+        use_compiled = self.modality_processing != 'naive' and isinstance(modalities, list)
 
-        # standardize modalities to be tuple - type 0 modality is implicit if not given
-        # also store modality lengths for determining noising times
+        prep = plan = None
+        attn_mask = block_mask = None
 
-        num_modalities = []
+        if use_compiled:
+            velocity_modalities = modalities
 
-        for batch_modalities in modalities:
-            batch_num_modalities = 0
+            prep = run_compiled_forward_prep(
+                modalities,
+                times,
+                num_modalities_to_times_fn,
+                self,
+                device,
+                strategy = self.modality_processing,
+                prepend_sos_eos = return_loss or need_velocity_matching,
+                return_loss = return_loss,
+                return_embed = return_embed,
+                need_axial_pos_emb = need_axial_pos_emb,
+                run_encoders = not is_decoding,
+                prob_uncond = prob_uncond,
+                need_velocity_matching = need_velocity_matching,
+                velocity_consistency_delta_time = velocity_consistency_delta_time
+            )
 
-            for ind, modality in enumerate(batch_modalities):
-                parsed = parse_modality_item(modality)
+            plan = prep.plan
+            tokens = prep.tokens
+            times = prep.times
+            orig_times = prep.orig_times
+            times_cond = prep.times_cond
+            is_any_modality = plan.is_any_modality
+            excluded_spans = prep.excluded_spans
+            total_tokens = plan.total_tokens
+            modality_positions = None
+        else:
+            tensor_ = partial(tensor, device = device)
 
-                if parsed.kind != 'modality':
-                    continue
+            # save a copy for ema model for velocity matching, before sos / eos and cfg are added
 
-                # standardize bare float tensors to a type 0 modality tuple
+            velocity_modalities = modalities
 
-                if not isinstance(modality, tuple):
-                    modality = (parsed.modality_type, parsed.tensor)
-                    batch_modalities[ind] = modality
+            if need_velocity_matching and isinstance(velocity_modalities, list):
+                velocity_modalities = [modality.copy() for modality in velocity_modalities]
 
-                batch_num_modalities += 1
+            # defensively shallow copy out inner lists to prevent in-place mutation of user input
+            if isinstance(modalities, list):
+                modalities = [list(batch) if isinstance(batch, list) else batch for batch in modalities]
 
-            num_modalities.append(batch_num_modalities)
+            # add "sentence" start and end tokens when training
 
-        num_modalities = tensor_(num_modalities)
+            if return_loss or need_velocity_matching:
+                if isinstance(modalities, list):
+                    for i, modality in enumerate(modalities):
+                        modalities[i] = [
+                            tensor_([self.sos_id]),
+                            *modality,
+                            tensor_([self.eos_id])
+                        ]
 
-        # determine the times
+            # classifier free guidance
 
-        if not exists(times):
-            if is_empty(num_modalities) or num_modalities.amax().item() == 0:
-                times = torch.empty((batch, 0), device = device, dtype = torch.float)
-            else:
-                num_modalities_to_times_fn = default(num_modalities_to_times_fn, default_modality_length_to_time_fn)
+            if self.training and prob_uncond > 0 and isinstance(modalities, list):
+                rand_mask = torch.rand(len(modalities), device = device) < prob_uncond
 
-                if exists(num_modalities_to_times_fn):
-                    times = num_modalities_to_times_fn(num_modalities)
+                modalities = [
+                    [null_text_tokens(item, self.null_text_id) for item in sample] if is_uncond else sample
+                    for sample, is_uncond in zip(modalities, rand_mask)
+                ]
 
-        # if needs velocity matching, make sure times are in the range of 0 - (1. - <velocity consistency delta time>)
+            # standardize modalities to be tuple - type 0 modality is implicit if not given
+            # also store modality lengths for determining noising times
 
-        if need_velocity_matching:
-            orig_times = times.clone()
-            times = times * (1. - velocity_consistency_delta_time)
+            num_modalities = []
 
-        # process list of text and modalities interspersed with one another
+            for batch_modalities in modalities:
+                batch_num_modalities = 0
 
-        modalities = tree_map_tensor_to_device(modalities, device)
+                for ind, modality in enumerate(batch_modalities):
+                    parsed = parse_modality_item(modality)
 
-        # for all modalities, batch process same shaped modalities of the same type
+                    if parsed.kind != 'modality':
+                        continue
 
-        if not is_decoding:
-            for mod in self.get_all_modality_info():
-                encode_fn = default(mod.encoder, nn.Identity())
+                    # standardize bare float tensors to a type 0 modality tuple
 
-                with torch.no_grad():
-                    encode_fn.eval()
-                    modalities = apply_fn_modality_type(encode_fn, modalities, modality_type = mod.modality_type)
+                    if not isinstance(modality, tuple):
+                        modality = (parsed.modality_type, parsed.tensor)
+                        batch_modalities[ind] = modality
 
-        # process the whole batch of interspersed text + modalities in batched ops
-        # (strategy chosen via `modality_processing`, see `PROCESSING_STRATEGIES`)
+                    batch_num_modalities += 1
 
-        process_modality_batch_fn = get_processing_strategy(self.modality_processing)
+                num_modalities.append(batch_num_modalities)
 
-        (
-            text,
-            modality_tokens,
-            modality_positions,
-            modality_pos_emb,
-            flows,
-            get_pred_flows,
-            get_recon_losses,
-            pos_emb_max_axial_dims,
-            total_tokens,
-            loss_weights,
-            excluded_spans,
-            flow_weights
-        ) = process_modality_batch_fn(
-            modalities,
-            times,
-            self,
-            need_axial_pos_emb = need_axial_pos_emb,
-            return_loss = return_loss,
-            return_embed = return_embed
-        )
+            num_modalities = tensor_(num_modalities)
 
-        # handle modality positional embedding - lazy evaluation from factorized positional embedding of maximum axial dims
+            # determine the times
 
-        if need_axial_pos_emb:
-            modality_pos_emb = evaluate_modality_pos_emb(modality_pos_emb, pos_emb_max_axial_dims, self, self.dim, device)
+            if not exists(times):
+                if is_empty(num_modalities) or num_modalities.amax().item() == 0:
+                    times = torch.empty((batch, 0), device = device, dtype = torch.float)
+                else:
+                    num_modalities_to_times_fn = default(num_modalities_to_times_fn, default_modality_length_to_time_fn)
 
-        # handle training mode and removal of last token
+                    if exists(num_modalities_to_times_fn):
+                        times = num_modalities_to_times_fn(num_modalities)
 
-        if return_loss:
-            modality_tokens = modality_tokens[:, :-1]
+            # if needs velocity matching, make sure times are in the range of 0 - (1. - <velocity consistency delta time>)
+
+            if need_velocity_matching:
+                orig_times = times.clone()
+                times = times * (1. - velocity_consistency_delta_time)
+
+            # process list of text and modalities interspersed with one another
+
+            modalities = tree_map_tensor_to_device(modalities, device)
+
+            # for all modalities, batch process same shaped modalities of the same type
+
+            if not is_decoding:
+                for mod in self.get_all_modality_info():
+                    encode_fn = default(mod.encoder, nn.Identity())
+
+                    with torch.no_grad():
+                        encode_fn.eval()
+                        modalities = apply_fn_modality_type(encode_fn, modalities, modality_type = mod.modality_type)
+
+            # process the whole batch of interspersed text + modalities in batched ops
+            # (strategy chosen via `modality_processing`, see `PROCESSING_STRATEGIES`)
+
+            process_modality_batch_fn = get_processing_strategy(self.modality_processing)
+
+            (
+                text,
+                modality_tokens,
+                modality_positions,
+                modality_pos_emb,
+                flows,
+                get_pred_flows,
+                get_recon_losses,
+                pos_emb_max_axial_dims,
+                total_tokens,
+                loss_weights,
+                excluded_spans,
+                flow_weights
+            ) = process_modality_batch_fn(
+                modalities,
+                times,
+                self,
+                need_axial_pos_emb = need_axial_pos_emb,
+                return_loss = return_loss,
+                return_embed = return_embed
+            )
+
+            # handle modality positional embedding - lazy evaluation from factorized positional embedding of maximum axial dims
 
             if need_axial_pos_emb:
-                modality_pos_emb = modality_pos_emb[:, :-1]
+                modality_pos_emb = evaluate_modality_pos_emb(modality_pos_emb, pos_emb_max_axial_dims, self, self.dim, device)
 
-        # if returning loss, split text for next token prediction
+            # handle training mode and removal of last token
 
-        if return_loss:
-            text, text_labels = text[:, :-1], text[:, 1:]
+            if return_loss:
+                modality_tokens = modality_tokens[:, :-1]
 
-            if exists(loss_weights):
-                # align the weights with the labels: labels[i] is the token at buffer position i + 1
+                if need_axial_pos_emb:
+                    modality_pos_emb = modality_pos_emb[:, :-1]
 
-                text_weights = loss_weights[:, 1:]
-            else:
-                text_weights = None
+            # if returning loss, split text for next token prediction
 
-        # derive is_modality mask for flow on the right tokens + flow loss
+            if return_loss:
+                text, text_labels = text[:, :-1], text[:, 1:]
 
-        batch, seq_len, device = *text.shape, text.device
+                if exists(loss_weights):
+                    # align the weights with the labels: labels[i] is the token at buffer position i + 1
 
-        assert len(modality_positions) == batch
+                    text_weights = loss_weights[:, 1:]
+                else:
+                    text_weights = None
 
-        if isinstance(modality_positions, list):
-            modality_positions = modality_positions_to_tensor(modality_positions, device = device)
+            # derive is_modality mask for flow on the right tokens + flow loss
 
-        if modality_positions.shape[-1] == 2: # Int['b m 2'] -> Int['b m 3'] if type is not given (one modality)
-            modality_positions = pad_left_at_dim(modality_positions, 1, dim = -1)
+            batch, seq_len, device = *text.shape, text.device
 
-        # for now use dummy padding modality position info if empty (all zeros)
+            assert len(modality_positions) == batch
 
-        if modality_positions.numel() == 0:
-            modality_positions = pad_right_at_dim(modality_positions, 1, dim = -2)
+            if isinstance(modality_positions, list):
+                modality_positions = modality_positions_to_tensor(modality_positions, device = device)
 
-        # sort the modalities tensor and sanitize, readying for noising of modalities
+            if modality_positions.shape[-1] == 2: # Int['b m 2'] -> Int['b m 3'] if type is not given (one modality)
+                modality_positions = pad_left_at_dim(modality_positions, 1, dim = -1)
 
-        modality_positions, sorted_indices = order_modality_positions_by_seq_offset(modality_positions)
+            # for now use dummy padding modality position info if empty (all zeros)
 
-        is_modalities = modality_positions_to_is_modality_mask(seq_len, modality_positions, num_modalities = self.num_modalities, device = device)
+            if modality_positions.numel() == 0:
+                modality_positions = pad_right_at_dim(modality_positions, 1, dim = -2)
 
-        is_any_modality = reduce(is_modalities, 'b t m n -> b n', 'any')
+            # sort the modalities tensor and sanitize, readying for noising of modalities
 
-        # embed text
+            modality_positions, sorted_indices = order_modality_positions_by_seq_offset(modality_positions)
 
-        text = text.masked_fill(text == -1, 0)
+            is_modalities = modality_positions_to_is_modality_mask(seq_len, modality_positions, num_modalities = self.num_modalities, device = device)
 
-        text_tokens = self.text_embed(text)
+            is_any_modality = reduce(is_modalities, 'b t m n -> b n', 'any')
 
-        # maybe add the axial positional embedding
+            # embed text
 
-        if need_axial_pos_emb:
-            modality_tokens = modality_tokens + modality_pos_emb
+            text = text.masked_fill(text == -1, 0)
 
-        # intersperse the modalities with the text for the joint transformer + flow system
+            text_tokens = self.text_embed(text)
 
-        tokens = einx.where('b n, b n d, b n d', is_any_modality, modality_tokens, text_tokens)
+            # maybe add the axial positional embedding
+
+            if need_axial_pos_emb:
+                modality_tokens = modality_tokens + modality_pos_emb
+
+            # intersperse the modalities with the text for the joint transformer + flow system
+
+            tokens = einx.where('b n, b n d, b n d', is_any_modality, modality_tokens, text_tokens)
+
+            # times
+
+            times_per_token = einsum(is_modalities.float(), times, 'b t m n, b m -> b t n')
+
+            times_cond = reduce(times_per_token, 'b t n -> b n', 'sum')
 
         # take care of cache
 
@@ -3314,6 +3372,8 @@ class Transfusion(Module):
 
             if decoding_text_or_modality == 'text':
                 decode_length = 1
+            elif use_compiled and plan.last_modality_proj_length > 0:
+                decode_length = plan.last_modality_proj_length
 
             is_any_modality_when_decoding = decoding_text_or_modality == 'modality'
             modality_positions = None
@@ -3325,7 +3385,7 @@ class Transfusion(Module):
 
             is_any_modality_when_decoding = is_any_modality
 
-        # derive rotary positions
+        # derive rotary positions & cached attention mask
 
         if exists(raw_cache):
             if is_any_modality_when_decoding:
@@ -3336,20 +3396,37 @@ class Transfusion(Module):
             else:
                 rotary_positions = torch.arange(tokens_seen, tokens_seen + decode_length, device = device)
                 next_tokens_seen = tokens_seen + decode_length
+
+            rotary_emb = self.rotary_emb(rotary_positions)
+            if rotary_emb.ndim == 3:
+                rotary_emb = rotary_emb.unsqueeze(1)
+        elif use_compiled:
+            rotary_emb = plan.get_rotary_emb(self.rotary_emb, tokens_seen)
+            next_tokens_seen = plan.max_rotary_pos_plus_one + tokens_seen
+
+            if tokens.is_cuda and self.transformer.use_flex_attn:
+                bm_key = (plan.attn_mask_base_key, prep.excluded_key)
+                block_mask = get_lru_cache(self, '_block_mask_cache', max_size = 32).get_or_build(
+                    bm_key,
+                    lambda: create_block_mask(
+                        transfusion_attn_mask(plan.modality_positions_tensor, excluded_spans = excluded_spans),
+                        B = plan.batch,
+                        H = None,
+                        Q_LEN = plan.seq_len,
+                        KV_LEN = plan.seq_len,
+                        _compile = True,
+                        device = device
+                    )
+                )
+            else:
+                attn_mask = plan.get_attn_mask(self, excluded_spans, prep.excluded_key)
         else:
             rotary_positions = derive_rotary_positions_from_modality_positions(seq_len, modality_positions) + tokens_seen
             next_tokens_seen = (rotary_positions[..., -1].max() + 1).item()
 
-        rotary_emb = self.rotary_emb(rotary_positions)
-
-        if rotary_emb.ndim == 3:
-            rotary_emb = rearrange(rotary_emb, 'b n d -> b 1 n d')
-
-        # times
-
-        times_per_token = einsum(is_modalities.float(), times, 'b t m n, b m -> b t n')
-
-        times_cond = reduce(times_per_token, 'b t n -> b n', 'sum')
+            rotary_emb = self.rotary_emb(rotary_positions)
+            if rotary_emb.ndim == 3:
+                rotary_emb = rearrange(rotary_emb, 'b n d -> b 1 n d')
 
         # attention
         # during decoding all tokens are of one kind (text or modality); when training, the
@@ -3361,8 +3438,10 @@ class Transfusion(Module):
             tokens,
             times = times_cond,
             rotary_emb = rotary_emb,
+            attn_mask = attn_mask,
+            block_mask = block_mask,
             modality_positions = modality_positions,
-            excluded_spans = excluded_spans,
+            excluded_spans = None if use_compiled else excluded_spans,
             is_any_modality = is_any_modality,
             cache = raw_cache,
             decode_length = decode_length,
@@ -3394,110 +3473,137 @@ class Transfusion(Module):
         # early return for embedding for decoding modality
 
         if return_embed:
+            if use_compiled:
+                get_pred_flows = plan.pred_flow_closures(prep, self)
             return maybe_pack_aux((embed, get_pred_flows))
 
-        # text unembedding
-
-        text_logits = self.to_text_logits(embed)
+        # early return for text logits without loss
 
         if not return_loss:
-            return maybe_pack_aux(text_logits)
+            return maybe_pack_aux(self.to_text_logits(embed))
 
-        # flow loss
+        # compute text and flow losses
 
-        pred_flows = []
-        recon_losses = []
+        if use_compiled:
+            need_pred_flows = return_only_pred_flows or need_velocity_matching
 
-        for modality_id in range(self.num_modalities):
-            mod = self.get_modality_info(modality_id)
+            flow_losses, pred_flows, recon_losses, weight_specs = plan.flow_losses(
+                embed,
+                prep,
+                self,
+                need_pred_flows = need_pred_flows,
+                has_recon_loss = self.has_recon_loss
+            )
 
-            modality_get_pred_flows = get_pred_flows[modality_id]
-            modality_get_recon_losses = get_recon_losses[modality_id]
+            if return_only_pred_flows:
+                return pred_flows
 
-            modality_pred_flows = []
-            modality_recon_losses = []
+            text_loss = plan.text_loss(embed, prep, self)
+            modality_loss_weights = plan.modality_loss_weights
 
-            for get_pred_flow, get_recon_loss in zip(modality_get_pred_flows, modality_get_recon_losses):
+            modality_weight_vectors = {
+                m_id: flow_weight_vector([w for w, _ in specs], [t for _, t in specs], self.get_modality_info(m_id).channel_first_latent)
+                for m_id, specs in enumerate(weight_specs)
+                if specs
+            } if need_velocity_matching else {}
+        else:
+            text_logits = self.to_text_logits(embed)
 
-                pred_flow = get_pred_flow(embed)
-                pred_flow = add_temp_batch_dim(mod.model_to_latent)(pred_flow)
-                modality_pred_flows.append(pred_flow)
+            # flow loss
 
-                if not self.has_recon_loss:
+            pred_flows = []
+            recon_losses = []
+
+            for modality_id in range(self.num_modalities):
+                mod = self.get_modality_info(modality_id)
+
+                modality_get_pred_flows = get_pred_flows[modality_id]
+                modality_get_recon_losses = get_recon_losses[modality_id]
+
+                modality_pred_flows = []
+                modality_recon_losses = []
+
+                for get_pred_flow, get_recon_loss in zip(modality_get_pred_flows, modality_get_recon_losses):
+
+                    pred_flow = get_pred_flow(embed)
+                    pred_flow = add_temp_batch_dim(mod.model_to_latent)(pred_flow)
+                    modality_pred_flows.append(pred_flow)
+
+                    if not self.has_recon_loss:
+                        continue
+
+                    modality_recon_losses.append(get_recon_loss(pred_flow))
+
+                pred_flows.append(modality_pred_flows)
+                recon_losses.append(modality_recon_losses)
+
+            # early return for velocity consistency ema model
+
+            if return_only_pred_flows:
+                return pred_flows
+
+            # text autoregressive loss
+
+            text_labels = text_labels.masked_fill(is_any_modality, self.ignore_index)
+
+            # ignore "Image -> Null" mappings.
+            text_labels = text_labels.masked_fill(text_labels == self.null_text_id, self.ignore_index)
+
+            text_loss = F.nll_loss(
+                rearrange(text_logits, 'b n l -> b l n').log_softmax(dim = 1),
+                text_labels,
+                ignore_index = self.ignore_index,
+                reduction = 'none'
+            )
+
+            if exists(text_weights):
+                # continuous per-token loss weights - 0 positions contribute nothing
+
+                text_loss = (text_loss * text_weights).sum()
+            else:
+                text_loss = text_loss.sum()
+
+            text_loss = text_loss / total_tokens
+
+            # calculate flow losses
+
+            flow_losses = []
+
+            modality_weight_vectors = {}
+
+            modality_loss_weights = []
+
+            for modality_id, (pred_flow, is_one_modality) in enumerate(zip(pred_flows, is_modalities.unbind(dim = 1))):
+                mod = self.get_modality_info(modality_id)
+
+                is_one_modality = reduce(is_one_modality, 'b m n -> b n', 'any')
+                modality_loss_weight = is_one_modality.sum() / total_tokens
+
+                modality_loss_weights.append(modality_loss_weight)
+
+                # modality type not present in this batch - nothing to compute a flow loss on
+
+                if not pred_flow:
                     continue
 
-                modality_recon_losses.append(get_recon_loss(pred_flow))
+                modality_flows = flows[modality_id]
 
-            pred_flows.append(modality_pred_flows)
-            recon_losses.append(modality_recon_losses)
+                pack_pattern = 'd *' if mod.channel_first_latent else '* d'
 
-        # early return for velocity consistency ema model
+                modality_pred_flow, _ = pack(pred_flow, pack_pattern)
+                modality_flows, _ = pack(modality_flows, pack_pattern)
 
-        if return_only_pred_flows:
-            return pred_flows
+                # per-token loss weights
 
-        # text autoregressive loss
+                modality_weight_vectors[modality_id] = flow_weight_vector(flow_weights[modality_id], flows[modality_id], mod.channel_first_latent)
 
-        text_labels = text_labels.masked_fill(is_any_modality, self.ignore_index)
+                mse = (modality_pred_flow - modality_flows) ** 2
 
-        # ignore "Image -> Null" mappings.
-        text_labels = text_labels.masked_fill(text_labels == self.null_text_id, self.ignore_index)
+                flow_loss = (mse * modality_weight_vectors[modality_id]).sum() / total_tokens
 
-        text_loss = F.nll_loss(
-            rearrange(text_logits, 'b n l -> b l n').log_softmax(dim = 1),
-            text_labels,
-            ignore_index = self.ignore_index,
-            reduction = 'none'
-        )
+                flow_losses.append(flow_loss)
 
-        if exists(text_weights):
-            # continuous per-token loss weights - 0 positions contribute nothing
-
-            text_loss = (text_loss * text_weights).sum()
-        else:
-            text_loss = text_loss.sum()
-
-        text_loss = text_loss / total_tokens
-
-        # calculate flow losses
-
-        flow_losses = []
-
-        modality_weight_vectors = {}
-
-        modality_loss_weights = []
-
-        for modality_id, (pred_flow, is_one_modality) in enumerate(zip(pred_flows, is_modalities.unbind(dim = 1))):
-            mod = self.get_modality_info(modality_id)
-
-            is_one_modality = reduce(is_one_modality, 'b m n -> b n', 'any')
-            modality_loss_weight = is_one_modality.sum() / total_tokens
-
-            modality_loss_weights.append(modality_loss_weight)
-
-            # modality type not present in this batch - nothing to compute a flow loss on
-
-            if not pred_flow:
-                continue
-
-            modality_flows = flows[modality_id]
-
-            pack_pattern = 'd *' if mod.channel_first_latent else '* d'
-
-            modality_pred_flow, _ = pack(pred_flow, pack_pattern)
-            modality_flows, _ = pack(modality_flows, pack_pattern)
-
-            # per-token loss weights
-
-            modality_weight_vectors[modality_id] = flow_weight_vector(flow_weights[modality_id], flows[modality_id], mod.channel_first_latent)
-
-            mse = (modality_pred_flow - modality_flows) ** 2
-
-            flow_loss = (mse * modality_weight_vectors[modality_id]).sum() / total_tokens
-
-            flow_losses.append(flow_loss)
-
-        modality_loss_weights = stack(modality_loss_weights)
+            modality_loss_weights = stack(modality_loss_weights)
 
         # only the token positions that are not modalities have autoregressive loss
         # if the batch contains no modalities, there is nothing to compute a flow loss on
