@@ -106,6 +106,11 @@ def test_auto_modality_transform(
 
     loss.backward()
 
+    # channel-first latent dimension mismatch reports the actual channel dim, not the trailing spatial dim
+
+    with pytest.raises(AssertionError, match = 'received 3'):
+        model([[randn(3, 2, 2)]])
+
     # after much training
 
     prime = [tensor(model.som_ids[0])]
@@ -245,7 +250,8 @@ def test_velocity_consistency():
         )
     )
 
-    ema_model = deepcopy(model)
+    ema_model = model.create_ema(beta = 0.95, update_every = 1, update_after_step = 5)
+    assert ema_model.beta == 0.95 and ema_model.update_every == 1 and ema_model.update_after_step == 5
 
     text_and_images = [
         [
@@ -598,6 +604,33 @@ def test_sample_cache_kv_equivalence():
 
     assert torch.equal(sampled_cached[0], sampled_uncached[0])
 
+    # when [som] is sampled mid-text, cached sample_one and sample_many must commit [som]
+    # and the final t=1. modality into the kv cache, matching uncached sample_one
+
+    som_model = Transfusion(
+        num_text_tokens = 16,
+        dim_latent = 4,
+        modality_default_shape = (3,),
+        add_pos_emb = True,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2)
+    ).eval()
+
+    with torch.no_grad():
+        embed, _ = som_model([[tensor([som_model.sos_id, 1])]], return_loss = False, return_embed = True)
+        som_model.to_text_logits.weight.zero_()
+        som_model.to_text_logits.weight[som_model.som_ids[0]] = embed[0, -1] * 100
+
+    noise = randn(3, 4)
+
+    for cfg_scale in (1., 2.5):
+        assert_sample_equivalence(
+            som_model,
+            [[tensor([1])]],
+            init_modality_noise = noise,
+            max_length = 5,
+            cfg_scale = cfg_scale
+        )
+
 def test_e2e_multiple_modalities_interleaved():
     model = Transfusion(
         num_text_tokens = 16,
@@ -614,53 +647,32 @@ def test_e2e_multiple_modalities_interleaved():
     mod0 = model.get_modality_info(0)
     mod1 = model.get_modality_info(1)
 
-    prompt = [
-        randint(0, 16, (3,)),
+    t0, m0, t1, m1, t2 = randint(0, 16, (3,)), randn(4, 16), randint(0, 16, (2,)), randn(3, 3, 16), randint(0, 16, (2,))
+
+    framed_prompt = [
+        t0,
         tensor([model.meta_id]),
         model.char_tokenizer('4'),
         tensor([mod0.som_id]),
-        (0, randn(4, 16)),
+        (0, m0),
         tensor([mod0.eom_id]),
-        randint(0, 16, (2,)),
+        t1,
         tensor([model.meta_id]),
         model.char_tokenizer('3,3'),
         tensor([mod1.som_id]),
-        (1, randn(3, 3, 16)),
+        (1, m1),
         tensor([mod1.eom_id]),
-        randint(0, 16, (2,))
+        t2
     ]
 
-    torch.manual_seed(42)
+    unframed_prompt = [t0, (0, m0), t1, (1, m1), t2]
 
-    sampled_cached = model.sample(
-        prompt = prompt,
-        max_length = 10,
-        cache_kv = True,
-        text_temperature = 0.,
-        modality_steps = 2
-    )
+    # manually framed and raw unframed prompts must agree across uncached, cached, and batched sampling
 
-    torch.manual_seed(42)
+    assert_sample_equivalence(model, [framed_prompt, unframed_prompt], max_length = 10, cfg_scale = 1., modality_steps = 2)
 
-    sampled_uncached = model.sample(
-        prompt = prompt,
-        max_length = 10,
-        cache_kv = False,
-        text_temperature = 0.,
-        modality_steps = 2
-    )
-
-    assert len(sampled_cached) == len(sampled_uncached)
-
-    for item_cached, item_uncached in zip(sampled_cached, sampled_uncached):
-        if isinstance(item_cached, tuple):
-            type_c, tensor_c = (item_cached.modality_type, item_cached.tensor) if isinstance(item_cached, ModalityItem) else item_cached
-            type_u, tensor_u = (item_uncached.modality_type, item_uncached.tensor) if isinstance(item_uncached, ModalityItem) else item_uncached
-
-            assert type_c == type_u
-            assert torch.allclose(tensor_c, tensor_u, atol = 1e-4)
-        else:
-            assert torch.equal(item_cached, item_uncached)
+    out_framed, out_unframed = model.sample_many([framed_prompt, unframed_prompt], max_length = 10, text_temperature = 0., cfg_scale = 1., modality_steps = 2)
+    assert torch.equal(out_framed[-1], out_unframed[-1])
 
 def test_processing_equivalence():
     # every modality processing strategy must produce identical results
@@ -757,43 +769,40 @@ def make_sampling_model(
     return model.eval()
 
 def assert_sample_equivalence(model, prompt_batch, **kwargs):
-    # `sample_many` must produce the same samples as `sample_one` run per prompt, with fixed
-    # noise and greedy text decoding
+    # `sample_many` must produce the same samples as `sample_one` (both cached and uncached)
+    # run per prompt, with fixed noise and greedy text decoding
 
     kwargs.setdefault('text_temperature', 0.)
     kwargs.setdefault('modality_steps', 4)
 
-    cache_kv = kwargs.pop('cache_kv', True) # `sample_many` always uses the kv cache
+    cache_kv = kwargs.pop('cache_kv', None)
+    cache_modes = (cache_kv,) if exists(cache_kv) else (False, True)
 
-    outs_one = [model.sample_one(prompt, cache_kv = cache_kv, **kwargs) for prompt in prompt_batch]
     outs_many = model.sample_many(prompt_batch, **kwargs)
 
-    assert len(outs_one) == len(outs_many)
+    for use_cache in cache_modes:
+        outs_one = [model.sample_one(prompt, cache_kv = use_cache, **kwargs) for prompt in prompt_batch]
 
-    for one, many in zip(outs_one, outs_many):
-        assert len(one) == len(many)
+        assert len(outs_one) == len(outs_many)
 
-        for one_part, many_part in zip(one, many):
-            if isinstance(one_part, tuple):
-                if isinstance(one_part, ModalityItem):
-                    one_type, one_tensor = one_part.modality_type, one_part.tensor
+        for one, many in zip(outs_one, outs_many):
+            assert len(one) == len(many)
+
+            for one_part, many_part in zip(one, many):
+                if isinstance(one_part, tuple):
+                    one_type, one_tensor = (one_part.modality_type, one_part.tensor) if isinstance(one_part, ModalityItem) else one_part[:2]
+                    many_type, many_tensor = (many_part.modality_type, many_part.tensor) if isinstance(many_part, ModalityItem) else many_part[:2]
+
+                    assert one_type == many_type
+                    assert torch.allclose(one_tensor, many_tensor, atol = 1e-4)
                 else:
-                    one_type, one_tensor = one_part
-
-                if isinstance(many_part, ModalityItem):
-                    many_type, many_tensor = many_part.modality_type, many_part.tensor
-                else:
-                    many_type, many_tensor = many_part
-
-                assert one_type == many_type
-                assert torch.allclose(one_tensor, many_tensor, atol = 1e-4)
-            else:
-                assert torch.equal(one_part, many_part)
+                    assert torch.equal(one_part, many_part)
 
 @pytest.mark.parametrize('cfg_scale', (1., 3.))
 @pytest.mark.parametrize('channel_first', (False, True))
-def test_sample_many_equivalent_to_sample_one(cfg_scale, channel_first):
-    model = make_sampling_model(channel_first = channel_first)
+@pytest.mark.parametrize('add_pos_emb', (False, True))
+def test_sample_many_equivalent_to_sample_one(cfg_scale, channel_first, add_pos_emb):
+    model = make_sampling_model(channel_first = channel_first, add_pos_emb = add_pos_emb)
 
     noise = torch.randn(32 if channel_first else 16, 8)
     prime = tensor([model.som_ids[0]])
@@ -816,17 +825,34 @@ def test_sample_many_equivalent_to_sample_one(cfg_scale, channel_first):
         )
 
 def test_sample_many_batched_multimodal():
-    # heterogeneous batch - different modality types, shapes and latent dims, decoded
-    # concurrently in one joint odeint trajectory
+    # heterogeneous batch - different modality types, variable 2d meta shapes ("2,4" vs default "3,3")
+    # and latent dims with axial pos emb, decoded concurrently in one joint odeint trajectory
 
-    model = make_sampling_model(num_modalities = 2)
+    model = make_sampling_model(num_modalities = 2, add_pos_emb = True)
 
     noise = torch.randn(32, 16)
     prime_0 = tensor([model.som_ids[0]])
     prime_1 = tensor([model.som_ids[1]])
+    prime_1_rect = [tensor([model.meta_id]), model.char_tokenizer('2,4'), prime_1]
+
+    # verify multi-dim meta shape parsing and fixed_modality_shape override
+
+    seq_rect = torch.cat(prime_1_rect)
+    assert model.get_modality_shape_from_seq(seq_rect, 1) == (2, 4)
+    assert model.get_modality_shape_from_seq(seq_rect, 1, fixed_modality_shape = (2, 2)) == (2, 2)
+
+    prompts = [[prime_0], [prime_1], prime_1_rect]
+
+    assert_sample_equivalence(
+        model,
+        prompts,
+        init_modality_noise = noise,
+        max_length = 16,
+        cfg_scale = 3.
+    )
 
     outs = model.sample_many(
-        [[prime_0], [prime_1], [prime_0]],
+        prompts,
         init_modality_noise = noise,
         max_length = 16,
         text_temperature = 0.,
@@ -834,11 +860,7 @@ def test_sample_many_batched_multimodal():
         modality_steps = 4
     )
 
-    assert len(outs) == 3
-
-    for sample in outs:
-        assert isinstance(sample[1], tuple)
-        assert sample[1][1].shape in ((4, 8), (3, 3, 16))
+    assert [sample[1].tensor.shape for sample in outs] == [(4, 8), (3, 3, 16), (2, 4, 16)]
 
 def test_sample_many_modality_prompt():
     model = make_sampling_model()
@@ -863,6 +885,7 @@ def test_sample_many_encoder_decoder():
         dim_latent = 8,
         channel_first_latent = True,
         modality_default_shape = (4, 4),
+        add_pos_emb = True,
         modality_encoder = mock_encoder,
         modality_decoder = mock_decoder,
         transformer = dict(
@@ -874,14 +897,25 @@ def test_sample_many_encoder_decoder():
     ).eval()
 
     img = randn(3, 8, 8)
+    interleaved = [img, randint(0, 16, (2,)), img, randint(0, 16, (2,))]
+    noise = randn(16, 8)
 
-    outs = model.sample_many([(0, img), (0, img)], max_length = 20, text_temperature = 0., cfg_scale = 1., modality_steps = 4)
+    # both single-tuple prompts and multi-image bare-tensor list prompts run through encoder/decoder
+    # and match across uncached sample_one, cached sample_one, and sample_many
+
+    assert_sample_equivalence(
+        model,
+        [(0, img), interleaved],
+        init_modality_noise = noise,
+        max_length = 8,
+        cfg_scale = 1.
+    )
+
+    outs = model.sample_many([(0, img), interleaved], init_modality_noise = noise, max_length = 8, text_temperature = 0., cfg_scale = 1., modality_steps = 4)
 
     assert len(outs) == 2
-
-    for sample in outs:
-        assert isinstance(sample[1], tuple)
-        assert sample[1][1].shape == (3, 8, 8)
+    assert outs[0][1].tensor.shape == (3, 8, 8)
+    assert outs[1][1].tensor.shape == (3, 8, 8) and outs[1][3].tensor.shape == (3, 8, 8)
 
 def test_sample_many_empty_and_mixed_prompts():
     model = make_sampling_model()
@@ -1102,6 +1136,20 @@ def test_loss_masking():
     assert breakdown.flow == []
     assert loss_masked > 0.
 
+    # under the default time schedule (no explicit `times`), context-only (0-weight) modalities
+    # stay clean (t = 1.) across every processing strategy; explicit `times` still overrides
+
+    for strategy in ('naive', 'grouped', 'flat', 'hybrid', 'auto'):
+        strat_model = make_loss_masked_model(strategy)
+        ctx_batch = [[(0, image, 0.), text, (0, image)]]
+
+        _, sampled_times = strat_model(ctx_batch, return_times = True)
+        assert sampled_times[0, 0].item() == 1.0
+
+        explicit = tensor([[0.25, 0.75]])
+        _, explicit_times = strat_model(ctx_batch, times = explicit, return_times = True)
+        assert torch.equal(explicit_times, explicit)
+
 def test_per_token_loss_masking():
     # a Float or Bool tensor on an item gives per-token loss weights over its tokens
 
@@ -1214,7 +1262,8 @@ def test_loss_masking_with_velocity_consistency():
         )
     )
 
-    ema_model = deepcopy(model)
+    ema_model = model.create_ema(beta = 0.95, update_every = 1, update_after_step = 5)
+    assert ema_model.beta == 0.95 and ema_model.update_every == 1 and ema_model.update_after_step == 5
 
     text_and_images = [
         [

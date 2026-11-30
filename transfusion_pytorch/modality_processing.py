@@ -582,7 +582,7 @@ def validate_modality(modality_tensor: Tensor, modality_type: int, model) -> Non
     mod = model.get_modality_info(modality_type)
     channel_dim = 0 if mod.channel_first_latent else -1
 
-    assert mod.dim_latent == modality_tensor.shape[channel_dim], f'mismatch for modality latent dimension - expected {mod.dim_latent} but received {modality_tensor.shape[-1]} - modality shape is {tuple(modality_tensor.shape)}, perhaps you need to set `channel_first_latent` to the correct value'
+    assert mod.dim_latent == modality_tensor.shape[channel_dim], f'mismatch for modality latent dimension - expected {mod.dim_latent} but received {modality_tensor.shape[channel_dim]} - modality shape is {tuple(modality_tensor.shape)}, perhaps you need to set `channel_first_latent` to the correct value'
     assert mod.num_dim == (len(modality_tensor.shape) - 1), f'mismatch for modality number of dimensions - expected {mod.num_dim} but received {len(modality_tensor.shape) - 1} {modality_tensor.shape}'
 
 def model_to_pred_flow(batch_index, start_index, modality_length, unpack_fn):
@@ -1995,6 +1995,7 @@ class BatchScan(NamedTuple):
     mod_tensors: list[Tensor]
     num_modalities: list[int]
     custom_specs: list[tuple[int, int, str, int, ItemLossWeight, bool]] | None # (batch_idx, item_idx, kind, global_idx, weight, not_attended)
+    withheld_mod_coords: list[tuple[int, int]] | None = None # (batch_idx, mod_in_sample) for context-only / zero-weight modalities
 
 def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
     # single pure-python pass over raw samples - zero tensor allocations, no input mutation
@@ -2004,6 +2005,7 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
     mod_tensors: list[Tensor] = []
     num_modalities: list[int] = []
     custom_specs = None
+    withheld_mod_coords = None
 
     for b, sample in enumerate(modalities):
         sample_sig = []
@@ -2049,6 +2051,9 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
                 g_idx = len(mod_tensors)
                 mod_tensors.append(parsed.tensor)
                 sample_sig.append((parsed.modality_type, parsed.tensor.shape))
+                if is_withheld(weight, not_attended):
+                    withheld_mod_coords = default(withheld_mod_coords, [])
+                    withheld_mod_coords.append((b, num_mod))
                 num_mod += 1
                 spec_kind = 'modality'
 
@@ -2064,7 +2069,8 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
         user_text = user_text,
         mod_tensors = mod_tensors,
         num_modalities = num_modalities,
-        custom_specs = custom_specs
+        custom_specs = custom_specs,
+        withheld_mod_coords = withheld_mod_coords
     )
 
 # small layout & projection helpers
@@ -2173,6 +2179,28 @@ def _flat_axial_indices_cpu(shapes: tuple[tuple[int, ...], ...], total_tokens: i
 
 # compiled plan components
 
+def apply_clean_context_times(
+    times: Tensor,
+    orig_times: Tensor | None,
+    withheld_mod_coords: list[tuple[int, int]] | None,
+    delta_time: float = 0.
+) -> tuple[Tensor, Tensor | None]:
+    # context-only (zero-loss) modalities stay clean (t = 1.) under the default schedule, matching inference
+
+    if not withheld_mod_coords or times.shape[-1] == 0:
+        return times, orig_times
+
+    rows, cols = map(list, zip(*withheld_mod_coords))
+
+    times = times.clone()
+    times[rows, cols] = 1.
+
+    if exists(orig_times):
+        orig_times = orig_times.clone()
+        orig_times[rows, cols] = 1. - delta_time
+
+    return times, orig_times
+
 @dataclass(eq = False)
 class TimeSchedule:
     max_modalities: int
@@ -2207,10 +2235,12 @@ class TimeSchedule:
         batch: int,
         device,
         need_velocity_matching: bool,
-        delta_time: float
+        delta_time: float,
+        withheld_mod_coords: list[tuple[int, int]] | None = None
     ) -> tuple[Tensor, Tensor, Tensor | None]:
 
         max_m = self.max_modalities
+        using_default_times = not exists(times) and not exists(times_fn)
 
         if not exists(times):
             if max_m == 0:
@@ -2235,10 +2265,14 @@ class TimeSchedule:
         elif times.device != device:
             times = times.to(device, non_blocking = True)
 
+        clean_coords = withheld_mod_coords if (using_default_times and max_m > 0) else None
+
         orig_times = None
         if need_velocity_matching:
             orig_times = times.clone()
             times = times * (1. - delta_time)
+
+        times, orig_times = apply_clean_context_times(times, orig_times, clean_coords, delta_time)
 
         if max_m == 0 or times.shape[-1] == max_m:
             aligned = times
@@ -3353,7 +3387,8 @@ def _compile_plan(
 
     times, times_aligned, orig_times = time_schedule.sample(
         times, num_modalities_to_times_fn, batch, device,
-        need_velocity_matching, velocity_consistency_delta_time
+        need_velocity_matching, velocity_consistency_delta_time,
+        withheld_mod_coords = scan.withheld_mod_coords
     )
 
     # 1. resolve modality groups and determine projected shapes (statically when shape-preserving
@@ -3579,7 +3614,8 @@ def run_compiled_forward_prep(
 
         times, times_aligned, orig_times = plan.time_schedule.sample(
             input_times, num_modalities_to_times_fn, plan.batch, device,
-            need_velocity_matching, velocity_consistency_delta_time
+            need_velocity_matching, velocity_consistency_delta_time,
+            withheld_mod_coords = scan.withheld_mod_coords
         )
 
         group_outputs = []
