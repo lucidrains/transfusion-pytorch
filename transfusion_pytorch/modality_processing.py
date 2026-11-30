@@ -10,6 +10,7 @@ modality processing strategies for transfusion
   auto     - (default) dynamically routes to fastest strategy for batch
 """
 
+import array
 import math
 import time
 import statistics
@@ -26,12 +27,10 @@ from torch import nn
 
 from einops import rearrange
 from einops.layers.torch import Rearrange
-from einx import set_at
 
 from torch_einops_utils import (
     pack_with_inverse,
     pad_at_dim,
-    pad_left_at_dim,
     pad_sequence
 )
 
@@ -79,6 +78,8 @@ GetPredFlows = dict[int, list[Callable[[Tensor], Tensor]]]
 
 # small helpers
 
+_INT_DTYPES = (torch.int32, torch.int64)
+
 def exists(v):
     return v is not None
 
@@ -89,7 +90,7 @@ def join(arr, delimiter = ''):
     return delimiter.join(arr)
 
 def is_int_tensor(t):
-    return is_tensor(t) and t.dtype in (torch.int, torch.long)
+    return is_tensor(t) and t.dtype in _INT_DTYPES
 
 def append_dims(t, ndims):
     return t.reshape(*t.shape, *((1,) * ndims))
@@ -113,15 +114,15 @@ class LRUCache:
 
     def get(self, key):
         entry = self.store.get(key)
-        if entry is None:
+        if not exists(entry):
             return None
         self.store.move_to_end(key)
         self.hits += 1
-        return entry[0] if self.max_bytes is not None else entry
+        return entry[0] if exists(self.max_bytes) else entry
 
     def put(self, key, value):
         self.misses += 1
-        if self.max_bytes is None:
+        if not exists(self.max_bytes):
             self.store[key] = value
             self.store.move_to_end(key)
             while len(self.store) > self.max_size:
@@ -144,7 +145,7 @@ class LRUCache:
 
     def get_or_build(self, key, build_fn):
         val = self.get(key)
-        if val is not None:
+        if exists(val):
             return val
         val = build_fn()
         self.put(key, val)
@@ -174,15 +175,229 @@ def cached_value(model, name, key, build_fn, max_size = 128):
 
     return get_lru_cache(model, name, max_size = max_size).get_or_build(key, build_fn)
 
+# low-level buffer, projection & arena primitives (isolated here to keep callers simple)
+
+_ONES_BYTES = b'\x01' * 4096
+_ARANGE_Q = array.array('q', range(4096))
+
+def _ones_bytes(n: int) -> bytes:
+    return _ONES_BYTES[:n] if n <= 4096 else b'\x01' * n
+
+def _arange_q(n: int) -> array.array:
+    cur = len(_ARANGE_Q)
+    if n > cur:
+        _ARANGE_Q.extend(range(cur, max(n, cur * 2)))
+    return _ARANGE_Q
+
+def _fill_q(val: int, n: int) -> array.array:
+    return array.array('q', (val,)) * n
+
+def _from_long_array(buf: array.array, shape: tuple[int, ...] | None = None) -> Tensor:
+    t = torch.frombuffer(buf, dtype = torch.int64) if len(buf) else torch.empty((0,), dtype = torch.int64)
+    return t.view(shape) if exists(shape) else t
+
+def _from_bool_bytes(buf: bytearray, shape: tuple[int, ...] | None = None) -> Tensor:
+    t = torch.frombuffer(buf, dtype = torch.bool) if len(buf) else torch.empty((0,), dtype = torch.bool)
+    return t.view(shape) if exists(shape) else t
+
+def _spans_to_index_array(spans: list[tuple[int, int]], total_cells: int) -> array.array:
+    out = array.array('q')
+    ar = _arange_q(total_cells)
+    for start, length in spans:
+        out.extend(ar[start : start + length])
+    return out
+
+def _repeat_index_array(lengths: tuple[int, ...]) -> array.array:
+    out = array.array('q')
+    for i, ln in enumerate(lengths):
+        if ln:
+            out.extend(_fill_q(i, ln))
+    return out
+
+def _constant_step_slice(indices: list[int] | tuple[int, ...]) -> slice | None:
+    # recognize constant-step ascending index sequences so callers can use a zero-copy strided slice
+
+    n = len(indices)
+    if n == 0:
+        return slice(0, 0)
+    first = indices[0]
+    if n == 1:
+        return slice(first, first + 1)
+    step = indices[1] - first
+    if step > 0 and all(indices[i] == first + i * step for i in range(2, n)):
+        return slice(first, first + n * step, step)
+    return None
+
+def _noise_flow(latent: Tensor, t: Tensor) -> tuple[Tensor, Tensor, Tensor]:
+    # sample noise, flow target (x - noise), and interpolated latent in one fused op when dtypes match
+
+    noise = torch.randn_like(latent)
+    flow = latent - noise
+    noised = torch.lerp(noise, latent, t) if t.dtype == latent.dtype else (latent * t + noise * (1. - t))
+    return noise, flow, noised
+
+def _get_arange(model, device: torch.device, length: int, dtype = torch.long) -> Tensor:
+    # grow-on-demand per (model, device, dtype) arange buffer
+
+    cache = getattr(model, '_arange_cache', None)
+    if not exists(cache):
+        cache = {}
+        model._arange_cache = cache
+
+    key = (device.type, device.index, dtype)
+    buf = cache.get(key)
+    if not exists(buf) or buf.shape[0] < length:
+        alloc_len = max(length, buf.shape[0] * 2 if exists(buf) else 256)
+        buf = torch.arange(alloc_len, device = device, dtype = dtype)
+        cache[key] = buf
+    return buf[:length]
+
+class _ArenaSlot:
+    __slots__ = ('tensor',)
+
+    def __init__(self):
+        self.tensor: Tensor | None = None
+
+def _slot_val(slot: _ArenaSlot | None) -> Tensor | None:
+    return slot.tensor if exists(slot) else None
+
+class _DeviceArena:
+    # coalesce CPU int64 & bool metadata tensors into one H2D transfer on commit(),
+    # delivering zero-copy views on device (or zero-copy passthrough on CPU)
+
+    __slots__ = ('_longs', '_bools', '_callbacks')
+
+    def __init__(self):
+        self._longs: list[tuple[Tensor, tuple[int, ...], Callable[[Tensor], None]]] = []
+        self._bools: list[tuple[Tensor, tuple[int, ...], Callable[[Tensor], None]]] = []
+        self._callbacks: list[Callable[[], None]] = []
+
+    def stage(self, t: Tensor) -> _ArenaSlot:
+        slot = _ArenaSlot()
+        self._push(t, partial(setattr, slot, 'tensor'))
+        return slot
+
+    def bind(self, obj, attr: str, t: Tensor) -> None:
+        self._push(t, partial(setattr, obj, attr))
+
+    def bind_tuple(self, obj, attr: str, tensors: tuple[Tensor, ...]) -> None:
+        slots = [self.stage(t) for t in tensors]
+        self._callbacks.append(lambda: setattr(obj, attr, tuple(s.tensor for s in slots)))
+
+    def _push(self, t: Tensor, setter: Callable[[Tensor], None]) -> None:
+        entry = (t.reshape(-1), tuple(t.shape), setter)
+        (self._bools if t.dtype == torch.bool else self._longs).append(entry)
+
+    def commit(self, device: torch.device) -> None:
+        if device.type == 'cpu':
+            for flat, shape, setter in (*self._longs, *self._bools):
+                setter(flat.view(shape))
+        else:
+            self._commit_device(device)
+
+        for cb in self._callbacks:
+            cb()
+
+    def _commit_device(self, device: torch.device) -> None:
+        long_parts = [flat for flat, _, _ in self._longs]
+        long_total = sum(f.shape[0] for f in long_parts)
+        bool_total = sum(flat.shape[0] for flat, _, _ in self._bools)
+        bool_words = (bool_total + 7) // 8
+
+        if bool_total > 0:
+            bool_pad = torch.empty(bool_words, dtype = torch.int64)
+            bool_u8 = bool_pad.view(torch.uint8)
+            off = 0
+            for flat, _, _ in self._bools:
+                n = flat.shape[0]
+                if n:
+                    bool_u8[off : off + n].copy_(flat.view(torch.uint8))
+                    off += n
+            long_parts.append(bool_pad)
+
+        if not long_parts:
+            return
+
+        packed = (long_parts[0] if len(long_parts) == 1 else cat(long_parts, dim = 0)).to(device)
+
+        off = 0
+        for flat, shape, setter in self._longs:
+            n = flat.shape[0]
+            setter(packed.narrow(0, off, n).view(shape))
+            off += n
+
+        if bool_total > 0:
+            bool_dev = packed.narrow(0, long_total, bool_words).view(torch.uint8)
+            boff = 0
+            for flat, shape, setter in self._bools:
+                n = flat.shape[0]
+                setter(bool_dev.narrow(0, boff, n).view(torch.bool).view(shape))
+                boff += n
+
+def _is_unhooked(module: nn.Module) -> bool:
+    return not module._forward_hooks and not module._forward_pre_hooks
+
+def _is_rearrange(module: nn.Module, pattern: str) -> bool:
+    return type(module) is Rearrange and module.pattern == pattern
+
+def _is_shape_preserving_proj(module: nn.Module) -> bool:
+    # whether `latent_to_model` strictly preserves input axial shape (safe to pre-plan before running)
+
+    if type(module) in (nn.Identity, nn.Linear):
+        return True
+    if _is_rearrange(module, 'b d ... -> b ... d'):
+        return True
+    if type(module) is nn.Sequential:
+        return all(_is_shape_preserving_proj(m) for m in module)
+    return False
+
+def _fast_latent_to_model(fn: nn.Module, x: Tensor, channel_first: bool, *, is_flat: bool) -> Tensor:
+    # bypass einops Rearrange wrapper for default unhooked Linear / Identity projections
+
+    if _is_unhooked(fn):
+        if type(fn) is nn.Identity:
+            return x
+        if type(fn) is nn.Linear:
+            return F.linear(x, fn.weight, fn.bias)
+        if channel_first and type(fn) is nn.Sequential and len(fn) == 2 and _is_rearrange(fn[0], 'b d ... -> b ... d'):
+            proj = fn[1]
+            if _is_unhooked(proj):
+                xt = x.T if is_flat else x.movedim(1, -1)
+                if type(proj) is nn.Linear:
+                    return F.linear(xt, proj.weight, proj.bias)
+                if type(proj) is nn.Identity:
+                    return xt
+
+    if is_flat:
+        return fn(x.unsqueeze(0))[0] if channel_first else fn(x)
+    return fn(x)
+
+def _fast_model_to_latent(fn: nn.Module, x: Tensor, channel_first: bool, *, is_flat: bool) -> Tensor:
+    # bypass einops Rearrange wrapper for default unhooked Linear / Identity projections
+
+    if _is_unhooked(fn):
+        if type(fn) is nn.Identity:
+            return x
+        if type(fn) is nn.Linear:
+            return F.linear(x, fn.weight, fn.bias)
+        if channel_first and type(fn) is nn.Sequential and len(fn) == 2 and _is_rearrange(fn[1], 'b ... d -> b d ...'):
+            proj = fn[0]
+            if _is_unhooked(proj) and type(proj) is nn.Linear:
+                out = F.linear(x, proj.weight, proj.bias)
+                return out.T if is_flat else out.movedim(-1, 1)
+
+    if is_flat:
+        return fn(x.unsqueeze(0))[0] if channel_first else fn(x)
+    return fn(x)
+
 def stack_to_device(tensors: list[Tensor], device) -> Tensor:
     # stack on source device first when homogeneous so CPU->GPU/MPS becomes a single async H2D transfer
 
-    first_dev = tensors[0].device
-
     if len(tensors) == 1:
         t = tensors[0]
-        return (t if first_dev == device else t.to(device, non_blocking = True)).unsqueeze(0)
+        return (t if t.device == device else t.to(device, non_blocking = True)).unsqueeze(0)
 
+    first_dev = tensors[0].device
     if all(t.device == first_dev for t in tensors):
         stacked = stack(tensors)
         return stacked if first_dev == device else stacked.to(device, non_blocking = True)
@@ -192,12 +407,11 @@ def stack_to_device(tensors: list[Tensor], device) -> Tensor:
 def cat_to_device(tensors: list[Tensor], dim: int, device) -> Tensor:
     # concatenate on source device first when homogeneous so CPU->GPU/MPS becomes a single async H2D transfer
 
-    first_dev = tensors[0].device
-
     if len(tensors) == 1:
         t = tensors[0]
-        return t if first_dev == device else t.to(device, non_blocking = True)
+        return t if t.device == device else t.to(device, non_blocking = True)
 
+    first_dev = tensors[0].device
     if all(t.device == first_dev for t in tensors):
         catted = cat(tensors, dim = dim)
         return catted if first_dev == device else catted.to(device, non_blocking = True)
@@ -247,12 +461,17 @@ class ModalityRecord:
     batch_index: int
     modality_type: int
     tensor: Tensor
-    time: Tensor
+    _times: Tensor
+    modality_index: int
     scatter_offset: int
     length: int
     axial_shape: tuple[int, ...]
     loss_weight: float | Tensor = 1.0
     not_attended: bool = False
+
+    @property
+    def time(self) -> Tensor:
+        return self._times[self.batch_index, self.modality_index]
 
 class TextItem(NamedTuple):
     # a text chunk in a sample, normalized to its loss weight and whether it is attended to
@@ -407,11 +626,32 @@ def get_recon_loss(noise, times, modality, weights = None, channel_first = False
 
 def get_recon_loss_lazy(noise, noised, times, shape, start, end, slice_, weights = None, channel_first = False):
     def inner(pred_flow):
-        noise_instance = slice_(noise, start, end).reshape(shape)
-        noised_instance = slice_(noised, start, end).reshape(shape)
-        return get_recon_loss(noise_instance, times, noised_instance, weights, channel_first)(pred_flow)
+        noise_instance = slice_(noise, start, end)
+        noised_instance = slice_(noised, start, end)
+        if exists(shape):
+            noise_instance = noise_instance.reshape(shape)
+            noised_instance = noised_instance.reshape(shape)
+        t = times.time if isinstance(times, ModalityRecord) else times
+        return get_recon_loss(noise_instance, t, noised_instance, weights, channel_first)(pred_flow)
 
     return inner
+
+def _slice_identity(t: Tensor, _start: int, _end: int) -> Tensor:
+    return t
+
+def _slice_dim0_index(t: Tensor, idx: int, _end: int) -> Tensor:
+    return t[idx]
+
+def _gather_record_times(records: list[ModalityRecord], device) -> Tensor:
+    # gather per-record times in one zero-copy slice when regular, else index_select
+
+    times = records[0]._times
+    stride = times.shape[-1]
+    flat = times.reshape(-1)
+    idx = [r.batch_index * stride + r.modality_index for r in records]
+    sl = _constant_step_slice(idx)
+    out = flat[sl] if exists(sl) else flat.index_select(0, tensor(idx, device = flat.device, dtype = torch.long))
+    return out if out.device == device else out.to(device, non_blocking = True)
 
 def group_records_by_shape(records) -> dict[tuple[int, ...], list[ModalityRecord]]:
     shape_groups = defaultdict(list)
@@ -466,13 +706,11 @@ def scan_batch_for_structure(
 
             mod = model.get_modality_info(modality_type)
 
-            modality_time = times[batch_index, modality_index]
-            modality_index += 1
-
             axial_shape = modality_tensor.shape[1:] if mod.channel_first_latent else modality_tensor.shape[:-1]
             modality_length = math.prod(axial_shape)
 
-            record = ModalityRecord(batch_index, modality_type, modality_tensor, modality_time, -1, modality_length, axial_shape, loss_weight, not_attended)
+            record = ModalityRecord(batch_index, modality_type, modality_tensor, times, modality_index, -1, modality_length, axial_shape, loss_weight, not_attended)
+            modality_index += 1
 
             modality_records.append(record)
             items.append(record)
@@ -496,6 +734,31 @@ def get_cached_meta_tokens(model, device, shape_str, modality_type):
         )
 
     return cached_value(model, '_modality_meta_cache', (device_key(device), shape_str, modality_type), build)
+
+def _get_cached_meta_ints(model, axial_shape: tuple[int, ...], modality_type: int) -> tuple[array.array, int]:
+    # plain int64 prefix array [meta_id, *shape_tokens, som_id] and scalar eom_id -
+    # device-independent so compiled plan layouts can be built purely on CPU without GPU tensors
+
+    def build():
+        mod = model.get_modality_info(modality_type)
+        shape_str = join([*map(str, axial_shape)], ',')
+        offset = model.meta_id + 1
+        prefix = array.array('q', (model.meta_id, *(ord(c) + offset for c in shape_str), mod.som_id))
+        return prefix, int(mod.eom_id)
+
+    return cached_value(model, '_modality_meta_cache', ('ints', axial_shape, modality_type), build)
+
+def _get_cached_meta_pair(model, device, axial_shape: tuple[int, ...], modality_type: int) -> tuple[Tensor, Tensor]:
+    # merged (prefix_tensor, eom_tensor) on device - halves meta chunk count in assemble_batch
+
+    def build():
+        prefix_arr, eom_id = _get_cached_meta_ints(model, axial_shape, modality_type)
+        return (
+            tensor(prefix_arr, device = device, dtype = torch.long),
+            tensor([eom_id], device = device, dtype = torch.long)
+        )
+
+    return cached_value(model, '_modality_meta_cache', ('pair', device_key(device), axial_shape, modality_type), build)
 
 def assemble_batch(
     sample_items: list[list[ScanItem]],
@@ -556,20 +819,15 @@ def assemble_batch(
             precede_modality_tokens = succeed_modality_tokens = 0
 
             if not return_embed:
-                # add the [meta] [shape] [som] ... [eom] tokens
+                # add the [meta] [shape] [som] ... [eom] tokens as two merged chunks
 
-                modality_shape_str = join([*map(str, record.axial_shape)], ',')
-                meta_tensor, shape_tokens, som_tensor, eom_tensor = get_cached_meta_tokens(model, device, modality_shape_str, record.modality_type)
+                prefix_tensor, eom_tensor = _get_cached_meta_pair(model, device, record.axial_shape, record.modality_type)
 
-                precede_modality_tokens = len(shape_tokens) + 2
+                precede_modality_tokens = prefix_tensor.shape[0]
                 succeed_modality_tokens = 1
 
-                sample_text_chunks.extend((
-                    (offset, meta_tensor),
-                    (offset + 1, shape_tokens),
-                    (offset + precede_modality_tokens - 1, som_tensor),
-                    (offset + precede_modality_tokens + record.length, eom_tensor)
-                ))
+                sample_text_chunks.append((offset, prefix_tensor))
+                sample_text_chunks.append((offset + precede_modality_tokens + record.length, eom_tensor))
 
             scatter_offset = offset + precede_modality_tokens
             record.scatter_offset = scatter_offset
@@ -623,20 +881,14 @@ def build_loss_weights(weight_chunks, batch, max_len, device) -> Tensor | None:
     weights = torch.ones((batch, max_len), device = device)
 
     for batch_index, chunks in enumerate(weight_chunks):
-        if not chunks:
-            continue
-
-        positions, values = [], []
-
         for start, end, weight in chunks:
-            positions.append(torch.arange(start, end, device = device))
+            if end <= start:
+                continue
 
             if is_tensor(weight):
-                values.append(weight.to(device = device, dtype = torch.float))
+                weights[batch_index, start:end] = weight.to(device = device, dtype = torch.float)
             else:
-                values.append(torch.full((end - start,), weight, device = device))
-
-        weights[batch_index] = set_at('[n], s [1], s -> [n]', weights[batch_index], rearrange(cat(positions), 's -> s 1'), cat(values))
+                weights[batch_index, start:end] = weight
 
     return weights
 
@@ -647,17 +899,13 @@ def build_excluded_spans(excluded_spans, device, dtype = torch.long) -> Tensor |
         return None
 
     max_spans = max(len(spans) for spans in excluded_spans)
+    # left pad rows of zero spans - a (0, 0) span never matches any position
 
-    padded = []
-
-    for batch_spans in excluded_spans:
-        spans = tensor(batch_spans, device = device, dtype = dtype) if batch_spans else torch.zeros((0, 2), device = device, dtype = dtype)
-        # left pad rows of zero spans - a (0, 0) span never matches any position
-
-        spans = pad_left_at_dim(spans, max_spans - spans.shape[0], dim = -2, value = 0)
-        padded.append(spans)
-
-    return stack(padded)
+    padded = [
+        [(0, 0)] * (max_spans - len(spans)) + spans
+        for spans in excluded_spans
+    ]
+    return tensor(padded, device = device, dtype = dtype)
 
 def process_modality_batch_naive(
     modalities: list[ModalitySample],
@@ -902,15 +1150,21 @@ def process_modality_batch_naive(
     )
 
 class ProcessedRecord(NamedTuple):
-    packed: Tensor
+    group_packed: Tensor # contiguous (group_tokens, dim) owned by the group
+    packed_start: int
+    packed_end: int
     noise: Tensor | None
     noised: Tensor | None
     flow: Tensor | None
     shape: tuple[int, ...] | None # original tensor shape, for reshaping flat noise slices back
     start: int | None
     end: int | None
-    slice_: Callable | None # token-axis slicing function of the flat per-type tensors
-    time: Tensor
+    slice_: Callable | None # token-axis slicing function of the group tensors
+    record: ModalityRecord
+
+class ProcessedTypeOutput(NamedTuple):
+    by_record: dict[ModalityRecord, ProcessedRecord]
+    packed_groups: list[tuple[list[ModalityRecord], Tensor]]
 
 def latent_projection_is_linear(module) -> bool:
     # whether a `latent_to_model` projection is elementwise (linear) over the token axis.
@@ -926,14 +1180,17 @@ def latent_projection_is_linear(module) -> bool:
 
     return False
 
-def process_type_flat(records: list[ModalityRecord], model, dim, return_loss) -> dict[ModalityRecord, ProcessedRecord]:
+def _slice_flat_cf(t: Tensor, start: int, end: int) -> Tensor:
+    return t[:, start:end]
+
+def _slice_flat_cl(t: Tensor, start: int, end: int) -> Tensor:
+    return t[start:end]
+
+def process_type_flat(records: list[ModalityRecord], model, dim, return_loss) -> ProcessedTypeOutput:
     # process all instances of one modality type (of any shapes) as a single flat tensor:
     # one random noise, one noising, one latent projection for the whole type. the projected
-    # tensor is always (S, d) so it slices along dim 0, but for channel first the noise /
-    # noised / flow live in (c, S) so their token axis is dim 1. the flow targets keep their
-    # flat slice shape - the flow loss packs them by value - and the recon loss closures
-    # slice lazily, so there is no per-instance slicing work in the hot path (reconstruction
-    # loss is off by default anyway)
+    # tensor is always (S, d), while for channel first the noise / noised / flow live in (c, S).
+    # flow targets are split in one C++ op and recon closures slice lazily.
 
     mod = model.get_modality_info(records[0].modality_type)
     channel_first = mod.channel_first_latent
@@ -942,136 +1199,146 @@ def process_type_flat(records: list[ModalityRecord], model, dim, return_loss) ->
         # the projection mixes tokens across the concatenation boundary (conv / unet style
         # encoder), so the flat path is not applicable - process each instance directly
 
-        return {record: process_instance(record, model, dim, return_loss) for record in records}
+        by_rec = {}
+        groups = []
+        for record in records:
+            pr, packed = process_instance(record, model, dim, return_loss)
+            by_rec[record] = pr
+            groups.append(([record], packed))
+        return ProcessedTypeOutput(by_rec, groups)
 
     # flatten each instance to its token sequence first - (length, d) for channel last,
     # (c, length) for channel first - then concatenate along the token axis
 
-    def flatten(record):
-        if channel_first:
-            return record.tensor.reshape(record.tensor.shape[0], record.length)
-        return record.tensor.reshape(record.length, record.tensor.shape[-1])
+    if channel_first:
+        flat_list = [r.tensor.reshape(r.tensor.shape[0], r.length) for r in records]
+    else:
+        flat_list = [r.tensor.reshape(r.length, r.tensor.shape[-1]) for r in records]
 
-    combined = cat([flatten(record) for record in records], dim = 1 if channel_first else 0)
+    combined = flat_list[0] if len(flat_list) == 1 else cat(flat_list, dim = 1 if channel_first else 0)
+    lengths = [r.length for r in records]
 
     if return_loss:
-        times_ = stack([record.time for record in records])
-        flat_times = times_.repeat_interleave(tensor([record.length for record in records], device = combined.device))
+        times_ = _gather_record_times(records, combined.device)
 
-        if channel_first:
-            flat_times = flat_times.view(1, -1)
+        if all(l == lengths[0] for l in lengths):
+            flat_times = times_.unsqueeze(-1).expand(-1, lengths[0])
         else:
-            flat_times = append_dims(flat_times, 1)
+            flat_times = times_.repeat_interleave(
+                tensor(lengths, device = combined.device, dtype = torch.long),
+                output_size = sum(lengths)
+            )
 
-        noise = torch.randn_like(combined)
-        noised = combined * flat_times + noise * (1. - flat_times)
-        flow = combined - noise
+        flat_times = flat_times.reshape(1, -1) if channel_first else flat_times.reshape(-1, 1)
+
+        noise, flow, noised = _noise_flow(combined, flat_times)
+        flow_slices = (flow,) if len(records) == 1 else flow.split(lengths, dim = 1 if channel_first else 0)
     else:
         noised = combined
-        noise = flow = None
+        noise = flow = flow_slices = None
 
-    # single latent projection for the whole type - `latent_to_model` is a linear over the
-    # last dim, but expects a batch dim when channel first, so add one
+    projected = _fast_latent_to_model(mod.latent_to_model, noised, channel_first, is_flat = True)
+    group_packed = projected.reshape(-1, dim)
 
-    if channel_first:
-        projected = mod.latent_to_model(noised[None, ...])[0]
-    else:
-        projected = mod.latent_to_model(noised)
-
-    if channel_first:
-        slice_ = lambda t, start, end: t[:, start:end]
-    else:
-        slice_ = lambda t, start, end: t[start:end]
-
+    slice_ = _slice_flat_cf if channel_first else _slice_flat_cl
     processed_by_record = {}
-
     offset = 0
 
-    for record in records:
+    for ind, record in enumerate(records):
         start, end = offset, offset + record.length
         offset = end
 
-        packed = projected[start:end].reshape(record.length, dim)
-
         if return_loss:
-            processed_by_record[record] = ProcessedRecord(packed, noise, noised, slice_(flow, start, end), record.tensor.shape, start, end, slice_, record.time)
+            processed_by_record[record] = ProcessedRecord(
+                group_packed, start, end,
+                noise, noised, flow_slices[ind], record.tensor.shape, start, end, slice_, record
+            )
         else:
-            processed_by_record[record] = ProcessedRecord(packed, None, None, None, None, None, None, None, record.time)
+            processed_by_record[record] = ProcessedRecord(
+                group_packed, start, end,
+                None, None, None, None, None, None, None, record
+            )
 
-    return processed_by_record
+    return ProcessedTypeOutput(processed_by_record, [(records, group_packed)])
 
-def process_group_stacked(shape_records: list[ModalityRecord], model, dim, return_loss) -> dict[ModalityRecord, ProcessedRecord]:
+def process_group_stacked(shape_records: list[ModalityRecord], model, dim, return_loss) -> ProcessedTypeOutput:
     # process a group of 2+ same-shaped instances with one batched noise, noising and projection
 
     stacked = stack([record.tensor for record in shape_records])
+    mod = model.get_modality_info(shape_records[0].modality_type)
+    cf = mod.channel_first_latent
 
     if return_loss:
-        times_ = stack([record.time for record in shape_records])
+        times_ = _gather_record_times(shape_records, stacked.device)
         padded_times = append_dims(times_, stacked.ndim - 1)
 
-        noise = torch.randn_like(stacked)
-        noised = stacked * padded_times + noise * (1. - padded_times)
-        flow = stacked - noise
+        noise, flow, noised = _noise_flow(stacked, padded_times)
+        flow_slices = flow.unbind(0)
     else:
         noised = stacked
-        noise = flow = None
+        noise = flow_slices = None
 
-    mod = model.get_modality_info(shape_records[0].modality_type)
-
-    projected = mod.latent_to_model(noised) # single projection for the whole group
-
-    processed_by_record = {}
-
-    for ind, record in enumerate(shape_records):
-        projected_instance = projected[ind]
-
-        # the projection may downsample (unet style encoders) - the token length and axial
-        # shape used for positions and the meta shape string are the *projected* ones
-
-        record.length = math.prod(projected_instance.shape[:-1])
-        record.axial_shape = tuple(projected_instance.shape[:-1])
-
-        packed = projected_instance.reshape(record.length, dim)
-
-        if return_loss:
-            processed_by_record[record] = ProcessedRecord(packed, noise[ind], noised[ind], flow[ind], None, None, None, None, record.time)
-        else:
-            processed_by_record[record] = ProcessedRecord(packed, None, None, None, None, None, None, None, record.time)
-
-    return processed_by_record
-
-def process_instance(record: ModalityRecord, model, dim, return_loss) -> ProcessedRecord:
-    # process a single instance directly - a stack or cat would be a wasted copy
-
-    mod = model.get_modality_info(record.modality_type)
-
-    if return_loss:
-        noise = torch.randn_like(record.tensor)
-        noised = record.tensor * record.time + noise * (1. - record.time)
-        flow = record.tensor - noise
-    else:
-        noised = record.tensor
-        noise = flow = None
-
-    # note: `latent_to_model` needs a batch dim when channel first
-
-    if mod.channel_first_latent:
-        projected = mod.latent_to_model(noised[None, ...])[0]
-    else:
-        projected = mod.latent_to_model(noised)
+    projected = _fast_latent_to_model(mod.latent_to_model, noised, cf, is_flat = False)
 
     # the projection may downsample (unet style encoders) - the token length and axial
     # shape used for positions and the meta shape string are the *projected* ones
 
-    record.length = math.prod(projected.shape[:-1])
-    record.axial_shape = tuple(projected.shape[:-1])
+    proj_axial = tuple(projected.shape[1:-1])
+    proj_len = math.prod(proj_axial)
+    group_packed = projected.reshape(-1, dim)
 
-    packed = projected.reshape(record.length, dim)
+    processed_by_record = {}
+
+    for ind, record in enumerate(shape_records):
+        record.length = proj_len
+        record.axial_shape = proj_axial
+        p_start = ind * proj_len
+        p_end = p_start + proj_len
+
+        if return_loss:
+            processed_by_record[record] = ProcessedRecord(
+                group_packed, p_start, p_end,
+                noise, noised, flow_slices[ind], None, ind, ind + 1, _slice_dim0_index, record
+            )
+        else:
+            processed_by_record[record] = ProcessedRecord(
+                group_packed, p_start, p_end,
+                None, None, None, None, None, None, None, record
+            )
+
+    return ProcessedTypeOutput(processed_by_record, [(shape_records, group_packed)])
+
+def process_instance(record: ModalityRecord, model, dim, return_loss) -> tuple[ProcessedRecord, Tensor]:
+    # process a single instance directly - a stack or cat would be a wasted copy
+
+    mod = model.get_modality_info(record.modality_type)
+    cf = mod.channel_first_latent
 
     if return_loss:
-        return ProcessedRecord(packed, noise, noised, flow, None, None, None, None, record.time)
+        noise, flow, noised = _noise_flow(record.tensor, record.time)
+    else:
+        noised = record.tensor
+        noise = flow = None
 
-    return ProcessedRecord(packed, None, None, None, None, None, None, None, record.time)
+    if cf:
+        projected = _fast_latent_to_model(mod.latent_to_model, noised.unsqueeze(0), True, is_flat = False)[0]
+    else:
+        projected = _fast_latent_to_model(mod.latent_to_model, noised, False, is_flat = False)
+
+    # the projection may downsample (unet style encoders) - the token length and axial
+    # shape used for positions and the meta shape string are the *projected* ones
+
+    proj_axial = tuple(projected.shape[:-1])
+    proj_len = math.prod(proj_axial)
+    record.length = proj_len
+    record.axial_shape = proj_axial
+
+    packed = projected.reshape(proj_len, dim)
+
+    if return_loss:
+        return ProcessedRecord(packed, 0, proj_len, noise, noised, flow, None, None, None, None, record), packed
+
+    return ProcessedRecord(packed, 0, proj_len, None, None, None, None, None, None, None, record), packed
 
 def build_record_closures(
     records: list[ModalityRecord],
@@ -1086,6 +1353,15 @@ def build_record_closures(
     flow_weights
 ):
     # build the flow extraction functions and loss closures in scan order, so per type lists stay aligned
+
+    channel_first = model.get_modality_info(modality_type).channel_first_latent
+    model_output_clean = model.model_output_clean
+    eps = model.eps
+    device = model.device
+    type_pred_flows = get_pred_flows[modality_type]
+    type_flows = flows[modality_type]
+    type_flow_weights = flow_weights[modality_type]
+    type_recon_losses = get_recon_losses[modality_type]
 
     for record in records:
 
@@ -1106,71 +1382,145 @@ def build_record_closures(
 
         # maybe decorate the function if model output is predicting clean
 
-        if model.model_output_clean:
-            decorator = get_model_output_to_flow_fn(processed.packed, record.time, model.eps, return_decorator = True)
+        if model_output_clean:
+            rec_packed = processed.group_packed[processed.packed_start:processed.packed_end]
+            decorator = get_model_output_to_flow_fn(rec_packed, record.time, eps, return_decorator = True)
             inverse_fn = decorator(inverse_fn)
 
-        get_pred_flows[modality_type].append(inverse_fn)
+        type_pred_flows.append(inverse_fn)
 
         if return_loss:
-            flows[modality_type].append(processed.flow)
+            type_flows.append(processed.flow)
 
-            weight = record.loss_weight.to(device = model.device, dtype = torch.float) if is_tensor(record.loss_weight) else record.loss_weight
-
-            flow_weights[modality_type].append(weight)
-
-            channel_first = model.get_modality_info(record.modality_type).channel_first_latent
+            weight = record.loss_weight.to(device = device, dtype = torch.float) if is_tensor(record.loss_weight) else record.loss_weight
+            type_flow_weights.append(weight)
 
             if exists(processed.slice_):
-                # flat-style processing: the noise / noised live in the flat per-type tensor, slice lazily
+                # group-style processing: slice noise / noised & time lazily only if recon loss is invoked
 
-                get_recon_losses[modality_type].append(get_recon_loss_lazy(processed.noise, processed.noised, processed.time, processed.shape, processed.start, processed.end, processed.slice_, weight, channel_first))
-
+                type_recon_losses.append(get_recon_loss_lazy(
+                    processed.noise, processed.noised, processed.record,
+                    processed.shape, processed.start, processed.end, processed.slice_, weight, channel_first
+                ))
             else:
-                get_recon_losses[modality_type].append(get_recon_loss(processed.noise, processed.time, processed.noised, weight, channel_first))
+                type_recon_losses.append(get_recon_loss_lazy(
+                    processed.noise, processed.noised, processed.record,
+                    None, 0, 0, _slice_identity, weight, channel_first
+                ))
 
-def process_type_grouped(records: list[ModalityRecord], model, dim, return_loss) -> dict[ModalityRecord, ProcessedRecord]:
+def process_type_grouped(records: list[ModalityRecord], model, dim, return_loss) -> ProcessedTypeOutput:
     # process each (type, shape) group of 2+ instances with one batched noise, noising and
     # projection, and each singleton group per-instance
 
     processed_by_record = {}
+    packed_groups: list[tuple[list[ModalityRecord], Tensor]] = []
 
     for shape_records in group_records_by_shape(records).values():
 
         if len(shape_records) > 1:
-            # group of 2+ same-shaped instances - process all at once:
-            # one noise, one noising, one projection for the whole group,
-            # then scatter each result back into its position in the sequence
-
-            processed_by_record.update(process_group_stacked(shape_records, model, dim, return_loss))
-
+            out = process_group_stacked(shape_records, model, dim, return_loss)
+            processed_by_record.update(out.by_record)
+            packed_groups.extend(out.packed_groups)
         else:
-            # group of one - a stack would be a wasted copy, process the instance directly
+            pr, packed = process_instance(shape_records[0], model, dim, return_loss)
+            processed_by_record[shape_records[0]] = pr
+            packed_groups.append((shape_records, packed))
 
-            processed_by_record[shape_records[0]] = process_instance(shape_records[0], model, dim, return_loss)
+    return ProcessedTypeOutput(processed_by_record, packed_groups)
 
-    return processed_by_record
-
-def process_type_hybrid(records: list[ModalityRecord], model, dim, return_loss) -> dict[ModalityRecord, ProcessedRecord]:
+def process_type_hybrid(records: list[ModalityRecord], model, dim, return_loss) -> ProcessedTypeOutput:
     # best of both: same (type, shape) groups of 2+ are processed with one batched noise /
     # noising / projection (no concatenation copies), while all singleton groups of a type are
     # collected and processed together with the flat path (one noise / noising / projection
     # for the whole set) instead of per-instance.
 
     processed_by_record = {}
+    packed_groups: list[tuple[list[ModalityRecord], Tensor]] = []
 
     shape_groups = group_records_by_shape(records)
+    singleton_records = []
 
     for shape_records in shape_groups.values():
         if len(shape_records) > 1:
-            processed_by_record.update(process_group_stacked(shape_records, model, dim, return_loss))
-
-    singleton_records = [shape_records[0] for shape_records in shape_groups.values() if len(shape_records) == 1]
+            out = process_group_stacked(shape_records, model, dim, return_loss)
+            processed_by_record.update(out.by_record)
+            packed_groups.extend(out.packed_groups)
+        else:
+            singleton_records.append(shape_records[0])
 
     if singleton_records:
-        processed_by_record.update(process_type_flat(singleton_records, model, dim, return_loss))
+        out = process_type_flat(singleton_records, model, dim, return_loss)
+        processed_by_record.update(out.by_record)
+        packed_groups.extend(out.packed_groups)
 
-    return processed_by_record
+    return ProcessedTypeOutput(processed_by_record, packed_groups)
+
+def _scatter_processed_batch(
+    model,
+    device,
+    dim: int,
+    batch: int,
+    max_len: int,
+    text_chunks: list[list[tuple[int, Tensor]]],
+    packed_groups: list[tuple[list[ModalityRecord], Tensor]]
+) -> tuple[Tensor, Tensor]:
+    # bulk scatter text chunks and projected modality packs into padded buffers via
+    # LRU-cached scatter indices and O(1) index_copy_ ops (replaces O(chunks + records) slice writes)
+
+    if not packed_groups and all(len(c) == 1 and c[0][0] == 0 and c[0][1].shape[0] == max_len for c in text_chunks):
+        text_bufs = stack([c[0][1] for c in text_chunks])
+        if text_bufs.dtype != torch.long:
+            text_bufs = text_bufs.long()
+        return text_bufs, torch.zeros((batch, max_len, dim), device = device)
+
+    all_text_chunks: list[Tensor] = []
+    text_spans: list[tuple[int, int]] = []
+
+    for b, sample_chunks in enumerate(text_chunks):
+        row = b * max_len
+        for off, chunk in sample_chunks:
+            ln = chunk.shape[0]
+            if ln > 0:
+                all_text_chunks.append(chunk)
+                text_spans.append((row + off, ln))
+
+    mod_packs: list[Tensor] = []
+    mod_spans: list[tuple[int, int]] = []
+
+    for grp_records, grp_packed in packed_groups:
+        if grp_packed.shape[0] > 0:
+            mod_packs.append(grp_packed)
+            for rec in grp_records:
+                if rec.length > 0:
+                    mod_spans.append((rec.batch_index * max_len + rec.scatter_offset, rec.length))
+
+    scatter_key = (device_key(device), batch, max_len, tuple(text_spans), tuple(mod_spans))
+
+    def build_scatter_indices():
+        arena = _DeviceArena()
+        total_cells = batch * max_len
+        text_slot = arena.stage(_from_long_array(_spans_to_index_array(text_spans, total_cells))) if text_spans else None
+        mod_slot = arena.stage(_from_long_array(_spans_to_index_array(mod_spans, total_cells))) if mod_spans else None
+        arena.commit(device)
+        return _slot_val(text_slot), _slot_val(mod_slot)
+
+    text_dest, mod_dest = get_lru_cache(model, '_scatter_idx_cache', max_size = 64).get_or_build(scatter_key, build_scatter_indices)
+
+    text_bufs = torch.full((batch, max_len), -1, device = device, dtype = torch.long)
+    if all_text_chunks:
+        catted_text = all_text_chunks[0] if len(all_text_chunks) == 1 else cat(all_text_chunks, dim = 0)
+        if catted_text.dtype != torch.long:
+            catted_text = catted_text.long()
+        text_bufs.view(-1).index_copy_(0, text_dest, catted_text)
+
+    if mod_packs:
+        all_mod = mod_packs[0] if len(mod_packs) == 1 else cat(mod_packs, dim = 0)
+        modality_bufs = torch.zeros((batch, max_len, dim), device = device, dtype = all_mod.dtype)
+        modality_bufs.view(-1, dim).index_copy_(0, mod_dest, all_mod)
+    else:
+        modality_bufs = torch.zeros((batch, max_len, dim), device = device)
+
+    return text_bufs, modality_bufs
 
 def _process_modality_batch_with(
     process_type_fn: Callable,
@@ -1185,7 +1535,6 @@ def _process_modality_batch_with(
 
     device = model.device
     dim = model.dim
-
     batch = len(modalities)
 
     modality_records, sample_items = scan_batch_for_structure(
@@ -1209,9 +1558,12 @@ def _process_modality_batch_with(
     flow_weights = defaultdict(list)
 
     processed_by_record = {}
+    packed_groups: list[tuple[list[ModalityRecord], Tensor]] = []
 
     for modality_type, records in records_by_type.items():
-        processed_by_record.update(process_type_fn(records, model, dim, return_loss))
+        out = process_type_fn(records, model, dim, return_loss)
+        processed_by_record.update(out.by_record)
+        packed_groups.extend(out.packed_groups)
 
     # pass 3 - compute the token offsets, meta tokens and positions from the *projected*
     # modality lengths, then build the flow extraction functions and loss closures in scan
@@ -1228,24 +1580,16 @@ def _process_modality_batch_with(
     for modality_type, records in records_by_type.items():
         build_record_closures(records, processed_by_record, model, dim, modality_type, return_loss, flows, get_pred_flows, get_recon_losses, flow_weights)
 
-    # pass 4 - assemble each sample into a single pre-allocated buffer with per-chunk scatter,
-    # replacing per-chunk allocations, padding and cats
+    # pass 4 - bulk scatter into pre-allocated buffers
 
     max_len = max(total_lens)
 
     loss_weights = build_loss_weights(weight_chunks, batch, max_len, device) if return_loss else None
     excluded = build_excluded_spans(excluded_spans, device) if return_loss else None
 
-    text_bufs = torch.full((batch, max_len), -1, device = device)
-    modality_bufs = torch.zeros((batch, max_len, dim), device = device)
-
-    for batch_index, sample_chunks in enumerate(text_chunks):
-        for offset, chunk in sample_chunks:
-            text_bufs[batch_index, offset:(offset + chunk.shape[0])] = chunk
-
-    for record in modality_records:
-        packed = processed_by_record[record].packed
-        modality_bufs[record.batch_index, record.scatter_offset:(record.scatter_offset + record.length)] = packed
+    text_bufs, modality_bufs = _scatter_processed_batch(
+        model, device, dim, batch, max_len, text_chunks, packed_groups
+    )
 
     total_tokens = sum(total_lens) if return_loss else None
 
@@ -1415,14 +1759,11 @@ def structure_signature(
     # cheap pure-python pass over the batch, mirroring `scan_batch_for_structure`'s element
     # interpretation - yields the cache key for the routing decision
 
-    type_shape_counts = defaultdict(lambda: defaultdict(int))
-
+    type_shape_counts: dict[int, dict[tuple[int, ...], int]] = defaultdict(lambda: defaultdict(int))
+    cf_flags = model.channel_first_latent
     total_tokens = 0
-    batch_size = 0
 
     for batch_modalities in modalities:
-        batch_size += 1
-
         for modality in batch_modalities:
             parsed = parse_modality_item(modality)
 
@@ -1430,9 +1771,7 @@ def structure_signature(
                 total_tokens += parsed.tensor.shape[0]
                 continue
 
-            mod = model.get_modality_info(parsed.modality_type)
-            axial_shape = parsed.tensor.shape[1:] if mod.channel_first_latent else parsed.tensor.shape[:-1]
-
+            axial_shape = parsed.tensor.shape[1:] if cf_flags[parsed.modality_type] else parsed.tensor.shape[:-1]
             total_tokens += math.prod(axial_shape)
             type_shape_counts[parsed.modality_type][axial_shape] += 1
 
@@ -1445,7 +1784,7 @@ def structure_signature(
     return (
         str(model.device),
         model.dim,
-        batch_size,
+        len(modalities),
         total_tokens,
         need_axial_pos_emb,
         return_loss,
@@ -1609,7 +1948,7 @@ def assert_strategies_equivalent(
 
         for mask_name in ('loss_weights', 'excluded'):
             mask_reference, mask_candidate = getattr(reference, mask_name), getattr(candidate, mask_name)
-            assert (mask_candidate is None) == (mask_reference is None), f'{name}: {mask_name} presence mismatch'
+            assert exists(mask_candidate) == exists(mask_reference), f'{name}: {mask_name} presence mismatch'
 
             if exists(mask_reference):
                 assert torch.equal(mask_candidate, mask_reference), f'{name}: {mask_name} mismatch'
@@ -1651,7 +1990,7 @@ def assert_strategies_equivalent(
 # compiled forward plan - lru-cached auto-layout engine for `Transfusion.forward`
 
 class BatchScan(NamedTuple):
-    signature: tuple
+    signature: tuple[tuple, ...]
     user_text: list[Tensor]
     mod_tensors: list[Tensor]
     num_modalities: list[int]
@@ -1674,7 +2013,7 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
             # bare text or implicit type-0 modality tensor
 
             if type(item) is Tensor:
-                if item.dtype in (torch.int, torch.long):
+                if item.dtype in _INT_DTYPES:
                     assert item.ndim <= 1, f'text tensor must be 0D or 1D, received shape {tuple(item.shape)}'
                     sample_sig.append(-1 if item.ndim == 0 else item.shape[0])
                     user_text.append(item)
@@ -1736,18 +2075,17 @@ def _flatten_latent(t: Tensor, channel_first: bool) -> Tensor:
 def _flat_slice(t: Tensor, start: int, end: int, channel_first: bool) -> Tensor:
     return t[:, start:end] if channel_first else t[start:end]
 
-def _apply_flat_proj(fn: Callable, t: Tensor, channel_first: bool) -> Tensor:
-    return fn(t.unsqueeze(0))[0] if channel_first else fn(t)
-
 def _clean_to_flow(embed: Tensor, clean: Tensor, times: Tensor, eps: float) -> Tensor:
     return (embed - clean.reshape_as(embed)) / (1. - append_dims(times, embed.ndim - 1)).clamp_min(eps)
 
-def _flat_span_indices(batch_indices, offsets, lengths, seq_len: int) -> list[int]:
-    return [
-        b * seq_len + p
+def _flat_span_array(batch_indices, offsets, lengths, seq_len: int) -> array.array:
+    spans = [
+        (b * seq_len + off, min(off + ln, seq_len) - off)
         for b, off, ln in zip(batch_indices, offsets, lengths)
-        for p in range(off, min(off + ln, seq_len))
+        if min(off + ln, seq_len) > off
     ]
+    total = max((s + ln for s, ln in spans), default = 0)
+    return _spans_to_index_array(spans, total)
 
 def _weighted_mse_sum(pred: Tensor, target: Tensor, weights, lengths, channel_first: bool, device, stacked: bool) -> Tensor:
     w = cat([
@@ -1766,7 +2104,7 @@ def _weighted_mse_sum(pred: Tensor, target: Tensor, weights, lengths, channel_fi
 
 # axial positional embedding helpers
 
-def _axial_factorized(pos_emb_mlp, max_size: Tensor, coord_seqs: tuple[Tensor, ...]) -> list[Tensor]:
+def _axial_factorized(pos_emb_mlp, max_size: tuple[int, ...], coord_seqs: tuple[Tensor, ...]) -> list[Tensor]:
     # evaluate `ContinuousAxialPositionalEmbedding.mlps` directly on pre-cached 1D coordinates
 
     if hasattr(pos_emb_mlp, 'mlps') and len(pos_emb_mlp.mlps) == len(coord_seqs):
@@ -1779,7 +2117,7 @@ def _axial_factorized(pos_emb_mlp, max_size: Tensor, coord_seqs: tuple[Tensor, .
             for mlp, seq in zip(mlps, coord_seqs)
         ]
 
-    return pos_emb_mlp(max_size, return_factorized = True)
+    return pos_emb_mlp(tensor(max_size, dtype = torch.long), return_factorized = True)
 
 def _combine_axial_grid(factorized: list[Tensor], axial_shape: tuple[int, ...]) -> Tensor:
     embed = factorized[0][:axial_shape[0]]
@@ -1789,43 +2127,78 @@ def _combine_axial_grid(factorized: list[Tensor], axial_shape: tuple[int, ...]) 
 
     return embed.reshape(-1, embed.shape[-1])
 
-def _flat_axial_indices(shapes: tuple[tuple[int, ...], ...], device) -> tuple[Tensor, ...]:
-    # pre-compute 1D coordinate indices per axis across a heterogeneous list of shapes
+def _flat_axial_indices_cpu(shapes: tuple[tuple[int, ...], ...], total_tokens: int) -> tuple[tuple[int, ...] | None, Tensor | tuple[Tensor, ...]]:
+    # build vectorized CPU lookup indices for heterogeneous shapes in a flat group:
+    # - when ndim >= 2 and bounding grid <= total_tokens, fuse into one flat grid index
+    #   (replaces D separate gathers + D additions with one gather over the compact grid)
+    # - otherwise return one 1D coordinate tensor per axis
 
-    per_axis: list[list[int]] = [[] for _ in range(len(shapes[0]))]
+    ndim = len(shapes[0])
+    max_dims = tuple(max(s[a] for s in shapes) for a in range(ndim))
+    grid_size = math.prod(max_dims)
+
+    if ndim >= 2 and grid_size <= total_tokens:
+        strides = [1] * ndim
+        for a in range(ndim - 2, -1, -1):
+            strides[a] = strides[a + 1] * max_dims[a + 1]
+
+        axis_ranges = [torch.arange(d, dtype = torch.long) * strides[a] for a, d in enumerate(max_dims)]
+        parts = []
+        for shape in shapes:
+            grid = axis_ranges[0][:shape[0]]
+            for a in range(1, ndim):
+                grid = grid.unsqueeze(-1) + axis_ranges[a][:shape[a]]
+            parts.append(grid.reshape(-1))
+
+        return max_dims, (parts[0] if len(parts) == 1 else cat(parts, dim = 0))
+
+    axis_ranges = [torch.arange(d, dtype = torch.long) for d in max_dims]
+    per_axis: list[list[Tensor]] = [[] for _ in range(ndim)]
 
     for shape in shapes:
         total = math.prod(shape)
         stride = total
 
-        for axis, size in enumerate(shape):
+        for a, size in enumerate(shape):
             stride //= size
-            vals = per_axis[axis]
+            r = axis_ranges[a][:size]
+            if stride > 1:
+                r = r.unsqueeze(1).expand(size, stride).reshape(-1)
+            reps = total // (size * stride)
+            if reps > 1:
+                r = r.unsqueeze(0).expand(reps, -1).reshape(-1)
+            per_axis[a].append(r)
 
-            for _ in range(total // (size * stride)):
-                for coord in range(size):
-                    vals.extend([coord] * stride)
-
-    return tuple(tensor(vals, device = device, dtype = torch.long) for vals in per_axis)
+    return None, tuple(parts[0] if len(parts) == 1 else cat(parts, dim = 0) for parts in per_axis)
 
 # compiled plan components
 
-class TimeSchedule(NamedTuple):
+@dataclass(eq = False)
+class TimeSchedule:
     max_modalities: int
-    counts: Tensor
-    counts_col: Tensor
-    arange: Tensor
+    num_modalities: tuple[int, ...]
+    uniform_count: float | None = None # scalar count when all samples share the same modality count (zero H2D)
+    counts: Tensor | None = None
+    counts_col: Tensor | None = None
+    arange_row: Tensor | None = None
 
     @classmethod
-    def build(cls, num_modalities: list[int], device) -> TimeSchedule:
+    def build(cls, num_modalities: list[int], model, device) -> TimeSchedule:
         max_m = max(num_modalities, default = 0)
-        counts = tensor(num_modalities, device = device, dtype = torch.long)
+        uniform = float(max_m) if (max_m > 1 and all(c == max_m for c in num_modalities)) else None
+        arange_row = _get_arange(model, device, max_m).unsqueeze(0) if max_m > 1 else None
         return cls(
             max_modalities = max_m,
-            counts = counts,
-            counts_col = counts.float().unsqueeze(1),
-            arange = torch.arange(max_m, device = device, dtype = torch.long)
+            num_modalities = tuple(num_modalities),
+            uniform_count = uniform,
+            arange_row = arange_row
         )
+
+    def _ensure_counts(self, device) -> Tensor:
+        if not exists(self.counts):
+            self.counts = tensor(self.num_modalities, device = device, dtype = torch.long)
+            self.counts_col = self.counts.float().unsqueeze(1)
+        return self.counts
 
     def sample(
         self,
@@ -1843,15 +2216,21 @@ class TimeSchedule(NamedTuple):
             if max_m == 0:
                 times = torch.empty((batch, 0), device = device, dtype = torch.float)
             elif exists(times_fn):
-                times = times_fn(self.counts)
+                times = times_fn(self._ensure_counts(device))
                 if times.device != device:
                     times = times.to(device, non_blocking = True)
             elif max_m == 1:
                 # floor(rand * num_mod) is identically 0 when max_modalities == 1
                 times = torch.rand((batch, 1), device = device)
             else:
-                rand_num = torch.floor(torch.rand((batch, 1), device = device) * self.counts_col)
-                prev_decoded = self.arange.unsqueeze(0) < rand_num
+                if exists(self.uniform_count):
+                    scale = self.uniform_count
+                else:
+                    self._ensure_counts(device)
+                    scale = self.counts_col
+
+                rand_num = torch.floor(torch.rand((batch, 1), device = device) * scale)
+                prev_decoded = self.arange_row < rand_num
                 times = torch.where(prev_decoded, 0.5, torch.rand((batch, 1), device = device))
         elif times.device != device:
             times = times.to(device, non_blocking = True)
@@ -1884,33 +2263,38 @@ class TextPlan:
             return None
 
         if self.mode == 'span':
-            if isinstance(self.span, slice) and self.span.start == self.span.stop:
-                return None
-            return stack_to_device(user_text, device).to(self.template.dtype)
+            staged = stack_to_device(user_text, device)
+        else:
+            chunks = [t.reshape(1) if t.ndim == 0 else t for t in user_text] if self.has_scalars else user_text
+            staged = cat_to_device(chunks, 0, device)
 
-        if self.mode == 'indexed' and not exists(self.dest_idx):
-            return None
-
-        chunks = [t.reshape(1) if t.ndim == 0 else t for t in user_text] if self.has_scalars else user_text
-        return cat_to_device(chunks, 0, device).to(self.template.dtype)
+        target_dtype = self.template.dtype
+        return staged if staged.dtype == target_dtype else staged.to(target_dtype)
 
     def fill(self, staged: Tensor | None, model, prob_uncond: float, device) -> Tensor:
         if self.mode == 'none':
             buf = self.template
+            owns_buf = False
         elif self.mode == 'dense':
             buf = staged.reshape_as(self.template)
+            owns_buf = False
         else:
             buf = self.template.clone()
+            owns_buf = True
 
             if exists(staged):
                 if self.mode == 'span':
                     buf[:, self.span] = staged
-                elif exists(self.dest_idx):
+                else:
                     buf.view(-1).index_copy_(0, self.dest_idx, staged)
 
         if model.training and prob_uncond > 0:
             drop_sample = torch.rand((buf.shape[0], 1), device = device) < prob_uncond
-            buf = buf.masked_fill(drop_sample & self.user_mask, model.null_text_id)
+            drop_mask = drop_sample & self.user_mask
+            if owns_buf:
+                buf.masked_fill_(drop_mask, model.null_text_id)
+            else:
+                buf = buf.masked_fill(drop_mask, model.null_text_id)
 
         return buf
 
@@ -1949,6 +2333,8 @@ class GroupPlan:
     record_enc_shapes: tuple[tuple[int, ...], ...] = ()
     record_offsets: tuple[tuple[int, int], ...] = ()
     scatter_offsets: tuple[int, ...] = ()
+    pos_emb_grid_shape: tuple[int, ...] | None = None
+    pos_emb_grid_idx: Tensor | None = None
     pos_emb_axis_idx: tuple[Tensor, ...] | None = None
     extract_sel: slice | Tensor | None = None
 
@@ -1969,7 +2355,7 @@ class GroupPlan:
     ) -> tuple[GroupOutput, tuple[int, ...] | None, tuple[tuple[int, ...], ...] | None]:
 
         mod = model.get_modality_info(self.modality_type)
-        tensors = mod_tensors if self.mod_indices is None else [mod_tensors[i] for i in self.mod_indices]
+        tensors = [mod_tensors[i] for i in self.mod_indices] if exists(self.mod_indices) else mod_tensors
         need_times = return_loss or need_clean_ref
         times_vec = self.gather_times(times_aligned) if need_times else None
         cf = self.channel_first
@@ -2010,7 +2396,7 @@ class GroupPlan:
                 if all(l == rec_lens[0] for l in rec_lens):
                     self.flat_uniform_len = rec_lens[0]
                 else:
-                    self.flat_repeat_idx = tensor([i for i, l in enumerate(rec_lens) for _ in range(l)], device = device, dtype = torch.long)
+                    self.flat_repeat_idx = _from_long_array(_repeat_index_array(rec_lens)).to(device)
 
             latent = cat_to_device([_flatten_latent(t, cf) for t in tensors], 1 if cf else 0, device)
 
@@ -2026,9 +2412,7 @@ class GroupPlan:
         # 2. noise & flow target
 
         if return_loss:
-            noise = torch.randn_like(latent)
-            flow = latent - noise
-            noised = torch.addcmul(noise, flow, t_scale)
+            noise, flow, noised = _noise_flow(latent, t_scale)
         else:
             noised = latent
             noise = flow = None
@@ -2036,10 +2420,10 @@ class GroupPlan:
         # 3. project latent -> model space
 
         if self.mode == 'stacked':
-            projected = mod.latent_to_model(noised)
+            projected = _fast_latent_to_model(mod.latent_to_model, noised, cf, is_flat = False)
             proj_axial = tuple(projected.shape[1:-1])
         else:
-            projected = _apply_flat_proj(mod.latent_to_model, noised, cf)
+            projected = _fast_latent_to_model(mod.latent_to_model, noised, cf, is_flat = True)
             proj_axial = None
 
         packed = projected.reshape(-1, model.dim)
@@ -2050,6 +2434,9 @@ class GroupPlan:
         if self.mode == 'stacked':
             pos_emb = _combine_axial_grid(factorized, self.proj_shape)
             packed = (g_out.packed.view(len(self.batch_indices), self.proj_length, -1) + pos_emb).reshape(-1, pos_emb.shape[-1])
+        elif exists(self.pos_emb_grid_idx):
+            grid = _combine_axial_grid(factorized, self.pos_emb_grid_shape)
+            packed = g_out.packed + grid.index_select(0, self.pos_emb_grid_idx)
         else:
             axis_idx = self.pos_emb_axis_idx
             pos_emb = factorized[0].index_select(0, axis_idx[0])
@@ -2062,7 +2449,7 @@ class GroupPlan:
         return g_out._replace(packed = packed)
 
     def extract_embed(self, embed: Tensor, part_locals: list[int] | None, dim: int) -> Tensor:
-        if part_locals is None:
+        if not exists(part_locals):
             if isinstance(self.extract_sel, slice):
                 return embed[:, self.extract_sel]
             return embed.reshape(-1, dim).index_select(0, self.extract_sel)
@@ -2075,16 +2462,16 @@ class GroupPlan:
 
     def filter_participants(self, custom_weights, device):
         n_recs = len(self.batch_indices)
-        if custom_weights is None:
+        if not exists(custom_weights):
             return True, False, None, None
 
-        mod_idxs = tuple(range(n_recs)) if self.mod_indices is None else self.mod_indices
+        mod_idxs = default(self.mod_indices, tuple(range(n_recs)))
         part_locals, part_weights, has_non_unit = [], [], False
 
         for li, gm_idx in enumerate(mod_idxs):
             spec = custom_weights.get(gm_idx)
 
-            if spec is None:
+            if not exists(spec):
                 part_locals.append(li)
                 part_weights.append(1.0)
                 continue
@@ -2148,7 +2535,7 @@ class GroupPlan:
             if model.model_output_clean:
                 g_embed = _clean_to_flow(g_embed, g_clean, g_times, model.eps)
 
-            pred_flow = mod.model_to_latent(g_embed)
+            pred_flow = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = False)
             tok_count = target_flow.numel() // (n_part * target_flow.shape[1 if cf else -1])
             lengths = (tok_count,) * n_part
         else:
@@ -2167,7 +2554,7 @@ class GroupPlan:
             if model.model_output_clean:
                 g_embed = _clean_to_flow(g_embed, g_clean, g_ft, model.eps)
 
-            pred_flow = _apply_flat_proj(mod.model_to_latent, g_embed, cf)
+            pred_flow = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = True)
             lengths = [self.record_proj_lengths[li] for li in locals_iter]
 
         # flow MSE sum
@@ -2180,13 +2567,13 @@ class GroupPlan:
         # optional per-instance pred_flows & reconstruction losses
 
         if is_stacked:
-            if pred_slots is not None:
+            if exists(pred_slots):
                 for k, (li, pf_i) in enumerate(zip(locals_iter, pred_flow.unbind(0))):
                     t_i = self.type_scan_indices[li]
                     pred_slots[mtype][t_i] = pf_i
-                    weight_slots[mtype][t_i] = (1.0 if part_weights is None else part_weights[k], pf_i)
+                    weight_slots[mtype][t_i] = (part_weights[k] if exists(part_weights) else 1.0, pf_i)
 
-            if recon_slots is not None:
+            if exists(recon_slots):
                 sq_err = (g_noise + pred_flow * (1. - append_dims(g_times, pred_flow.ndim - 1)) - g_noised) ** 2
 
                 if not has_non_unit:
@@ -2195,7 +2582,7 @@ class GroupPlan:
                 else:
                     for k, li in enumerate(locals_iter):
                         recon_slots[mtype][self.type_scan_indices[li]] = weighted_token_loss(sq_err[k], part_weights[k], cf)
-        elif pred_slots is not None or recon_slots is not None:
+        elif exists(pred_slots) or exists(recon_slots):
             pred_cur = 0
 
             for k, li in enumerate(locals_iter):
@@ -2204,13 +2591,13 @@ class GroupPlan:
                 t_i = self.type_scan_indices[li]
                 pf_i = _flat_slice(pred_flow, pred_cur, pred_cur + ln, cf).reshape(enc_shape)
                 pred_cur += ln
-                w_val = 1.0 if part_weights is None else part_weights[k]
+                w_val = part_weights[k] if exists(part_weights) else 1.0
 
-                if pred_slots is not None:
+                if exists(pred_slots):
                     pred_slots[mtype][t_i] = pf_i
                     weight_slots[mtype][t_i] = (w_val, pf_i)
 
-                if recon_slots is not None:
+                if exists(recon_slots):
                     s0, e0 = self.record_offsets[li]
                     noise_i = _flat_slice(g_out.noise, s0, e0, cf).reshape(enc_shape)
                     noised_i = _flat_slice(g_out.noised, s0, e0, cf).reshape(enc_shape)
@@ -2218,9 +2605,28 @@ class GroupPlan:
 
         return mse_sum
 
+def _assemble_uniform_cat(text_buf: Tensor, mod_emb: Tensor, s: int, e: int, seq_len: int, text_embed: nn.Module) -> Tensor:
+    # fast path for uniform single-modality layouts (e.g. MNIST, image captioning):
+    # direct cat along sequence dim with zero scatter/gather and zero-copy slice backward
+
+    right_len = seq_len - e
+
+    if s == 0 and right_len == 0:
+        return mod_emb
+    if right_len == 0:
+        return cat((text_embed(text_buf[:, :s].clamp_min(0)), mod_emb), dim = 1)
+    if s == 0:
+        return cat((mod_emb, text_embed(text_buf[:, e:seq_len].clamp_min(0))), dim = 1)
+
+    t_ids = cat((text_buf[:, :s], text_buf[:, e:seq_len]), dim = 1)
+    t_ids.clamp_min_(0)
+    t_left, t_right = text_embed(t_ids).split((s, right_len), dim = 1)
+    return cat((t_left, mod_emb, t_right), dim = 1)
+
 class PreparedBatch(NamedTuple):
     plan: CompiledPlan
     tokens: Tensor # (B, seq_len, dim)
+    text_buf: Tensor # (B, max_len) contiguous
     text_labels: Tensor | None # (B, seq_len)
     text_weights: Tensor | None
     times: Tensor
@@ -2244,20 +2650,44 @@ class CompiledPlan:
     text_plan: TextPlan
     groups: list[GroupPlan]
     num_records_per_type: tuple[int, ...]
-    non_mod_idx: Tensor | None
+    non_mod_buf_idx: Tensor | None # flat index into contiguous text_buf.view(-1)
     token_dest_idx: Tensor | None
-    text_loss_sel: str | Tensor | None # None (empty), 'all', or 1D flat_idx
+    uniform_cat_span: tuple[int, int] | None # (mod_start, mod_end) when single uniform stacked group spans all samples
+    text_loss_sel: str | Tensor | None # None (empty), 'all', or 1D flat_idx into embed.view(-1, dim)
+    text_loss_buf_sel: Tensor | None # 1D flat_idx into contiguous text_buf.view(-1) for valid labels
     sample_item_spans: tuple[tuple[tuple[str, int, int, int, int, int], ...], ...]
-    modality_positions_tensor: Tensor # (B, max(1, max_m), 3)
+    modality_positions: tuple[tuple[tuple[int, int, int], ...], ...]
     last_modality_proj_length: int
     is_any_modality: Tensor # Bool(B, seq_len)
     rotary_positions: Tensor # Long(B, seq_len)
+    attn_row_end: Tensor # Long(B, seq_len) - exclusive key end per query token (causal + bidirectional modality blocks)
     max_rotary_pos_plus_one: int
-    modality_loss_weights: Tensor # Float(num_modalities)
-    pos_emb_max_dims: dict[int, Tensor]
+    modality_loss_weight_vals: tuple[float, ...]
+    pos_emb_max_dims: dict[int, tuple[int, ...]]
     pos_emb_coords: dict[int, tuple[Tensor, ...]]
     attn_mask_base_key: tuple
+    _modality_positions_tensor: Tensor | None = None
+    _modality_loss_weights: Tensor | None = None
     _rotary_emb_cache: tuple | None = None
+
+    @property
+    def modality_positions_tensor(self) -> Tensor:
+        # lazily built on device only when needed (CUDA flex_attention)
+        if not exists(self._modality_positions_tensor):
+            m_pad = max(1, self.time_schedule.max_modalities)
+            padded = [
+                list(m) if len(m) == m_pad else [*m, *((0, 0, 0),) * (m_pad - len(m))]
+                for m in self.modality_positions
+            ]
+            self._modality_positions_tensor = tensor(padded, device = self.device, dtype = torch.long)
+        return self._modality_positions_tensor
+
+    @property
+    def modality_loss_weights(self) -> Tensor:
+        # lazily built on device only when reconstruction loss is enabled
+        if not exists(self._modality_loss_weights):
+            self._modality_loss_weights = tensor(self.modality_loss_weight_vals, device = self.device, dtype = torch.float)
+        return self._modality_loss_weights
 
     def apply_pos_embs(self, group_outputs: list[GroupOutput], model) -> list[GroupOutput]:
         if not self.need_axial_pos_emb or not self.pos_emb_max_dims:
@@ -2273,16 +2703,25 @@ class CompiledPlan:
             for gp, g_out in zip(self.groups, group_outputs)
         ]
 
-    def assemble_tokens(self, text_seq: Tensor, group_outputs: list[GroupOutput], model) -> Tensor:
+    def assemble_tokens(self, text_buf: Tensor, group_outputs: list[GroupOutput], model) -> Tensor:
         if not self.groups:
+            text_seq = text_buf if self.seq_len == self.max_len else text_buf[:, :self.seq_len]
             return model.text_embed(text_seq.clamp_min(0))
 
-        text_emb = model.text_embed(text_seq.reshape(-1).index_select(0, self.non_mod_idx).clamp_min(0))
+        if exists(self.uniform_cat_span):
+            s, e = self.uniform_cat_span
+            mod_emb = group_outputs[0].packed.view(self.batch, e - s, model.dim)
+            return _assemble_uniform_cat(text_buf, mod_emb, s, e, self.seq_len, model.text_embed)
+
+        text_ids = text_buf.view(-1).index_select(0, self.non_mod_buf_idx)
+        text_ids.clamp_min_(0)
+        text_emb = model.text_embed(text_ids)
         combined = cat((text_emb, *(g.packed for g in group_outputs)), dim = 0)
         total_slots = self.batch * self.seq_len
         alloc = torch.empty if self.token_dest_idx.numel() == total_slots else torch.zeros
         buf = alloc((total_slots, model.dim), device = self.device, dtype = combined.dtype)
-        return buf.index_copy(0, self.token_dest_idx, combined).view(self.batch, self.seq_len, model.dim)
+        buf.index_copy_(0, self.token_dest_idx, combined)
+        return buf.view(self.batch, self.seq_len, model.dim)
 
     def compute_times_cond(self, times_aligned: Tensor) -> Tensor:
         max_m = self.time_schedule.max_modalities
@@ -2300,7 +2739,7 @@ class CompiledPlan:
         if tokens_seen == 0 and not rotary_module.learned_freq and not rotary_module.freqs.requires_grad:
             cache_key = (id(rotary_module), rotary_module.freqs._version, rotary_module.freqs.dtype)
             cached = self._rotary_emb_cache
-            if cached is not None and cached[0] == cache_key:
+            if exists(cached) and cached[0] == cache_key:
                 return cached[1]
 
             emb = rotary_module(self.rotary_positions)
@@ -2317,14 +2756,11 @@ class CompiledPlan:
         key = (self.attn_mask_base_key, excluded_key)
 
         def build():
-            seq = torch.arange(self.seq_len, device = self.device)
-            is_causal = seq.unsqueeze(1) >= seq.unsqueeze(0)
-            _, offsets, length = self.modality_positions_tensor.unbind(dim = -1)
-            is_modality = (
-                (seq.view(1, 1, -1, 1) >= offsets.view(*offsets.shape, 1, 1)) &
-                (seq.view(1, 1, 1, -1) < (offsets + length).view(*offsets.shape, 1, 1))
-            )
-            mask = is_causal | is_modality.any(dim = 1)
+            if self.seq_len == 0:
+                return torch.empty((self.batch, 0, 0), device = self.device, dtype = torch.bool)
+
+            seq = _get_arange(model, self.device, self.seq_len)
+            mask = seq.view(1, 1, -1) < self.attn_row_end.unsqueeze(-1)
 
             if exists(excluded_spans):
                 starts, ends = excluded_spans.unbind(dim = -1)
@@ -2395,21 +2831,22 @@ class CompiledPlan:
         # project `to_text_logits` only on valid non-modality label positions + fused cross_entropy
 
         sel = self.text_loss_sel
-        if sel is None:
+        if not exists(sel):
             return model.zero
 
-        labels, weights = prep.text_labels, prep.text_weights
+        weights = prep.text_weights
 
         if sel == 'all':
             valid_embed = embed.reshape(-1, model.dim)
-            valid_labels = labels.reshape(-1)
+            valid_labels = prep.text_buf[:, 1:].reshape(-1)
+            valid_labels = valid_labels.masked_fill(valid_labels == model.null_text_id, model.ignore_index)
             valid_weights = weights.reshape(-1) if exists(weights) else None
         else:
             valid_embed = embed.reshape(-1, model.dim).index_select(0, sel)
-            valid_labels = labels.reshape(-1).index_select(0, sel)
+            valid_labels = prep.text_buf.view(-1).index_select(0, self.text_loss_buf_sel)
+            valid_labels.masked_fill_(valid_labels == model.null_text_id, model.ignore_index)
             valid_weights = weights.reshape(-1).index_select(0, sel) if exists(weights) else None
 
-        valid_labels = valid_labels.masked_fill(valid_labels == model.null_text_id, model.ignore_index)
         valid_logits = model.to_text_logits(valid_embed)
 
         if not exists(valid_weights):
@@ -2438,14 +2875,14 @@ class CompiledPlan:
                 embed, g_out, prep.record_custom_weights, model, self.device,
                 pred_slots = pred_slots, weight_slots = weight_slots, recon_slots = recon_slots
             )
-            if mse_sum is not None:
+            if exists(mse_sum):
                 m = gp.modality_type
-                loss_sums[m] = mse_sum if loss_sums[m] is None else (loss_sums[m] + mse_sum)
+                loss_sums[m] = (loss_sums[m] + mse_sum) if exists(loss_sums[m]) else mse_sum
 
-        flow_losses = [s / self.total_tokens for s in loss_sums if s is not None]
-        pred_flows = [[x for x in slots if x is not None] for slots in pred_slots] if need_pred_flows else None
-        recon_losses = [[x for x in slots if x is not None] for slots in recon_slots] if has_recon_loss else [[] for _ in range(num_types)]
-        weight_specs = [[x for x in slots if x is not None] for slots in weight_slots] if need_pred_flows else None
+        flow_losses = [s / self.total_tokens for s in loss_sums if exists(s)]
+        pred_flows = [[x for x in slots if exists(x)] for slots in pred_slots] if need_pred_flows else None
+        recon_losses = [[x for x in slots if exists(x)] for slots in recon_slots] if has_recon_loss else [[] for _ in range(num_types)]
+        weight_specs = [[x for x in slots if exists(x)] for slots in weight_slots] if need_pred_flows else None
         return flow_losses, pred_flows, recon_losses, weight_specs
 
 # plan compilation
@@ -2453,13 +2890,12 @@ class CompiledPlan:
 def _resolve_groups(
     raw_sig: tuple,
     model,
-    device,
     *,
     strategy: str,
     run_encoders: bool,
     need_axial_pos_emb: bool,
     max_modalities: int
-) -> tuple[list[GroupPlan], list[tuple[int, ...]], int, dict[int, int]]:
+) -> tuple[list[GroupPlan], list[tuple[int, ...]], int, dict[int, int], list[tuple[int, Tensor]]]:
 
     records_by_type: dict[int, list[tuple[int, int, int, int, tuple[int, ...]]]] = defaultdict(list)
     type_counts: dict[int, int] = defaultdict(int)
@@ -2516,18 +2952,19 @@ def _resolve_groups(
 
     groups: list[GroupPlan] = []
     full_mod_indices: list[tuple[int, ...]] = []
+    deferred_time_sels: list[tuple[int, Tensor]] = []
 
-    for mtype, mode, recs in raw_specs:
+    for g_idx, (mtype, mode, recs) in enumerate(raw_specs):
         mod = model.get_modality_info(mtype)
         has_encoder = run_encoders and exists(mod.encoder)
         mod_indices = tuple(r[0] for r in recs)
-        n_recs = len(recs)
-        is_all_mods = (n_recs == global_mod_idx and mod_indices == tuple(range(global_mod_idx)))
+        is_all_mods = (len(recs) == global_mod_idx and mod_indices == tuple(range(global_mod_idx)))
 
         flat_t = tuple(r[2] * max_modalities + r[3] for r in recs)
-        t_first = flat_t[0]
-        t_contig = all(flat_t[i] == t_first + i for i in range(1, n_recs))
-        time_sel = slice(t_first, t_first + n_recs) if t_contig else tensor(flat_t, device = device, dtype = torch.long)
+        time_sel = _constant_step_slice(flat_t)
+        if not exists(time_sel):
+            deferred_time_sels.append((g_idx, _from_long_array(array.array('q', flat_t))))
+            time_sel = slice(0, 0)
 
         enc_subgroups = None
         if mode == 'flat' and has_encoder:
@@ -2550,53 +2987,348 @@ def _resolve_groups(
         ))
         full_mod_indices.append(mod_indices)
 
-    return groups, full_mod_indices, global_mod_idx, type_counts
+    return groups, full_mod_indices, global_mod_idx, type_counts, deferred_time_sels
 
-def _build_text_plan(
+def _populate_group_shapes(
+    gp: GroupPlan,
+    mod_idxs: tuple[int, ...],
+    enc_shapes: tuple[tuple[int, ...], ...],
+    proj_axial: tuple[int, ...] | None,
+    proj_axial_by_mod: list[tuple[int, ...]],
+    proj_len_by_mod: list[int],
+    arena: _DeviceArena
+) -> None:
+
+    n_recs = len(mod_idxs)
+    gp.record_enc_shapes = enc_shapes
+
+    if gp.mode == 'stacked':
+        proj_len = math.prod(proj_axial)
+        gp.proj_shape = proj_axial
+        gp.proj_length = proj_len
+        gp.record_proj_shapes = (proj_axial,) * n_recs
+        gp.record_proj_lengths = (proj_len,) * n_recs
+        gp.record_offsets = tuple((i * proj_len, (i + 1) * proj_len) for i in range(n_recs))
+    else:
+        rec_shapes = tuple(s[1:] if gp.channel_first else s[:-1] for s in enc_shapes)
+        rec_lens = tuple(math.prod(s) for s in rec_shapes)
+        offsets, cur = [], 0
+        for ln in rec_lens:
+            offsets.append((cur, cur + ln))
+            cur += ln
+
+        gp.record_proj_shapes = rec_shapes
+        gp.record_proj_lengths = rec_lens
+        gp.record_offsets = tuple(offsets)
+        gp.proj_length = cur
+
+        if not exists(gp.flat_uniform_len) and not exists(gp.flat_repeat_idx):
+            if all(l == rec_lens[0] for l in rec_lens):
+                gp.flat_uniform_len = rec_lens[0]
+            else:
+                arena.bind(gp, 'flat_repeat_idx', _from_long_array(_repeat_index_array(rec_lens)))
+
+        if gp.has_pos_emb:
+            grid_shape, idx_cpu = _flat_axial_indices_cpu(rec_shapes, cur)
+            if exists(grid_shape):
+                gp.pos_emb_grid_shape = grid_shape
+                arena.bind(gp, 'pos_emb_grid_idx', idx_cpu)
+            else:
+                arena.bind_tuple(gp, 'pos_emb_axis_idx', idx_cpu)
+
+    for g_i, p_ax, p_ln in zip(mod_idxs, gp.record_proj_shapes, gp.record_proj_lengths):
+        proj_axial_by_mod[g_i] = p_ax
+        proj_len_by_mod[g_i] = p_ln
+
+class _SequenceLayout(NamedTuple):
+    max_len: int
+    seq_len: int
+    total_tokens: int
+    text_mode: str
+    text_span: int | slice | None
+    has_scalars: bool
+    template: _ArenaSlot
+    user_mask: _ArenaSlot
+    text_dest: _ArenaSlot | None
+    is_any_modality: _ArenaSlot
+    rotary_positions: _ArenaSlot
+    attn_row_end: _ArenaSlot
+    time_cond_map: _ArenaSlot | None
+    sample_item_spans: tuple[tuple[tuple[str, int, int, int, int, int], ...], ...]
+    modality_positions: tuple[tuple[tuple[int, int, int], ...], ...]
+    scatter_by_mod: list[int]
+    last_mod_proj_len: int
+    max_rotary_pos_plus_one: int
+    type_tok_counts: list[int]
+    pos_emb_shapes_by_type: dict[int, list[tuple[int, ...]]]
+    is_any_mod_cpu: Tensor
+    text_or_meta_cpu: Tensor
+
+def _build_text_buffers(
     batch: int,
     max_len: int,
-    meta_chunks_all,
-    user_spans_all,
+    meta_writes_all: list[list[tuple[int, array.array | int, bool]]],
+    user_spans_all: list[list[tuple[int, int, bool]]],
     text_count: int,
-    has_scalars: bool,
     is_dense_text: bool,
-    device
-) -> tuple[TextPlan, Tensor]:
+    arena: _DeviceArena
+) -> tuple[str, int | slice | None, _ArenaSlot, _ArenaSlot, _ArenaSlot | None, Tensor]:
 
-    template = torch.full((batch, max_len), -1, device = device, dtype = torch.long)
-    user_mask_cpu = torch.zeros((batch, max_len), dtype = torch.bool)
-    text_or_meta_cpu = torch.zeros((batch, max_len), dtype = torch.bool)
+    buf_cells = batch * max_len
+    tmpl_arr = _fill_q(-1, buf_cells)
+    user_mask_ba = bytearray(buf_cells)
+    text_or_meta_ba = bytearray(buf_cells)
 
-    for b, chunks in enumerate(meta_chunks_all):
-        for off, chunk, is_cfg_text in chunks:
-            c_len = chunk.shape[0]
-            if c_len > 0:
-                template[b, off:(off + c_len)] = chunk
-                text_or_meta_cpu[b, off:(off + c_len)] = True
+    for b, writes in enumerate(meta_writes_all):
+        row = b * max_len
+        for off, val, is_cfg_text in writes:
+            pos = row + off
+            if type(val) is int:
+                tmpl_arr[pos] = val
+                text_or_meta_ba[pos] = 1
                 if is_cfg_text:
-                    user_mask_cpu[b, off:(off + c_len)] = True
+                    user_mask_ba[pos] = 1
+            else:
+                ln = len(val)
+                tmpl_arr[pos : pos + ln] = val
+                text_or_meta_ba[pos : pos + ln] = _ones_bytes(ln)
+                if is_cfg_text:
+                    user_mask_ba[pos : pos + ln] = _ones_bytes(ln)
 
     for b, spans in enumerate(user_spans_all):
+        row = b * max_len
         for start, end, _ in spans:
             if end > start:
-                user_mask_cpu[b, start:end] = True
-                text_or_meta_cpu[b, start:end] = True
+                ob = _ones_bytes(end - start)
+                user_mask_ba[row + start : row + end] = ob
+                text_or_meta_ba[row + start : row + end] = ob
 
-    user_mask = user_mask_cpu.to(device)
+    template = arena.stage(_from_long_array(tmpl_arr, (batch, max_len)))
+    user_mask = arena.stage(_from_bool_bytes(user_mask_ba, (batch, max_len)))
+    text_or_meta_cpu = _from_bool_bytes(text_or_meta_ba, (batch, max_len))
+
+    text_span = None
+    text_dest = None
 
     if text_count == 0:
-        tplan = TextPlan(template, user_mask, 'none', has_scalars = has_scalars)
+        text_mode = 'none'
     elif is_dense_text:
-        tplan = TextPlan(template, user_mask, 'dense', has_scalars = has_scalars)
+        text_mode = 'dense'
     elif batch > 0 and len(user_spans_all[0]) == 1 and all(s == user_spans_all[0] for s in user_spans_all[1:]):
         s0, e0, is_sc = user_spans_all[0][0]
-        tplan = TextPlan(template, user_mask, 'span', span = s0 if is_sc else slice(s0, e0), has_scalars = has_scalars)
+        if not is_sc and s0 == e0:
+            text_mode = 'none'
+        else:
+            text_mode = 'span'
+            text_span = s0 if is_sc else slice(s0, e0)
     else:
-        flat_dest = [b * max_len + p for b, spans in enumerate(user_spans_all) for s0, e0, _ in spans for p in range(s0, e0)]
-        dest_idx = tensor(flat_dest, device = device, dtype = torch.long) if flat_dest else None
-        tplan = TextPlan(template, user_mask, 'indexed', dest_idx = dest_idx, has_scalars = has_scalars)
+        spans = [(b * max_len + s0, e0 - s0) for b, sp in enumerate(user_spans_all) for s0, e0, _ in sp if e0 > s0]
+        if spans:
+            text_mode = 'indexed'
+            text_dest = arena.stage(_from_long_array(_spans_to_index_array(spans, buf_cells)))
+        else:
+            text_mode = 'none'
 
-    return tplan, text_or_meta_cpu
+    return text_mode, text_span, template, user_mask, text_dest, text_or_meta_cpu
+
+def _build_sequence_masks(
+    batch: int,
+    seq_len: int,
+    max_modalities: int,
+    num_modalities: int,
+    modality_positions: list[tuple[tuple[int, int, int], ...]],
+    arena: _DeviceArena
+) -> tuple[_ArenaSlot, _ArenaSlot, _ArenaSlot, _ArenaSlot | None, Tensor, list[int], int, int]:
+
+    seq_cells = batch * seq_len
+    is_any_mod_ba = bytearray(seq_cells)
+    rot_arr = _fill_q(0, seq_cells)
+    row_end_arr = _fill_q(0, seq_cells)
+    time_idx_arr = _fill_q(max_modalities, seq_cells) if max_modalities > 1 else None
+    ar_seq = _arange_q(seq_len + 1)
+
+    type_tok_counts = [0] * num_modalities
+    max_rotary_pos_plus_one = 1
+    last_mod_proj_len = 0
+
+    for b, mod_pos in enumerate(modality_positions):
+        row = b * seq_len
+        if seq_len > 0:
+            row_end_arr[row : row + seq_len] = ar_seq[1 : seq_len + 1]
+
+        if mod_pos:
+            last_mod_proj_len = max(last_mod_proj_len, mod_pos[-1][2])
+
+        prev = 0
+        rot = 0
+        for m_i, (mtype, off, ln) in enumerate(mod_pos):
+            s, e = off, min(off + ln, seq_len)
+            if e <= s:
+                continue
+
+            if s > prev:
+                gap = s - prev
+                rot_arr[row + prev : row + s] = ar_seq[rot : rot + gap]
+                rot += gap
+
+            span_len = e - s
+            is_any_mod_ba[row + s : row + e] = _ones_bytes(span_len)
+            rot_arr[row + s : row + e] = _fill_q(rot, span_len)
+            row_end_arr[row + s : row + e] = _fill_q(e, span_len)
+            if exists(time_idx_arr):
+                time_idx_arr[row + s : row + e] = _fill_q(m_i, span_len)
+
+            type_tok_counts[mtype] += span_len
+            rot += 1
+            prev = e
+
+        if prev < seq_len:
+            gap = seq_len - prev
+            rot_arr[row + prev : row + seq_len] = ar_seq[rot : rot + gap]
+            rot += gap
+
+        if seq_len > 0 and rot > max_rotary_pos_plus_one:
+            max_rotary_pos_plus_one = rot
+
+    is_any_mod_cpu = _from_bool_bytes(is_any_mod_ba, (batch, seq_len))
+    is_any_modality = arena.stage(is_any_mod_cpu)
+    rotary_positions = arena.stage(_from_long_array(rot_arr, (batch, seq_len)))
+    attn_row_end = arena.stage(_from_long_array(row_end_arr, (batch, seq_len)))
+    time_cond_map = arena.stage(_from_long_array(time_idx_arr, (batch, seq_len))) if exists(time_idx_arr) else None
+
+    return is_any_modality, rotary_positions, attn_row_end, time_cond_map, is_any_mod_cpu, type_tok_counts, last_mod_proj_len, max_rotary_pos_plus_one
+
+def _build_sequence_layout(
+    sig: tuple[tuple, ...],
+    proj_axial_by_mod: list[tuple[int, ...]],
+    proj_len_by_mod: list[int],
+    model,
+    arena: _DeviceArena,
+    batch: int,
+    max_modalities: int,
+    total_mod_count: int,
+    *,
+    prepend_sos_eos: bool,
+    return_loss: bool,
+    return_embed: bool,
+    need_axial_pos_emb: bool
+) -> _SequenceLayout:
+    # walk the batch signature once to compute token offsets and stage CPU layout buffers into `arena`
+
+    sos_id = int(model.sos_id)
+    eos_id = int(model.eos_id)
+    has_pos_emb_by_type = tuple(
+        need_axial_pos_emb and exists(model.get_modality_info(m).pos_emb_mlp)
+        for m in range(model.num_modalities)
+    )
+    local_meta_cache: dict[tuple[tuple[int, ...], int], tuple[array.array, int]] = {}
+
+    total_lens: list[int] = []
+    meta_writes_all: list[list[tuple[int, array.array | int, bool]]] = []
+    user_spans_all: list[list[tuple[int, int, bool]]] = []
+    modality_positions: list[tuple[tuple[int, int, int], ...]] = []
+    sample_item_spans = []
+    scatter_by_mod = [0] * total_mod_count
+    pos_emb_shapes_by_type: dict[int, list[tuple[int, ...]]] = defaultdict(list)
+    text_idx = mod_idx = 0
+    has_scalars = False
+
+    for sample_sig in sig:
+        offset = 0
+        meta_writes: list[tuple[int, array.array | int, bool]] = []
+        user_spans: list[tuple[int, int, bool]] = []
+        mod_pos: list[tuple[int, int, int]] = []
+        item_spans = []
+
+        if prepend_sos_eos:
+            meta_writes.append((0, sos_id, True))
+            offset = 1
+
+        for entry in sample_sig:
+            if type(entry) is int:
+                is_scalar = (entry == -1)
+                has_scalars |= is_scalar
+                t_len = 1 if is_scalar else entry
+                user_spans.append((offset, offset + t_len, is_scalar))
+                item_spans.append(('text', text_idx, offset, offset, offset + t_len, t_len))
+                text_idx += 1
+                offset += t_len
+                continue
+
+            mtype, _ = entry
+            p_axial, p_len = proj_axial_by_mod[mod_idx], proj_len_by_mod[mod_idx]
+            precede = succeed = 0
+
+            if not return_embed:
+                mk = (p_axial, mtype)
+                meta = local_meta_cache.get(mk)
+                if not exists(meta):
+                    meta = _get_cached_meta_ints(model, p_axial, mtype)
+                    local_meta_cache[mk] = meta
+                prefix_arr, eom_id = meta
+                precede, succeed = len(prefix_arr), 1
+                meta_writes.append((offset, prefix_arr, False))
+                meta_writes.append((offset + precede + p_len, eom_id, False))
+
+            scatter_off = offset + precede
+            item_end = scatter_off + p_len + succeed
+            scatter_by_mod[mod_idx] = scatter_off
+            mod_pos.append((mtype, scatter_off, p_len))
+            item_spans.append(('modality', mod_idx, offset, scatter_off, item_end, p_len))
+
+            if has_pos_emb_by_type[mtype]:
+                pos_emb_shapes_by_type[mtype].append(p_axial)
+
+            mod_idx += 1
+            offset = item_end
+
+        if prepend_sos_eos:
+            meta_writes.append((offset, eos_id, True))
+            offset += 1
+
+        total_lens.append(offset)
+        meta_writes_all.append(meta_writes)
+        user_spans_all.append(user_spans)
+        modality_positions.append(tuple(mod_pos))
+        sample_item_spans.append(tuple(item_spans))
+
+    max_len = max(total_lens, default = 0)
+    total_tokens = sum(total_lens)
+    seq_len = (max_len - 1) if (return_loss and max_len > 0) else max_len
+    is_dense_text = (total_mod_count == 0 and not prepend_sos_eos and all(l == max_len for l in total_lens))
+
+    text_mode, text_span, template, user_mask, text_dest, text_or_meta_cpu = _build_text_buffers(
+        batch, max_len, meta_writes_all, user_spans_all, text_idx, is_dense_text, arena
+    )
+
+    is_any_modality, rotary_positions, attn_row_end, time_cond_map, is_any_mod_cpu, type_tok_counts, last_mod_proj_len, max_rotary_pos_plus_one = _build_sequence_masks(
+        batch, seq_len, max_modalities, model.num_modalities, modality_positions, arena
+    )
+
+    return _SequenceLayout(
+        max_len = max_len,
+        seq_len = seq_len,
+        total_tokens = total_tokens,
+        text_mode = text_mode,
+        text_span = text_span,
+        has_scalars = has_scalars,
+        template = template,
+        user_mask = user_mask,
+        text_dest = text_dest,
+        is_any_modality = is_any_modality,
+        rotary_positions = rotary_positions,
+        attn_row_end = attn_row_end,
+        time_cond_map = time_cond_map,
+        sample_item_spans = tuple(sample_item_spans),
+        modality_positions = tuple(modality_positions),
+        scatter_by_mod = scatter_by_mod,
+        last_mod_proj_len = last_mod_proj_len,
+        max_rotary_pos_plus_one = max_rotary_pos_plus_one,
+        type_tok_counts = type_tok_counts,
+        pos_emb_shapes_by_type = pos_emb_shapes_by_type,
+        is_any_mod_cpu = is_any_mod_cpu,
+        text_or_meta_cpu = text_or_meta_cpu
+    )
 
 def _compile_plan(
     scan: BatchScan,
@@ -2616,7 +3348,7 @@ def _compile_plan(
 ) -> tuple[CompiledPlan, list[GroupOutput], Tensor, Tensor, Tensor | None]:
 
     batch = len(scan.signature)
-    time_schedule = TimeSchedule.build(scan.num_modalities, device)
+    time_schedule = TimeSchedule.build(scan.num_modalities, model, device)
     max_modalities = time_schedule.max_modalities
 
     times, times_aligned, orig_times = time_schedule.sample(
@@ -2624,185 +3356,80 @@ def _compile_plan(
         need_velocity_matching, velocity_consistency_delta_time
     )
 
-    # 1. group and execute modalities once with validation to discover projected shapes
+    # 1. resolve modality groups and determine projected shapes (statically when shape-preserving
+    #    so every plan metadata tensor coalesces into ONE H2D transfer, or dynamically for encoders/UNets)
 
-    groups, full_mod_indices, total_mod_count, type_counts = _resolve_groups(
-        scan.signature, model, device,
+    groups, full_mod_indices, total_mod_count, type_counts, deferred_time_sels = _resolve_groups(
+        scan.signature, model,
         strategy = strategy, run_encoders = run_encoders,
         need_axial_pos_emb = need_axial_pos_emb, max_modalities = max_modalities
     )
 
+    arena = _DeviceArena()
     need_clean_ref = model.model_output_clean and (return_loss or return_embed)
     proj_axial_by_mod = [()] * total_mod_count
     proj_len_by_mod = [0] * total_mod_count
-    group_outputs: list[GroupOutput] = []
 
-    for gp, mod_idxs in zip(groups, full_mod_indices):
-        g_out, proj_axial, enc_shapes = gp.execute(
-            scan.mod_tensors, times_aligned, model, device,
-            return_loss = return_loss, need_clean_ref = need_clean_ref, validate = True
-        )
-        n_recs = len(mod_idxs)
-        gp.record_enc_shapes = enc_shapes
-
-        if gp.mode == 'stacked':
-            proj_len = math.prod(proj_axial)
-            gp.proj_shape = proj_axial
-            gp.proj_length = proj_len
-            gp.record_proj_shapes = (proj_axial,) * n_recs
-            gp.record_proj_lengths = (proj_len,) * n_recs
-            gp.record_offsets = tuple((i * proj_len, (i + 1) * proj_len) for i in range(n_recs))
-        else:
-            rec_shapes = tuple(s[1:] if gp.channel_first else s[:-1] for s in enc_shapes)
-            rec_lens = tuple(math.prod(s) for s in rec_shapes)
-            offsets, cur = [], 0
-            for ln in rec_lens:
-                offsets.append((cur, cur + ln))
-                cur += ln
-
-            gp.record_proj_shapes = rec_shapes
-            gp.record_proj_lengths = rec_lens
-            gp.record_offsets = tuple(offsets)
-            gp.proj_length = cur
-
-            if gp.has_pos_emb:
-                gp.pos_emb_axis_idx = _flat_axial_indices(rec_shapes, device)
-
-        for g_i, p_ax, p_ln in zip(mod_idxs, gp.record_proj_shapes, gp.record_proj_lengths):
-            proj_axial_by_mod[g_i] = p_ax
-            proj_len_by_mod[g_i] = p_ln
-
-        group_outputs.append(g_out)
-
-    # 2. walk sequence layout (offsets, meta tokens, user spans, modality positions)
-
-    sos_t = tensor([model.sos_id], device = device, dtype = torch.long) if prepend_sos_eos else None
-    eos_t = tensor([model.eos_id], device = device, dtype = torch.long) if prepend_sos_eos else None
-
-    total_lens, meta_chunks_all, user_spans_all, modality_positions, sample_item_spans = [], [], [], [], []
-    scatter_by_mod = [0] * total_mod_count
-    pos_emb_shapes_by_type: dict[int, list[tuple[int, ...]]] = defaultdict(list)
-    text_idx = mod_idx = 0
-    has_scalars = False
-
-    for sample_sig in scan.signature:
-        offset = 0
-        meta_chunks, user_spans, mod_pos, item_spans = [], [], [], []
-
-        if prepend_sos_eos:
-            meta_chunks.append((0, sos_t, True))
-            offset = 1
-
-        for entry in sample_sig:
-            if type(entry) is int:
-                is_scalar = (entry == -1)
-                has_scalars |= is_scalar
-                t_len = 1 if is_scalar else entry
-                user_spans.append((offset, offset + t_len, is_scalar))
-                item_spans.append(('text', text_idx, offset, offset, offset + t_len, t_len))
-                text_idx += 1
-                offset += t_len
-                continue
-
-            mtype, _ = entry
-            p_axial, p_len = proj_axial_by_mod[mod_idx], proj_len_by_mod[mod_idx]
-            mod = model.get_modality_info(mtype)
-            precede = succeed = 0
-
-            if not return_embed:
-                shape_str = join([*map(str, p_axial)], ',')
-                meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(model, device, shape_str, mtype)
-                precede, succeed = len(shape_t) + 2, 1
-                meta_chunks.extend((
-                    (offset, meta_t, False),
-                    (offset + 1, shape_t, False),
-                    (offset + precede - 1, som_t, False),
-                    (offset + precede + p_len, eom_t, False)
-                ))
-
-            scatter_off = offset + precede
-            item_end = scatter_off + p_len + succeed
-            scatter_by_mod[mod_idx] = scatter_off
-            mod_pos.append((mtype, scatter_off, p_len))
-            item_spans.append(('modality', mod_idx, offset, scatter_off, item_end, p_len))
-
-            if need_axial_pos_emb and exists(mod.pos_emb_mlp):
-                pos_emb_shapes_by_type[mtype].append(p_axial)
-
-            mod_idx += 1
-            offset = item_end
-
-        if prepend_sos_eos:
-            meta_chunks.append((offset, eos_t, True))
-            offset += 1
-
-        total_lens.append(offset)
-        meta_chunks_all.append(meta_chunks)
-        user_spans_all.append(user_spans)
-        modality_positions.append(mod_pos)
-        sample_item_spans.append(tuple(item_spans))
-
-    max_len = max(total_lens, default = 0)
-    total_tokens = sum(total_lens)
-    seq_len = (max_len - 1) if (return_loss and max_len > 0) else max_len
-
-    # 3. build text plan & structural tensors
-
-    is_dense_text = (total_mod_count == 0 and not prepend_sos_eos and all(l == max_len for l in total_lens))
-    text_plan, text_or_meta_cpu = _build_text_plan(
-        batch, max_len, meta_chunks_all, user_spans_all,
-        text_idx, has_scalars, is_dense_text, device
+    all_static = all(
+        not gp.has_encoder and _is_shape_preserving_proj(model.get_modality_info(gp.modality_type).latent_to_model)
+        for gp in groups
     )
 
-    m_pad = max(1, max_modalities)
-    padded_mod_pos = [m if len(m) == m_pad else [*m, *((0, 0, 0),) * (m_pad - len(m))] for m in modality_positions]
-    mod_pos_tensor = tensor(padded_mod_pos, device = device, dtype = torch.long)
-    last_mod_proj_len = max((m[-1][2] if m else 0) for m in modality_positions) if max_modalities > 0 else 0
+    if all_static:
+        for g_idx, t_cpu in deferred_time_sels:
+            arena.bind(groups[g_idx], 'time_sel', t_cpu)
 
-    is_any_mod_cpu = torch.zeros((batch, seq_len), dtype = torch.bool)
-    is_extra_cpu = torch.zeros((batch, seq_len), dtype = torch.bool)
-    time_idx_cpu = torch.full((batch, seq_len), max_modalities, dtype = torch.long) if max_modalities > 1 else None
-    type_tok_counts = [0] * model.num_modalities
+        for gp, mod_idxs in zip(groups, full_mod_indices):
+            if gp.mode == 'stacked':
+                first = scan.mod_tensors[mod_idxs[0]]
+                validate_modality(first, gp.modality_type, model)
+                raw_shape = tuple(first.shape)
+                enc_shapes = (raw_shape,) * len(mod_idxs)
+                proj_axial = raw_shape[1:] if gp.channel_first else raw_shape[:-1]
+            else:
+                for mi in mod_idxs:
+                    validate_modality(scan.mod_tensors[mi], gp.modality_type, model)
+                enc_shapes = tuple(tuple(scan.mod_tensors[mi].shape) for mi in mod_idxs)
+                proj_axial = None
 
-    for b, mod_pos in enumerate(modality_positions):
-        for m_i, (mtype, off, ln) in enumerate(mod_pos):
-            s, e = off, min(off + ln, seq_len)
-            if e > s:
-                is_any_mod_cpu[b, s:e] = True
-                if e > s + 1:
-                    is_extra_cpu[b, (s + 1):e] = True
-                if time_idx_cpu is not None:
-                    time_idx_cpu[b, s:e] = m_i
-                type_tok_counts[mtype] += (e - s)
+            _populate_group_shapes(gp, mod_idxs, enc_shapes, proj_axial, proj_axial_by_mod, proj_len_by_mod, arena)
 
-    is_any_modality = is_any_mod_cpu.to(device)
-    rot_cpu = (torch.arange(seq_len, dtype = torch.long) - is_extra_cpu.cumsum(dim = -1)) if seq_len > 0 else torch.empty((batch, 0), dtype = torch.long)
-    max_rotary_pos_plus_one = (int(rot_cpu[:, -1].max()) + 1) if (seq_len > 0 and batch > 0) else 1
-    rotary_positions = rot_cpu.to(device)
-    modality_loss_weights = tensor([c / total_tokens if total_tokens > 0 else 0.0 for c in type_tok_counts], device = device, dtype = torch.float)
-
-    if max_modalities == 0:
-        time_cond_map = torch.zeros((batch, seq_len), device = device, dtype = torch.float)
-    elif max_modalities == 1:
-        time_cond_map = is_any_modality.float()
+        group_outputs: list[GroupOutput] | None = None
     else:
-        time_cond_map = time_idx_cpu.to(device)
+        if deferred_time_sels:
+            time_arena = _DeviceArena()
+            for g_idx, t_cpu in deferred_time_sels:
+                time_arena.bind(groups[g_idx], 'time_sel', t_cpu)
+            time_arena.commit(device)
 
-    pos_emb_max_dims = {mtype: tensor(shapes, dtype = torch.long).amax(dim = 0) for mtype, shapes in pos_emb_shapes_by_type.items()}
-    pos_emb_coords = {
-        mtype: tuple(torch.arange(int(d), device = device, dtype = torch.float).unsqueeze(-1) for d in dims.tolist())
-        for mtype, dims in pos_emb_max_dims.items()
-    }
+        group_outputs = []
+        for gp, mod_idxs in zip(groups, full_mod_indices):
+            g_out, proj_axial, enc_shapes = gp.execute(
+                scan.mod_tensors, times_aligned, model, device,
+                return_loss = return_loss, need_clean_ref = need_clean_ref,
+                validate = True
+            )
+            _populate_group_shapes(gp, mod_idxs, enc_shapes, proj_axial, proj_axial_by_mod, proj_len_by_mod, arena)
+            group_outputs.append(g_out)
 
-    # 4. finalize group extraction selectors, universal token scatter index & text loss index
+    # 2. stage sequence layout buffers into the arena
 
-    mod_dest_list: list[int] = []
+    layout = _build_sequence_layout(
+        scan.signature, proj_axial_by_mod, proj_len_by_mod, model, arena,
+        batch, max_modalities, total_mod_count,
+        prepend_sos_eos = prepend_sos_eos, return_loss = return_loss,
+        return_embed = return_embed, need_axial_pos_emb = need_axial_pos_emb
+    )
+    max_len, seq_len, total_tokens = layout.max_len, layout.seq_len, layout.total_tokens
+
+    # 3. stage group extraction selectors, token assembly & text loss indices
+
+    mod_dest_arr = array.array('q')
+    uniform_cat_span: tuple[int, int] | None = None
 
     for gp, mod_idxs in zip(groups, full_mod_indices):
-        rec_offs = tuple(scatter_by_mod[i] for i in mod_idxs)
+        rec_offs = tuple(layout.scatter_by_mod[i] for i in mod_idxs)
         gp.scatter_offsets = rec_offs
-        flat_ext = _flat_span_indices(gp.batch_indices, rec_offs, gp.record_proj_lengths, seq_len)
-        mod_dest_list.extend(flat_ext)
 
         # uniform 1-per-sample slice (e.g. MNIST) -> zero-copy view `embed[:, s:e]`
 
@@ -2814,22 +3441,74 @@ def _compile_plan(
             all(off == rec_offs[0] for off in rec_offs[1:]) and
             rec_offs[0] + gp.proj_length <= seq_len
         )
-        gp.extract_sel = slice(rec_offs[0], rec_offs[0] + gp.proj_length) if is_uniform_slice else tensor(flat_ext, device = device, dtype = torch.long)
 
-    if total_mod_count == 0:
-        non_mod_idx = token_dest_idx = None
-    else:
-        non_mod_cpu = torch.nonzero(~is_any_mod_cpu.view(-1), as_tuple = False).squeeze(-1)
-        non_mod_idx = non_mod_cpu.to(device)
-        token_dest_idx = cat((non_mod_cpu, tensor(mod_dest_list, dtype = torch.long)), dim = 0).to(device)
+        if is_uniform_slice:
+            gp.extract_sel = slice(rec_offs[0], rec_offs[0] + gp.proj_length)
+            if len(groups) == 1 and seq_len > 0:
+                uniform_cat_span = (rec_offs[0], rec_offs[0] + gp.proj_length)
+            else:
+                mod_dest_arr.extend(_flat_span_array(gp.batch_indices, rec_offs, gp.record_proj_lengths, seq_len))
+        else:
+            flat_ext_arr = _flat_span_array(gp.batch_indices, rec_offs, gp.record_proj_lengths, seq_len)
+            mod_dest_arr.extend(flat_ext_arr)
+            arena.bind(gp, 'extract_sel', _from_long_array(flat_ext_arr))
 
-    text_loss_sel = None
+    non_mod_buf_slot = token_dest_slot = None
+    if total_mod_count > 0 and not exists(uniform_cat_span):
+        non_mod_cpu = torch.nonzero(~layout.is_any_mod_cpu.view(-1), as_tuple = False).squeeze(-1)
+        non_mod_buf_cpu = non_mod_cpu if (seq_len == max_len or seq_len == 0) else (non_mod_cpu + (non_mod_cpu // seq_len))
+        non_mod_buf_slot = arena.stage(non_mod_buf_cpu)
+        token_dest_slot = arena.stage(cat((non_mod_cpu, _from_long_array(mod_dest_arr)), dim = 0))
+
+    text_loss_all = False
+    text_loss_slot = text_loss_buf_slot = None
     if return_loss and seq_len > 0:
-        valid_mask = ((~is_any_mod_cpu) & text_or_meta_cpu[:, 1:]) if model.ignore_index == -1 else (~is_any_mod_cpu)
+        valid_mask = ((~layout.is_any_mod_cpu) & layout.text_or_meta_cpu[:, 1:]) if model.ignore_index == -1 else (~layout.is_any_mod_cpu)
         if valid_mask.all():
-            text_loss_sel = 'all'
+            text_loss_all = True
         elif valid_mask.any():
-            text_loss_sel = torch.nonzero(valid_mask.view(-1), as_tuple = False).squeeze(-1).to(device)
+            tl_sel_cpu = torch.nonzero(valid_mask.view(-1), as_tuple = False).squeeze(-1)
+            text_loss_slot = arena.stage(tl_sel_cpu)
+            text_loss_buf_slot = arena.stage(tl_sel_cpu + (tl_sel_cpu // seq_len) + 1)
+
+    # 4. single coalesced H2D commit, then execute static groups
+
+    arena.commit(device)
+
+    if not exists(group_outputs):
+        group_outputs = [
+            gp.execute(
+                scan.mod_tensors, times_aligned, model, device,
+                return_loss = return_loss, need_clean_ref = need_clean_ref
+            )[0]
+            for gp in groups
+        ]
+
+    text_plan = TextPlan(
+        template = layout.template.tensor,
+        user_mask = layout.user_mask.tensor,
+        mode = layout.text_mode,
+        span = layout.text_span,
+        dest_idx = _slot_val(layout.text_dest),
+        has_scalars = layout.has_scalars
+    )
+
+    is_any_modality = layout.is_any_modality.tensor
+    if max_modalities == 0:
+        time_cond_map = torch.zeros((batch, seq_len), device = device, dtype = torch.float)
+    elif max_modalities == 1:
+        time_cond_map = is_any_modality.float()
+    else:
+        time_cond_map = layout.time_cond_map.tensor
+
+    pos_emb_max_dims = {
+        mtype: tuple(max(s[a] for s in shapes) for a in range(len(shapes[0])))
+        for mtype, shapes in layout.pos_emb_shapes_by_type.items()
+    }
+    pos_emb_coords = {
+        mtype: tuple(_get_arange(model, device, d, dtype = torch.float).unsqueeze(-1) for d in dims)
+        for mtype, dims in pos_emb_max_dims.items()
+    }
 
     plan = CompiledPlan(
         batch = batch,
@@ -2843,19 +3522,22 @@ def _compile_plan(
         text_plan = text_plan,
         groups = groups,
         num_records_per_type = tuple(type_counts.get(i, 0) for i in range(model.num_modalities)),
-        non_mod_idx = non_mod_idx,
-        token_dest_idx = token_dest_idx,
-        text_loss_sel = text_loss_sel,
-        sample_item_spans = tuple(sample_item_spans),
-        modality_positions_tensor = mod_pos_tensor,
-        last_modality_proj_length = last_mod_proj_len,
+        non_mod_buf_idx = _slot_val(non_mod_buf_slot),
+        token_dest_idx = _slot_val(token_dest_slot),
+        uniform_cat_span = uniform_cat_span,
+        text_loss_sel = 'all' if text_loss_all else _slot_val(text_loss_slot),
+        text_loss_buf_sel = _slot_val(text_loss_buf_slot),
+        sample_item_spans = layout.sample_item_spans,
+        modality_positions = layout.modality_positions,
+        last_modality_proj_length = layout.last_mod_proj_len,
         is_any_modality = is_any_modality,
-        rotary_positions = rotary_positions,
-        max_rotary_pos_plus_one = max_rotary_pos_plus_one,
-        modality_loss_weights = modality_loss_weights,
+        rotary_positions = layout.rotary_positions.tensor,
+        attn_row_end = layout.attn_row_end.tensor,
+        max_rotary_pos_plus_one = layout.max_rotary_pos_plus_one,
+        modality_loss_weight_vals = tuple(c / total_tokens if total_tokens > 0 else 0.0 for c in layout.type_tok_counts),
         pos_emb_max_dims = pos_emb_max_dims,
         pos_emb_coords = pos_emb_coords,
-        attn_mask_base_key = (device_key(device), seq_len, tuple(tuple(m) for m in modality_positions))
+        attn_mask_base_key = (device_key(device), seq_len, layout.modality_positions)
     )
 
     return plan, group_outputs, times, times_aligned, orig_times
@@ -2890,7 +3572,7 @@ def run_compiled_forward_prep(
     need_clean_ref = model.model_output_clean and (return_loss or return_embed)
     staged_text = None
 
-    if plan is not None:
+    if exists(plan):
         # stage user text H2D upfront before GPU compute to overlap host transfer
 
         staged_text = plan.text_plan.stage(scan.user_text, device)
@@ -2917,7 +3599,7 @@ def run_compiled_forward_prep(
         if not shapes_valid:
             plan = staged_text = None
 
-    if plan is None:
+    if not exists(plan):
         plan, group_outputs, times, times_aligned, orig_times = _compile_plan(
             scan, input_times, num_modalities_to_times_fn, model, device,
             strategy = strategy, prepend_sos_eos = prepend_sos_eos, return_loss = return_loss,
@@ -2929,12 +3611,11 @@ def run_compiled_forward_prep(
 
     group_outputs = plan.apply_pos_embs(group_outputs, model)
 
-    if staged_text is None:
+    if not exists(staged_text):
         staged_text = plan.text_plan.stage(scan.user_text, device)
 
     text_buf = plan.text_plan.fill(staged_text, model, prob_uncond, device)
     text_labels = text_buf[:, 1:] if return_loss else None
-    text_seq = text_buf[:, :plan.seq_len]
 
     if exists(scan.custom_specs):
         loss_weights, excluded_spans, excluded_key, record_custom_weights = plan.build_custom_specs(scan, return_loss)
@@ -2942,12 +3623,13 @@ def run_compiled_forward_prep(
     else:
         text_weights = excluded_spans = excluded_key = record_custom_weights = None
 
-    tokens = plan.assemble_tokens(text_seq, group_outputs, model)
+    tokens = plan.assemble_tokens(text_buf, group_outputs, model)
     times_cond = plan.compute_times_cond(times_aligned)
 
     return PreparedBatch(
         plan = plan,
         tokens = tokens,
+        text_buf = text_buf,
         text_labels = text_labels,
         text_weights = text_weights,
         times = times,

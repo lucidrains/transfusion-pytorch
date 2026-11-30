@@ -875,3 +875,154 @@ def test_compiled_plan_edge_cases():
         assert torch.isfinite(m_dev(b_cpu)) # CPU tensors auto-transferred to MPS!
         m_dev = m_dev.to('cpu')
         assert torch.isfinite(m_dev(b_cpu))
+
+def test_device_arena_coalesced_int64_and_bool():
+    from types import SimpleNamespace
+    from transfusion_pytorch.modality_processing import _DeviceArena
+
+    devices = [torch.device('cpu')]
+    if torch.backends.mps.is_available():
+        devices.append(torch.device('mps'))
+
+    for dev in devices:
+        arena = _DeviceArena()
+        t_long_a = torch.arange(15, dtype = torch.long).view(3, 5)
+        t_long_empty = torch.empty((0,), dtype = torch.long)
+        t_bool_a = torch.tensor([[True, False, True], [False, True, False]], dtype = torch.bool)
+        t_bool_b = torch.tensor([True, True, False, True, False], dtype = torch.bool) # odd total byte count (11)
+
+        s_la = arena.stage(t_long_a)
+        s_le = arena.stage(t_long_empty)
+        s_ba = arena.stage(t_bool_a)
+        holder = SimpleNamespace()
+        arena.bind(holder, 'bb', t_bool_b)
+        arena.bind_tuple(holder, 'pair', (t_long_a, t_bool_a))
+
+        arena.commit(dev)
+        assert s_la.tensor.device.type == dev.type and torch.equal(s_la.tensor.cpu(), t_long_a)
+        assert s_le.tensor.device.type == dev.type and s_le.tensor.shape == (0,)
+        assert s_ba.tensor.device.type == dev.type and s_ba.tensor.dtype == torch.bool and torch.equal(s_ba.tensor.cpu(), t_bool_a)
+        assert holder.bb.device.type == dev.type and holder.bb.dtype == torch.bool and torch.equal(holder.bb.cpu(), t_bool_b)
+        assert len(holder.pair) == 2 and torch.equal(holder.pair[0].cpu(), t_long_a) and torch.equal(holder.pair[1].cpu(), t_bool_a)
+
+def test_2d_attn_mask_matches_naive_and_exclusions():
+    from transfusion_pytorch.transfusion import naive_attn_mask
+    from transfusion_pytorch.modality_processing import run_compiled_forward_prep
+
+    model = build_model(dim_latent = (16, 8), modality_default_shape = ((4, 4), (6,)))
+    batch = [
+        [randint(0, 8, (5,)), (0, randn(4, 4, 16)), randint(0, 8, (3,)), (1, randn(6, 8)), (randint(0, 8, (4,)), False)],
+        [(0, randn(3, 3, 16), False), randint(0, 8, (2,)), (1, randn(4, 8)), randint(0, 8, (7,))]
+    ]
+
+    prep = run_compiled_forward_prep(
+        batch, None, None, model, model.device,
+        strategy = 'auto', prepend_sos_eos = True, return_loss = True, return_embed = False,
+        need_axial_pos_emb = False, run_encoders = True, prob_uncond = 0.0,
+        need_velocity_matching = False, velocity_consistency_delta_time = 1e-3
+    )
+
+    fast_mask = prep.plan.get_attn_mask(model, prep.excluded_spans, prep.excluded_key)
+    ref_mask = naive_attn_mask(prep.plan.seq_len, prep.plan.modality_positions_tensor, device = model.device, excluded_spans = prep.excluded_spans)
+    assert torch.equal(fast_mask, ref_mask)
+
+def test_uniform_cat_boundaries_and_hooks_and_b1_text():
+    # 1. uniform single-modality boundary cases (modality-only return_embed, leading/trailing text) + autograd anomaly check
+    model = build_model(modality_processing = 'auto').train()
+    with torch.autograd.detect_anomaly():
+        # modality-only return_embed (s == 0, right_len == 0)
+        b_mod_only = [[(0, randn(4, 4, 16))] for _ in range(3)]
+        embed, _ = model(b_mod_only, return_embed = True, return_loss = False)
+        embed.sum().backward()
+        model.zero_grad()
+
+        # leading modality + trailing text (s == 0, right_len > 0)
+        b_lead_mod = [[(0, randn(4, 4, 16)), randint(0, 8, (4,))] for _ in range(3)]
+        embed, _ = model(b_lead_mod, return_embed = True, return_loss = False)
+        embed.sum().backward()
+        model.zero_grad()
+
+        # leading text + trailing modality (s > 0, right_len == 0)
+        b_trail_mod = [[randint(0, 8, (4,)), (0, randn(4, 4, 16))] for _ in range(3)]
+        embed, _ = model(b_trail_mod, return_embed = True, return_loss = False)
+        embed.sum().backward()
+        model.zero_grad()
+
+    # 2. forward hook on latent_to_model / model_to_latent is still invoked (fast path respects hooks)
+    m_hook = build_model(channel_first_latent = True, modality_processing = 'auto').train()
+    fired = []
+    h1 = m_hook.latent_to_model_projs[0].register_forward_hook(lambda *_: fired.append('l2m'))
+    h2 = m_hook.model_to_latent_projs[0].register_forward_hook(lambda *_: fired.append('m2l'))
+    try:
+        loss = m_hook([[randint(0, 8, (4,)), (0, randn(16, 4, 4))] for _ in range(2)])
+        loss.backward()
+    finally:
+        h1.remove()
+        h2.remove()
+    assert 'l2m' in fired and 'm2l' in fired
+
+    # 3. B == 1 dense text with prob_uncond > 0 matches naive
+    b1 = [[randint(0, 8, (12,))]]
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: build_model(prob_uncond = 0.5, **kw),
+        b1,
+        train_mode = True
+    )
+
+def test_fused_axial_pos_emb_grid_and_fallback_grads():
+    # varied 2D shapes where bounding grid <= total_tokens (exercises fused grid index path)
+    batch_fused = [
+        [randint(0, 8, (4,)), (0, randn(16, 4, 5)), (0, randn(16, 5, 4))],
+        [randint(0, 8, (3,)), (0, randn(16, 3, 5)), (0, randn(16, 5, 3))]
+    ]
+    times = tensor([[0.3, 0.7], [0.4, 0.8]])
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: build_model(channel_first_latent = True, add_pos_emb = True, modality_num_dim = 2, prob_uncond = 0.0, **kw),
+        batch_fused,
+        times = times,
+        train_mode = False
+    )
+
+    # extreme aspect ratios where bounding grid (10*10=100) > total_tokens (10+10=20) (exercises per-axis fallback)
+    batch_sparse = [
+        [randint(0, 8, (3,)), (0, randn(16, 10, 1))],
+        [randint(0, 8, (3,)), (0, randn(16, 1, 10))]
+    ]
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: build_model(channel_first_latent = True, add_pos_emb = True, modality_num_dim = 2, prob_uncond = 0.0, **kw),
+        batch_sparse,
+        times = tensor([[0.3], [0.7]]),
+        train_mode = False
+    )
+
+def test_static_vs_dynamic_compile_and_mixed_dtype_noise():
+    from torch import nn
+    from einops.layers.torch import Rearrange
+    from transfusion_pytorch.modality_processing import _is_shape_preserving_proj, _noise_flow
+
+    # 1. shape-preserving check distinguishes layout-only Rearrange from patchifying Rearrange
+    assert _is_shape_preserving_proj(nn.Identity())
+    assert _is_shape_preserving_proj(nn.Linear(8, 16))
+    assert _is_shape_preserving_proj(nn.Sequential(Rearrange('b d ... -> b ... d'), nn.Linear(8, 16)))
+    assert not _is_shape_preserving_proj(Rearrange('b (h p1) (w p2) d -> b h w (p1 p2 d)', p1 = 2, p2 = 2))
+    assert not _is_shape_preserving_proj(nn.Conv2d(8, 16, 3, padding = 1))
+
+    # 2. non-regular time indices + heterogeneous shapes (single-arena static compile matches naive)
+    batch = [
+        [randint(0, 8, (3,)), (0, randn(3, 4, 16)), (1, randn(5, 8)), (0, randn(4, 3, 16))],
+        [(1, randn(7, 8)), randint(0, 8, (2,)), (0, randn(5, 5, 16))]
+    ]
+    times = tensor([[0.2, 0.5, 0.8], [0.3, 0.6, 0.9]])
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: build_model(dim_latent = (16, 8), modality_default_shape = ((4, 4), (6,)), prob_uncond = 0.0, **kw),
+        batch,
+        times = times,
+        train_mode = False
+    )
+
+    # 3. mixed-dtype _noise_flow preserves promoted precision matching naive
+    x = randn(4, 8, dtype = torch.float16)
+    t = tensor([[0.2], [0.5], [0.7], [0.9]], dtype = torch.float32)
+    noise, flow, noised = _noise_flow(x, t)
+    assert torch.allclose(flow, x - noise)
+    assert torch.equal(noised, x * t + noise * (1. - t))
