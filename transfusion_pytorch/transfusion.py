@@ -20,7 +20,7 @@ from collections import defaultdict
 from itertools import chain
 from functools import partial, wraps, cache
 from dataclasses import dataclass
-from typing import NamedTuple, Callable, Literal
+from typing import Any, NamedTuple, Callable, Literal
 
 import torch
 import torch.nn.functional as F
@@ -65,6 +65,11 @@ from .modality_processing import (
     normalize_item_spec,
     is_withheld,
     apply_clean_context_times,
+    BC_PAD_BLOCK,
+    sample_context_times,
+    excluded_spans_to_mask,
+    build_block_causal_dense_mask,
+    build_block_causal_naive_meta,
     to_named_modality_item,
     get_model_output_to_flow_fn,
     evaluate_modality_pos_emb,
@@ -427,6 +432,31 @@ def transfusion_attn_mask(modalities: Int['b m 3'], excluded_spans: Int['b m 2']
         if exists(excluded_spans):
             for start, end in excluded_spans[b]:
                 mask = mask & excluded(start, end)(b, h, q_idx, kv_idx)
+
+        return mask
+
+    return mask_mod
+
+def block_causal_attn_mask(
+    clean_row_end: Int['b total'],
+    noisy_block_id: Int['b total'],
+    is_excluded: Bool['b total'] | None = None
+):
+    def mask_mod(b, h, q_idx, kv_idx):
+        q_blk = noisy_block_id[b, q_idx]
+        kv_blk = noisy_block_id[b, kv_idx]
+
+        clean_attend = kv_idx < clean_row_end[b, q_idx]
+        noisy_attend = (q_blk >= 0) & (q_blk == kv_blk)
+        pad_self = (q_blk == BC_PAD_BLOCK) & (q_idx == kv_idx)
+
+        mask = clean_attend | noisy_attend | pad_self
+
+        if exists(is_excluded):
+            q_ex = is_excluded[b, q_idx]
+            kv_ex = is_excluded[b, kv_idx]
+            # excluded queries keep self-diagonal so softmax never sees an all-False row
+            mask = (mask & ~(q_ex | kv_ex)) | (q_ex & (q_idx == kv_idx))
 
         return mask
 
@@ -1450,9 +1480,18 @@ class Transfusion(Module):
         ),
         eps = 1e-2,
         prob_uncond = 0.1,
-        modality_processing: str = DEFAULT_PROCESSING_STRATEGY # which strategy to use for processing a batch of interspersed text + modalities, see `PROCESSING_STRATEGIES` in `modality_processing.py`
+        modality_processing: str = DEFAULT_PROCESSING_STRATEGY, # which strategy to use for processing a batch of interspersed text + modalities, see `PROCESSING_STRATEGIES` in `modality_processing.py`
+        block_causal: bool = True, # dual-stream [clean context C || noisy modality targets Z] flow matching
+        block_causal_context_noise: float = 0., # uniform context-stream noise range delta in [0, 1): samples t_c ~ U(1 - delta, 1) on past context blocks during training
+        block_causal_context_clean_prob: float = 0.5 # fraction of past context blocks kept exact clean (t_c = 1.) when `block_causal_context_noise > 0`
     ):
         super().__init__()
+
+        assert 0. <= block_causal_context_noise < 1., '`block_causal_context_noise` must be in [0., 1.)'
+        assert 0. <= block_causal_context_clean_prob <= 1., '`block_causal_context_clean_prob` must be in [0., 1.]'
+        self.block_causal = block_causal
+        self.block_causal_context_noise = block_causal_context_noise
+        self.block_causal_context_clean_prob = block_causal_context_clean_prob
 
         self.modality_processing = modality_processing
         get_processing_strategy(modality_processing) # validate early
@@ -1995,9 +2034,11 @@ class Transfusion(Module):
         modality_steps = 16,
         return_unprocessed_modalities = False,
         return_without_prompt = False,
-        cfg_scale = 3.
+        cfg_scale = 3.,
+        commit_context_time: float = 1.
     ) -> ModalitySample:
 
+        assert 0. <= commit_context_time <= 1., '`commit_context_time` must be in [0., 1.]'
         device = self.device
 
         # handle edge case where there are no text tokens
@@ -2190,12 +2231,15 @@ class Transfusion(Module):
 
                     sampled_modality = trajectory[-1]
 
-                    # commit the final clean sampled modality (at t = 1.) into the kv cache
+                    # commit the final sampled modality (at t = commit_context_time, default 1.0 clean) into the kv cache
 
                     if cache_kv:
+                        commit_modality = torch.lerp(torch.randn_like(sampled_modality), sampled_modality, commit_context_time) if commit_context_time < 1. else sampled_modality
                         final_times = torch.ones((1, num_past_modalities + 1), device = device)
+                        final_times[:, -1] = commit_context_time
+
                         _, cache = self.forward(
-                            [[*modality_sample, (curr_modality_id, sampled_modality)]],
+                            [[*modality_sample, (curr_modality_id, commit_modality)]],
                             times = final_times,
                             return_loss = False,
                             return_embed = True,
@@ -2252,7 +2296,8 @@ class Transfusion(Module):
         modality_steps = 16,
         return_unprocessed_modalities = False,
         return_without_prompt = False,
-        cfg_scale = 3.
+        cfg_scale = 3.,
+        commit_context_time: float = 1.
     ) -> list[ModalitySample]:
 
         """
@@ -2282,6 +2327,7 @@ class Transfusion(Module):
         stripped.
         """
 
+        assert 0. <= commit_context_time <= 1., '`commit_context_time` must be in [0., 1.]'
         device = self.device
 
         # `None` and raw prompts (tensors / tuples) become a batch of one
@@ -2718,10 +2764,12 @@ class Transfusion(Module):
 
             final = trajectory[-1]
 
-            # commit the final clean sampled modalities (at t = 1.) into the kv cache
+            # commit the final sampled modalities (at t = commit_context_time, default 1.0 clean) into the kv cache
 
-            final_x = embed_modality_batch(final)
-            final_times = torch.ones((group_batch, max_modality_length), device = device)
+            commit_final = torch.lerp(torch.randn_like(final), final, commit_context_time) if commit_context_time < 1. else final
+
+            final_x = embed_modality_batch(commit_final)
+            final_times = torch.full((group_batch, max_modality_length), commit_context_time, device = device)
 
             _, new_kv_cache = self.transformer(
                 final_x,
@@ -3146,7 +3194,7 @@ class Transfusion(Module):
         times: Float['b m'] | None = None,
         num_modalities_to_times_fn: Callable[[Int['b']], Float['b m']] | None = None, # allows a researcher to customize the times (noise level) based on the modality lengths in a given sample
         modality_type: int | None = None,
-        cache: Tensor | None = None,
+        cache: Tensor | tuple[Tensor, int] | None = None,
         decode_length: int | None = None,
         decoding_text_or_modality: Literal['text', 'modality'] | None = None,
         velocity_consistency_ema_model: Transfusion | EMA | None = None,
@@ -3158,15 +3206,20 @@ class Transfusion(Module):
         return_hiddens = False,
         return_kv_cache = False,
         return_times = False,
-        prob_uncond: float | None = None
+        prob_uncond: float | None = None,
+        block_causal: bool | None = None
     ) -> (
         Float['b _ l'] |
+        tuple[Float['b _ l'], Any] |
+        tuple[Float['b _ l'], Any, Any] |
         tuple[Float['b _ d'], GetPredFlows] |
-        tuple[tuple[Float['b _ _'], GetPredFlows], Tensor] |
+        tuple[tuple[Float['b _ _'], GetPredFlows], Any] |
+        tuple[tuple[Float['b _ _'], GetPredFlows], Any, Any] |
         Scalar |
-        tuple[Scalar, LossBreakdown] |
+        tuple[Scalar, Any] |
+        tuple[Scalar, Any, Any] |
+        tuple[Scalar, Any, Any, Any] |
         list[Float['b _ _']] |
-        tuple[Float['b _ l'], Tensor] |
         list[list[Tensor]]
     ):
 
@@ -3215,9 +3268,13 @@ class Transfusion(Module):
         prob_uncond = default(prob_uncond, self.prob_uncond)
         need_axial_pos_emb = any(self.add_pos_emb)
         use_compiled = self.modality_processing != 'naive' and isinstance(modalities, list)
+        use_block_causal = default(block_causal, self.block_causal) and return_loss
 
         prep = plan = None
         attn_mask = block_mask = None
+        noisy_len = 0
+        bc_row_end = bc_block_id = None
+        clean_is_any_modality = None
 
         if use_compiled:
             velocity_modalities = modalities
@@ -3236,7 +3293,8 @@ class Transfusion(Module):
                 run_encoders = not is_decoding,
                 prob_uncond = prob_uncond,
                 need_velocity_matching = need_velocity_matching,
-                velocity_consistency_delta_time = velocity_consistency_delta_time
+                velocity_consistency_delta_time = velocity_consistency_delta_time,
+                block_causal = use_block_causal
             )
 
             plan = prep.plan
@@ -3323,7 +3381,8 @@ class Transfusion(Module):
                 if is_empty(num_modalities) or num_modalities.amax().item() == 0:
                     times = torch.empty((batch, 0), device = device, dtype = torch.float)
                 else:
-                    num_modalities_to_times_fn = default(num_modalities_to_times_fn, default_modality_length_to_time_fn)
+                    default_time_fn = random_modality_length_to_time_fn if use_block_causal else default_modality_length_to_time_fn
+                    num_modalities_to_times_fn = default(num_modalities_to_times_fn, default_time_fn)
 
                     if exists(num_modalities_to_times_fn):
                         times = num_modalities_to_times_fn(num_modalities)
@@ -3338,6 +3397,12 @@ class Transfusion(Module):
             clean_coords = withheld_mod_coords if (using_default_times and withheld_mod_coords) else None
             times, orig_times = apply_clean_context_times(times, orig_times, clean_coords, velocity_consistency_delta_time)
 
+            context_times = sample_context_times(
+                batch, times.shape[-1], self.block_causal_context_noise,
+                withheld_mod_coords, device, self.training,
+                clean_prob = self.block_causal_context_clean_prob
+            ) if use_block_causal else None
+
             # process list of text and modalities interspersed with one another
 
             modalities = tree_map_tensor_to_device(modalities, device)
@@ -3346,11 +3411,12 @@ class Transfusion(Module):
 
             if not is_decoding:
                 for mod in self.get_all_modality_info():
-                    encode_fn = default(mod.encoder, nn.Identity())
+                    if not exists(mod.encoder):
+                        continue
 
                     with torch.no_grad():
-                        encode_fn.eval()
-                        modalities = apply_fn_modality_type(encode_fn, modalities, modality_type = mod.modality_type)
+                        mod.encoder.eval()
+                        modalities = apply_fn_modality_type(mod.encoder, modalities, modality_type = mod.modality_type)
 
             # process the whole batch of interspersed text + modalities in batched ops
             # (strategy chosen via `modality_processing`, see `PROCESSING_STRATEGIES`)
@@ -3369,20 +3435,28 @@ class Transfusion(Module):
                 total_tokens,
                 loss_weights,
                 excluded_spans,
-                flow_weights
+                flow_weights,
+                noisy_tokens,
+                noisy_pos_emb,
+                noisy_blocks
             ) = process_modality_batch_fn(
                 modalities,
                 times,
                 self,
                 need_axial_pos_emb = need_axial_pos_emb,
                 return_loss = return_loss,
-                return_embed = return_embed
+                return_embed = return_embed,
+                block_causal = use_block_causal,
+                context_times = context_times
             )
 
             # handle modality positional embedding - lazy evaluation from factorized positional embedding of maximum axial dims
 
             if need_axial_pos_emb:
                 modality_pos_emb = evaluate_modality_pos_emb(modality_pos_emb, pos_emb_max_axial_dims, self, self.dim, device)
+
+                if exists(noisy_pos_emb):
+                    noisy_pos_emb = evaluate_modality_pos_emb(noisy_pos_emb, pos_emb_max_axial_dims, self, self.dim, device)
 
             # handle training mode and removal of last token
 
@@ -3428,6 +3502,7 @@ class Transfusion(Module):
             is_modalities = modality_positions_to_is_modality_mask(seq_len, modality_positions, num_modalities = self.num_modalities, device = device)
 
             is_any_modality = reduce(is_modalities, 'b t m n -> b n', 'any')
+            clean_is_any_modality = is_any_modality
 
             # embed text
 
@@ -3446,9 +3521,25 @@ class Transfusion(Module):
 
             # times
 
-            times_per_token = einsum(is_modalities.float(), times, 'b t m n, b m -> b t n')
+            if use_block_causal and not exists(context_times):
+                times_cond = is_any_modality.to(times.dtype)
+            else:
+                clean_times = context_times if use_block_causal else times
+                times_per_token = einsum(is_modalities.float(), clean_times, 'b t m n, b m -> b t n')
+                times_cond = reduce(times_per_token, 'b t n -> b n', 'sum')
 
-            times_cond = reduce(times_per_token, 'b t n -> b n', 'sum')
+            if use_block_causal and exists(noisy_tokens) and noisy_tokens.shape[1] > 0:
+                if need_axial_pos_emb and exists(noisy_pos_emb):
+                    noisy_tokens = noisy_tokens + noisy_pos_emb
+
+                noisy_len = noisy_tokens.shape[1]
+                bc_row_end, bc_block_id, noisy_times_cond, noisy_is_valid = build_block_causal_naive_meta(
+                    seq_len, noisy_len, modality_positions, noisy_blocks, times
+                )
+
+                tokens = cat((tokens, noisy_tokens), dim = 1)
+                times_cond = cat((times_cond, noisy_times_cond), dim = 1)
+                is_any_modality = cat((is_any_modality, noisy_is_valid), dim = 1)
 
         # take care of cache
 
@@ -3495,23 +3586,69 @@ class Transfusion(Module):
 
             if tokens.is_cuda and self.transformer.use_flex_attn:
                 bm_key = (plan.attn_mask_base_key, prep.excluded_key)
-                block_mask = get_lru_cache(self, '_block_mask_cache', max_size = 32).get_or_build(
-                    bm_key,
-                    lambda: create_block_mask(
-                        transfusion_attn_mask(plan.modality_positions_tensor, excluded_spans = excluded_spans),
+                is_bc = plan.block_causal and plan.noisy_len > 0
+                total_len = plan.seq_len + plan.noisy_len if is_bc else plan.seq_len
+
+                def build_block_mask():
+                    mask_mod = (
+                        block_causal_attn_mask(
+                            plan.bc_clean_row_end,
+                            plan.bc_noisy_block_id,
+                            is_excluded = excluded_spans_to_mask(excluded_spans, plan.seq_len, plan.noisy_len)
+                        )
+                        if is_bc else
+                        transfusion_attn_mask(plan.modality_positions_tensor, excluded_spans = excluded_spans)
+                    )
+                    return create_block_mask(
+                        mask_mod,
                         B = plan.batch,
                         H = None,
-                        Q_LEN = plan.seq_len,
-                        KV_LEN = plan.seq_len,
+                        Q_LEN = total_len,
+                        KV_LEN = total_len,
                         _compile = True,
                         device = device
                     )
-                )
+
+                block_mask = get_lru_cache(self, '_block_mask_cache', max_size = 32).get_or_build(bm_key, build_block_mask)
             else:
                 attn_mask = plan.get_attn_mask(self, excluded_spans, prep.excluded_key)
         else:
             rotary_positions = derive_rotary_positions_from_modality_positions(seq_len, modality_positions) + tokens_seen
             next_tokens_seen = (rotary_positions[..., -1].max() + 1).item()
+
+            if use_block_causal and noisy_len > 0:
+                noisy_rotary = torch.zeros((batch, noisy_len), device = device, dtype = torch.long)
+                for b_idx, blocks in enumerate(noisy_blocks):
+                    for clean_off, z_off, ln, _ in blocks:
+                        noisy_rotary[b_idx, z_off : z_off + ln] = rotary_positions[b_idx, clean_off]
+
+                rotary_positions = cat((rotary_positions, noisy_rotary), dim = 1)
+                total_len = seq_len + noisy_len
+
+                if tokens.is_cuda and self.transformer.use_flex_attn:
+                    is_ex = excluded_spans_to_mask(excluded_spans, seq_len, noisy_len)
+
+                    block_mask = create_block_mask(
+                        block_causal_attn_mask(bc_row_end, bc_block_id, is_excluded = is_ex),
+                        B = batch,
+                        H = None,
+                        Q_LEN = total_len,
+                        KV_LEN = total_len,
+                        _compile = True,
+                        device = device
+                    )
+                else:
+                    attn_mask = build_block_causal_dense_mask(
+                        bc_row_end,
+                        bc_block_id,
+                        seq_len,
+                        noisy_len,
+                        self,
+                        excluded_spans = excluded_spans
+                    )
+
+                modality_positions = None
+                excluded_spans = None
 
             rotary_emb = self.rotary_emb(rotary_positions)
             if rotary_emb.ndim == 3:
@@ -3573,11 +3710,16 @@ class Transfusion(Module):
 
         # compute text and flow losses
 
+        clean_seq_len = plan.seq_len if use_compiled else seq_len
+        has_noisy_stream = (plan.block_causal and plan.noisy_len > 0) if use_compiled else (use_block_causal and noisy_len > 0)
+        clean_embed = embed[:, :clean_seq_len] if has_noisy_stream else embed
+        noisy_embed = embed[:, clean_seq_len:] if has_noisy_stream else embed
+
         if use_compiled:
             need_pred_flows = return_only_pred_flows or need_velocity_matching
 
             flow_losses, pred_flows, recon_losses, weight_specs = plan.flow_losses(
-                embed,
+                noisy_embed,
                 prep,
                 self,
                 need_pred_flows = need_pred_flows,
@@ -3587,7 +3729,7 @@ class Transfusion(Module):
             if return_only_pred_flows:
                 return pred_flows
 
-            text_loss = plan.text_loss(embed, prep, self)
+            text_loss = plan.text_loss(clean_embed, prep, self)
             modality_loss_weights = plan.modality_loss_weights
 
             modality_weight_vectors = {
@@ -3596,7 +3738,7 @@ class Transfusion(Module):
                 if specs
             } if need_velocity_matching else {}
         else:
-            text_logits = self.to_text_logits(embed)
+            text_logits = self.to_text_logits(clean_embed)
 
             # flow loss
 
@@ -3614,7 +3756,7 @@ class Transfusion(Module):
 
                 for get_pred_flow, get_recon_loss in zip(modality_get_pred_flows, modality_get_recon_losses):
 
-                    pred_flow = get_pred_flow(embed)
+                    pred_flow = get_pred_flow(noisy_embed)
                     pred_flow = add_temp_batch_dim(mod.model_to_latent)(pred_flow)
                     modality_pred_flows.append(pred_flow)
 
@@ -3633,7 +3775,7 @@ class Transfusion(Module):
 
             # text autoregressive loss
 
-            text_labels = text_labels.masked_fill(is_any_modality, self.ignore_index)
+            text_labels = text_labels.masked_fill(clean_is_any_modality, self.ignore_index)
 
             # ignore "Image -> Null" mappings.
             text_labels = text_labels.masked_fill(text_labels == self.null_text_id, self.ignore_index)
@@ -3717,7 +3859,8 @@ class Transfusion(Module):
                 ema_pred_flows = velocity_consistency_ema_model(
                     velocity_modalities,
                     times = orig_times + velocity_consistency_delta_time,
-                    return_only_pred_flows = True
+                    return_only_pred_flows = True,
+                    block_causal = use_block_causal
                 )
 
             velocity_match_losses = []

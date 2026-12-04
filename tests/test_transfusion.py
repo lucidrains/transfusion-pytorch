@@ -1,6 +1,7 @@
 import pytest
 from functools import partial
 from copy import deepcopy
+from unittest.mock import patch
 
 import torch
 from torch import nn, randint, randn, tensor, cuda
@@ -21,7 +22,7 @@ from transfusion_pytorch.transfusion import (
     apply_fn_modality_type,
     SelfMaskedRepTraining
 )
-from transfusion_pytorch.modality_processing import ModalityItem
+from transfusion_pytorch.modality_processing import ModalityItem, sample_context_times
 
 @pytest.mark.parametrize('cache_kv', (False, True))
 @pytest.mark.parametrize('use_flex_attn', (False, True))
@@ -1458,3 +1459,344 @@ def test_modality_only_forward_options():
 
     loss, breakdown = model(images, times = times, return_breakdown = True)
     assert exists(loss) and exists(breakdown)
+
+# block-causal flow matching
+
+BLOCK_CAUSAL_STRATEGIES = ('naive', 'grouped', 'flat', 'hybrid', 'auto')
+
+def make_block_causal_model(**overrides):
+    kwargs = dict(
+        num_text_tokens = 12,
+        dim_latent = (8, 6),
+        channel_first_latent = (True, False),
+        modality_default_shape = ((2, 2), (3,)),
+        modality_num_dim = (2, 1),
+        add_pos_emb = (True, True),
+        prob_uncond = 0.,
+        block_causal = True,
+        transformer = dict(
+            dim = 16,
+            depth = 2,
+            dim_head = 8,
+            heads = 2,
+            unet_skips = True,
+            use_value_residual = True,
+            use_flex_attn = False,
+        )
+    )
+    kwargs.update(overrides)
+    return Transfusion(**kwargs)
+
+@pytest.mark.parametrize('strategy', ('naive', 'auto'))
+@pytest.mark.parametrize('model_output_clean', (False, True))
+def test_block_causal_kv_cache_inference_equivalence(strategy, model_output_clean):
+    # one vectorized [C || Z] forward pass must match step-by-step kv-cached inference
+    # (clean modalities committed at t = 1.) for every modality flow and every text token
+
+    torch.manual_seed(0)
+    model = make_block_causal_model(modality_processing = strategy, model_output_clean = model_output_clean).eval()
+
+    t0, t1, t2, t3 = tensor([1, 2, 3]), tensor([4, 5]), tensor([6, 7, 8]), tensor([9, 10])
+    m1, m2, m3 = randn(8, 2, 2), randn(3, 6), randn(8, 2, 3)
+
+    sample = [t0, (0, m1), t1, (1, m2), t2, (0, m3), t3]
+    times = tensor([[0.2, 0.55, 0.85]])
+
+    with torch.no_grad(), patch('torch.randn_like', side_effect = lambda x: torch.zeros_like(x)):
+        pred_flows = model([sample], times = times, return_only_pred_flows = True)
+        _, _, hiddens = model([sample], times = times, return_breakdown = True, return_hiddens = True)
+
+    total_noisy_len = 4 + 3 + 6
+    text_logits_train = model.to_text_logits(hiddens[-1][:, :-total_noisy_len])
+
+    def frame_prefix(mtype, shape):
+        mod = model.get_modality_info(mtype)
+        return torch.cat((tensor([model.meta_id]), model.char_tokenizer(','.join(map(str, shape))), tensor([mod.som_id])))
+
+    def eom_tok(mtype):
+        return tensor([model.get_modality_info(mtype).eom_id])
+
+    def step_text_cache(history, seg, cache, num_past):
+        embs = []
+        past_times = torch.ones((1, num_past))
+
+        for tok in seg:
+            tok_t = tok.unsqueeze(0)
+            history = [*history[:-1], torch.cat((history[-1], tok_t))] if torch.is_tensor(history[-1]) else [*history, tok_t]
+
+            (emb, _), cache = model(
+                [history],
+                times = past_times,
+                return_loss = False,
+                return_embed = True,
+                cache = cache,
+                decode_length = 1,
+                return_kv_cache = True,
+                decoding_text_or_modality = 'text'
+            )
+            embs.append(emb)
+
+        return history, torch.cat(embs, dim = 1), cache
+
+    def eval_and_commit_modality(history, mtype, clean_m, t_val, mod_len, cache, num_past):
+        noised_m = t_val * clean_m
+        step_times = torch.cat((torch.ones((1, num_past)), tensor([[t_val]])), dim = -1)
+
+        emb_noisy, get_pf = model(
+            [[*history, (mtype, noised_m)]],
+            times = step_times,
+            return_embed = True,
+            cache = cache,
+            decode_length = mod_len,
+            decoding_text_or_modality = 'modality'
+        )
+        pf_inf = model.get_modality_info(mtype).model_to_latent(get_pf[mtype][-1](emb_noisy, need_splice = False).unsqueeze(0))[0]
+
+        _, cache = model(
+            [[*history, (mtype, clean_m)]],
+            times = torch.ones((1, num_past + 1)),
+            return_loss = False,
+            return_embed = True,
+            cache = cache,
+            decode_length = mod_len,
+            return_kv_cache = True,
+            decoding_text_or_modality = 'modality'
+        )
+        return [*history, (mtype, clean_m)], pf_inf, cache
+
+    with torch.no_grad():
+        seg0 = torch.cat((tensor([model.sos_id]), t0, frame_prefix(0, (2, 2))))
+        (emb0, _), cache = model(
+            [[seg0]],
+            times = torch.empty((1, 0)),
+            return_loss = False,
+            return_embed = True,
+            return_kv_cache = True,
+            decoding_text_or_modality = 'text'
+        )
+        history = [seg0]
+
+        history, pf_m1, cache = eval_and_commit_modality(history, 0, m1, times[0, 0].item(), 4, cache, 0)
+        seg1 = torch.cat((eom_tok(0), t1, frame_prefix(1, (3,))))
+        history, emb1, cache = step_text_cache(history, seg1, cache, 1)
+
+        history, pf_m2, cache = eval_and_commit_modality(history, 1, m2, times[0, 1].item(), 3, cache, 1)
+        seg2 = torch.cat((eom_tok(1), t2, frame_prefix(0, (2, 3))))
+        history, emb2, cache = step_text_cache(history, seg2, cache, 2)
+
+        history, pf_m3, cache = eval_and_commit_modality(history, 0, m3, times[0, 2].item(), 6, cache, 2)
+        seg3 = torch.cat((eom_tok(0), t3))
+        history, emb3, cache = step_text_cache(history, seg3, cache, 3)
+
+    assert torch.allclose(pred_flows[0][0], pf_m1, atol = 1e-5)
+    assert torch.allclose(pred_flows[1][0], pf_m2, atol = 1e-5)
+    assert torch.allclose(pred_flows[0][1], pf_m3, atol = 1e-5)
+
+    off1 = len(seg0) + 4
+    off2 = off1 + len(seg1) + 3
+    off3 = off2 + len(seg2) + 6
+
+    assert torch.allclose(text_logits_train[:, :len(seg0)], model.to_text_logits(emb0), atol = 1e-5)
+    assert torch.allclose(text_logits_train[:, off1:off1 + len(seg1)], model.to_text_logits(emb1), atol = 1e-5)
+    assert torch.allclose(text_logits_train[:, off2:off2 + len(seg2)], model.to_text_logits(emb2), atol = 1e-5)
+    assert torch.allclose(text_logits_train[:, off3:off3 + len(seg3)], model.to_text_logits(emb3), atol = 1e-5)
+
+@pytest.mark.parametrize('strategy', ('naive', 'auto'))
+def test_block_causal_zero_leakage_gradients(strategy):
+    # at t = 0, noised M_k = eps has zero direct path from clean M_k, so any nonzero grad from M_k
+    # into pred_flow(M_k) or future M_j would expose leakage from the clean stream C
+
+    torch.manual_seed(1)
+    model = make_block_causal_model(modality_processing = strategy).eval()
+
+    def assert_zero_grad(g):
+        assert not exists(g) or g.abs().max() == 0.
+
+    m1 = randn(8, 2, 2, requires_grad = True)
+    m2 = randn(3, 6, requires_grad = True)
+    m3 = randn(8, 2, 2, requires_grad = True)
+
+    sample = [tensor([1, 2]), (0, m1), tensor([3, 4]), (1, m2), tensor([5, 6]), (0, m3), tensor([7, 8])]
+    times = tensor([[0., 0., 0.]])
+
+    pred_flows = model([sample], times = times, return_only_pred_flows = True)
+    g1, g2, g3 = torch.autograd.grad(pred_flows[1][0].sum(), (m1, m2, m3), allow_unused = True)
+
+    assert exists(g1) and g1.abs().max() > 1e-6
+    assert_zero_grad(g2)
+    assert_zero_grad(g3)
+
+    pred_flows = model([sample], times = times, return_only_pred_flows = True)
+    g1, g2, g3 = torch.autograd.grad(pred_flows[0][0].sum(), (m1, m2, m3), allow_unused = True)
+
+    assert_zero_grad(g1)
+    assert_zero_grad(g2)
+    assert_zero_grad(g3)
+
+    # clean text T_1 right after M_1 attends to clean M_1 even when t_1 = 0, never to M_2 or M_3
+
+    _, _, hiddens = model([sample], times = times, return_breakdown = True, return_hiddens = True)
+    meta_len = len(model.char_tokenizer('2,2')) + 2 # [meta] + "2,2" + [som]
+    t1_start = 1 + 2 + meta_len + 4 + 1 # [sos] + T_0 + meta(M_1) + M_1 + [eom]
+    g1, g2, g3 = torch.autograd.grad(hiddens[-1][0, t1_start:t1_start + 2].sum(), (m1, m2, m3), allow_unused = True)
+
+    assert exists(g1) and g1.abs().max() > 1e-6
+    assert_zero_grad(g2)
+    assert_zero_grad(g3)
+
+@pytest.mark.parametrize('strategy', BLOCK_CAUSAL_STRATEGIES)
+@pytest.mark.parametrize('model_output_clean', (False, True))
+def test_block_causal_heterogeneous_modality_counts(strategy, model_output_clean):
+    # heterogeneous batch with 0, 1, 3, and 2 modalities (mixed types, shapes, withheld context, exclusions):
+    # finite grads across uneven noisy padding + exact per-sample invariance vs batch_size = 1
+
+    torch.manual_seed(123)
+    model = make_block_causal_model(modality_processing = strategy, model_output_clean = model_output_clean).eval()
+
+    s0 = [randint(0, 12, (10,))]
+    s1 = [randint(0, 12, (3,)), (0, randn(8, 2, 2)), randint(0, 12, (4,))]
+    s2 = [randint(0, 12, (2,)), (0, randn(8, 2, 3)), randint(0, 12, (3,)), (1, randn(5, 6), 0.), randint(0, 12, (2,)), (0, randn(8, 3, 3)), randint(0, 12, (3,))]
+    s3 = [randint(0, 12, (2,)), (1, randn(2, 6), False), randint(0, 12, (3,)), (1, randn(4, 6)), randint(0, 12, (2,))]
+
+    batch = [s0, s1, s2, s3]
+    times = tensor([
+        [0., 0., 0.],
+        [0.35, 0., 0.],
+        [0.2, 1., 0.8],
+        [1., 0.65, 0.],
+    ])
+
+    loss, bd = model(batch, times = times, return_breakdown = True)
+    assert torch.isfinite(loss) and torch.isfinite(bd.text) and all(torch.isfinite(f) for f in bd.flow)
+
+    loss.backward()
+    for p in model.parameters():
+        if exists(p.grad):
+            assert torch.isfinite(p.grad).all()
+    model.zero_grad()
+
+    with torch.no_grad(), patch('torch.randn_like', side_effect = lambda x: torch.zeros_like(x)):
+        batched_pf = model(batch, times = times, return_only_pred_flows = True)
+        _, _, batched_hiddens = model(batch, times = times, return_breakdown = True, return_hiddens = True)
+
+        pf_s1 = model([s1], times = times[1:2, :1], return_only_pred_flows = True)
+        pf_s2 = model([s2], times = times[2:3, :3], return_only_pred_flows = True)
+        pf_s3 = model([s3], times = times[3:4, :2], return_only_pred_flows = True)
+
+        _, _, h_s0 = model([s0], times = torch.empty((1, 0)), return_breakdown = True, return_hiddens = True)
+        _, _, h_s1 = model([s1], times = times[1:2, :1], return_breakdown = True, return_hiddens = True)
+
+    assert torch.allclose(batched_pf[0][0], pf_s1[0][0], atol = 1e-5)
+    assert torch.allclose(batched_pf[0][1], pf_s2[0][0], atol = 1e-5)
+    assert torch.allclose(batched_pf[0][2], pf_s2[0][1], atol = 1e-5)
+    assert torch.allclose(batched_pf[1][0], pf_s3[1][0], atol = 1e-5)
+
+    len_s0 = h_s0[-1].shape[1]
+    len_s1 = h_s1[-1].shape[1] - 4
+    assert torch.allclose(batched_hiddens[-1][0, :len_s0], h_s0[-1][0], atol = 1e-5)
+    assert torch.allclose(batched_hiddens[-1][1, :len_s1], h_s1[-1][0, :len_s1], atol = 1e-5)
+
+@pytest.mark.parametrize('model_output_clean', (False, True))
+@pytest.mark.parametrize('recon_weight', (0., 0.1))
+def test_block_causal_strategies_equivalent(model_output_clean, recon_weight):
+    torch.manual_seed(42)
+    base_model = make_block_causal_model(
+        model_output_clean = model_output_clean,
+        reconstruction_loss_weight = recon_weight,
+        modality_processing = 'naive'
+    ).eval()
+
+    batch = [
+        [randint(0, 12, (4,)), (0, randn(8, 2, 2), 0.), randint(0, 12, (3,)), (1, randn(3, 6)), randint(0, 12, (2,)), (0, randn(8, 2, 3), 2.)],
+        [randint(0, 12, (3,)), (0, randn(8, 2, 2), False), randint(0, 12, (5,)), (0, randn(8, 2, 2)), randint(0, 12, (2,))],
+    ]
+    times = tensor([[0.3, 0.7, 0.4], [0.5, 0.8, 0.]])
+
+    ref_loss = ref_bd = None
+
+    for strategy in BLOCK_CAUSAL_STRATEGIES:
+        model = deepcopy(base_model)
+        model.modality_processing = strategy
+
+        with patch('torch.randn_like', side_effect = lambda x: torch.zeros_like(x)):
+            loss, bd = model(batch, times = times, return_breakdown = True)
+
+        if not exists(ref_loss):
+            ref_loss, ref_bd = loss.detach(), bd
+        else:
+            assert torch.allclose(loss.detach(), ref_loss, atol = 1e-5)
+            assert torch.allclose(bd.text.detach(), ref_bd.text.detach(), atol = 1e-5)
+            assert all(torch.allclose(a.detach(), b.detach(), atol = 1e-5) for a, b in zip(bd.flow, ref_bd.flow))
+
+def test_block_causal_override_context_noise_and_aux():
+    torch.manual_seed(7)
+    default_model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, use_flex_attn = False)
+    )
+    assert default_model.block_causal is True
+    assert default_model.block_causal_context_noise == 0.
+    assert default_model.block_causal_context_clean_prob == 0.5
+
+    # context-stream uniform noise schedule: pure uniform (clean_prob = 0), mixed (0.5), withheld = 1., eval = None
+    assert sample_context_times(2, 3, 0.2, None, torch.device('cpu'), training = False) is None
+    ctx_unif = sample_context_times(8, 3, 0.2, [(0, 0), (1, 2)], torch.device('cpu'), training = True, clean_prob = 0.)
+    assert (ctx_unif >= 0.8).all() and (ctx_unif <= 1.).all()
+    assert ctx_unif[0, 0] == 1. and ctx_unif[1, 2] == 1. and (ctx_unif[2:] < 1.).all()
+
+    ctx_mix = sample_context_times(64, 4, 0.2, None, torch.device('cpu'), training = True, clean_prob = 0.5)
+    assert (ctx_mix == 1.).any() and (ctx_mix < 1.).any() and (ctx_mix >= 0.8).all()
+
+    model = make_block_causal_model(
+        block_causal = False,
+        block_causal_context_noise = 0.15,
+        block_causal_context_clean_prob = 0.,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, dropout = 0.1, use_flex_attn = False)
+    )
+    ema = model.create_ema()
+
+    batch = [
+        [randint(0, 12, (4,)), (0, randn(8, 2, 2)), randint(0, 12, (3,)), (1, randn(3, 6))],
+        [randint(0, 12, (4,)), (0, randn(8, 2, 2)), randint(0, 12, (3,)), (1, randn(3, 6))],
+    ]
+
+    # per-call toggle + velocity consistency
+    loss_base = model(batch, block_causal = False)
+    loss_bc = model(batch, block_causal = True, velocity_consistency_ema_model = ema)
+    assert torch.isfinite(loss_base) and torch.isfinite(loss_bc)
+    loss_bc.backward()
+
+    # all-withheld context batch -> zero noisy tokens
+    withheld_batch = [[(0, randn(8, 2, 2), 0.), randint(0, 12, (4,))] for _ in range(2)]
+    loss_w, bd_w = model(withheld_batch, block_causal = True, return_breakdown = True)
+    assert torch.isfinite(loss_w) and bd_w.flow == []
+
+    # self-flow + rollout commit_context_time
+    bc_model = make_block_causal_model(block_causal = True, block_causal_context_noise = 0.1)
+    sf_loss, _ = SelfMaskedRepTraining(bc_model, student_layer = -2, teacher_layer = -1)(batch)
+    assert torch.isfinite(sf_loss)
+    sf_loss.backward()
+
+    s1 = bc_model.sample_one([randint(0, 12, (3,))], max_length = 8, modality_steps = 3, cache_kv = True, commit_context_time = 0.95)
+    sm = bc_model.sample_many([[randint(0, 12, (3,))], [randint(0, 12, (2,))]], max_length = 8, modality_steps = 3, commit_context_time = 0.95)
+    assert len(s1) > 0 and len(sm) == 2
+
+    # non-static conv encoder + downsampling unet projection
+    unet_model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        channel_first_latent = True,
+        modality_default_shape = (4, 4),
+        modality_num_dim = 2,
+        add_pos_emb = True,
+        modality_encoder = nn.Conv2d(3, 8, 3, padding = 1),
+        pre_post_transformer_enc_dec = (nn.Conv2d(8, 16, 2, stride = 2), nn.ConvTranspose2d(16, 8, 2, stride = 2)),
+        block_causal = True,
+        block_causal_context_noise = 0.1,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, use_flex_attn = False)
+    )
+    loss_u = unet_model([[randint(0, 12, (3,)), randn(3, 4, 4), randint(0, 12, (2,)), randn(3, 4, 4)] for _ in range(2)])
+    assert torch.isfinite(loss_u)
+    loss_u.backward()
