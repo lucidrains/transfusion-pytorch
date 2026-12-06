@@ -46,6 +46,7 @@ from tqdm import tqdm
 from loguru import logger
 
 from torch_einops_utils import (
+    clamp,
     pack_with_inverse,
     tree_map_tensor,
     tree_map_tensor_to_device,
@@ -1218,6 +1219,7 @@ class Transformer(Module):
         self.use_value_residual = use_value_residual
 
         self.dim = dim
+        self.depth = depth
         self.dim_head = dim_head
 
         self.to_time_cond = nn.Sequential(
@@ -1411,7 +1413,7 @@ class Transformer(Module):
         out = self.norm(x)
 
         if return_hiddens:
-            hiddens.append(out)
+            hiddens = [*hiddens[1:-1], out]
 
         if not return_kv_cache and not return_hiddens:
             return out
@@ -3933,19 +3935,27 @@ class SelfMaskedRepTraining(Module):
         self,
         net: Transfusion,
         ema_beta = 0.999,
-        rep_loss_weight = 0.1,
-        student_layer = -3,
-        teacher_layer = -1,
+        rep_loss_weight = 0.8,
+        student_layer: int | float = 0.3,
+        teacher_layer: int | float = 0.7,
         loss_fn = default_rep_loss_fn,
         use_asymmetric_dropout = True,
         student_dropout_rate = 0.1,
-        teacher_dropout_rate = 0.
+        teacher_dropout_rate = 0.,
+        ema_kwargs: dict = dict()
     ):
         super().__init__()
         assert not use_asymmetric_dropout or student_dropout_rate > teacher_dropout_rate, 'student must have greater dropout rate than teacher to ensure teacher has a better view'
 
         self.student = net
-        self.teacher = net.create_ema(beta = ema_beta)
+
+        ema_kwargs = dict(
+            beta = ema_beta,
+            update_every = 1,
+            include_online_model = False
+        ) | ema_kwargs
+
+        self.teacher = net.create_ema(**ema_kwargs)
 
         self.rep_loss_weight = rep_loss_weight
         self.has_ssl_loss = rep_loss_weight > 0
@@ -3953,6 +3963,15 @@ class SelfMaskedRepTraining(Module):
         self.use_asymmetric_dropout = use_asymmetric_dropout
         self.student_dropout_rate = student_dropout_rate
         self.teacher_dropout_rate = teacher_dropout_rate
+
+        depth = net.transformer.depth
+
+        if isinstance(student_layer, float) and isinstance(teacher_layer, float):
+            assert 0. < student_layer < teacher_layer <= 1. and depth >= 2, 'invalid fractional align layers or model depth < 2'
+            student_layer = clamp(round(student_layer * depth) - 1, 0, depth - 2)
+            teacher_layer = clamp(round(teacher_layer * depth) - 1, student_layer + 1, depth - 1)
+        else:
+            assert isinstance(student_layer, int) and isinstance(teacher_layer, int), 'student_layer and teacher_layer must both be int or both be float'
 
         self.student_layer = student_layer
         self.teacher_layer = teacher_layer
@@ -3967,7 +3986,7 @@ class SelfMaskedRepTraining(Module):
             FeedForward(dim)
         )
 
-        self.register_buffer('zero', tensor(0.))
+        self.register_buffer('zero', tensor(0.), persistent = False)
 
     def parameters(self):
         return chain(
@@ -4008,7 +4027,7 @@ class SelfMaskedRepTraining(Module):
         if self.use_asymmetric_dropout:
             set_dropout_(self.teacher.ema_model, self.teacher_dropout_rate)
 
-        with torch.no_grad():
+        with torch.no_grad(), temp_eval(self.teacher.ema_model):
             _, *_, teacher_hiddens = self.teacher.ema_model(
                 *args,
                 times = student_times,
@@ -4018,14 +4037,6 @@ class SelfMaskedRepTraining(Module):
             )
 
             teacher_rep = teacher_hiddens[self.teacher_layer]
-
-        # squeeze out the extra stream dimension if it exists
-
-        if student_rep.ndim == 4:
-            student_rep = rearrange(student_rep, 'b n 1 d -> b n d')
-
-        if teacher_rep.ndim == 4:
-            teacher_rep = rearrange(teacher_rep, 'b n 1 d -> b n d')
 
         # predict teacher representation
 

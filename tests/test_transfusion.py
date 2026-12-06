@@ -430,7 +430,7 @@ def test_self_flow():
         modality_default_shape = (),
         transformer = dict(
             dim = 16,
-            depth = 1
+            depth = 4
         )
     )
 
@@ -439,9 +439,6 @@ def test_self_flow():
         use_asymmetric_dropout = True,
         student_dropout_rate = 0.1,
         teacher_dropout_rate = 0.,
-        rep_loss_weight = 0.1,
-        student_layer = -1,
-        teacher_layer = -1,
     )
 
     text_and_embeds = [
@@ -456,6 +453,8 @@ def test_self_flow():
 
     assert exists(self_flow_loss) and exists(student_loss)
     assert total_loss.shape == ()
+    assert not any('online_model' in k for k in self_flow_wrapper.state_dict())
+    assert self_flow_wrapper.student.training
 
 @pytest.mark.parametrize('cache_kv', (False, True))
 @pytest.mark.parametrize('prob_uncond', (0.0, 0.5, 1.0))
