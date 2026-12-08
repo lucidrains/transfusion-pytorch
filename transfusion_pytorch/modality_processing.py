@@ -16,9 +16,10 @@ import time
 import statistics
 
 from collections import defaultdict, OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Callable, NamedTuple
+from typing import NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -50,21 +51,23 @@ Int   = TorchTyping(jaxtyping.Int)
 
 # types
 
+ItemLossWeight = bool | int | float | Tensor | list
+
 class ModalityItem(NamedTuple):
     # a modality in a sample, with named fields - used by the sampling API for returned samples
 
     modality_type: int
     tensor: Float['...']
-    loss_weight: bool | float | Tensor | None = None
+    loss_weight: ItemLossWeight | None = None
 
-ItemLossWeight = bool | float | Tensor
-
-ModalitySample = list[
+ModalitySampleItem = (
     Int[''] | Int['_'] | Float['...'] |
     tuple[int, Float['...']] | ModalityItem |
     tuple[Int[''] | Int['_'], ItemLossWeight] | tuple[Float['...'], ItemLossWeight] |
     tuple[int, Float['...'], ItemLossWeight]
-]
+)
+
+ModalitySample = list[ModalitySampleItem]
 
 class ParsedItem(NamedTuple):
     # one raw batch entry normalized to its kind, tensor, modality type and trailing loss weight spec
@@ -390,33 +393,37 @@ def _fast_model_to_latent(fn: nn.Module, x: Tensor, channel_first: bool, *, is_f
         return fn(x.unsqueeze(0))[0] if channel_first else fn(x)
     return fn(x)
 
+def _to_device(t: Tensor, device) -> Tensor:
+    # only pass non_blocking=True for pinned CPU->CUDA transfers; on MPS, non_blocking=True
+    # on unpinned temporary CPU tensors can return before Metal finishes reading freed memory
+    if t.device == device:
+        return t
+    non_blocking = isinstance(device, torch.device) and device.type == 'cuda' and t.is_pinned()
+    return t.to(device, non_blocking = non_blocking)
+
 def stack_to_device(tensors: list[Tensor], device) -> Tensor:
-    # stack on source device first when homogeneous so CPU->GPU/MPS becomes a single async H2D transfer
+    # stack on source device first when homogeneous so CPU->GPU/MPS becomes a single H2D transfer
 
     if len(tensors) == 1:
-        t = tensors[0]
-        return (t if t.device == device else t.to(device, non_blocking = True)).unsqueeze(0)
+        return _to_device(tensors[0], device).unsqueeze(0)
 
     first_dev = tensors[0].device
     if all(t.device == first_dev for t in tensors):
-        stacked = stack(tensors)
-        return stacked if first_dev == device else stacked.to(device, non_blocking = True)
+        return _to_device(stack(tensors), device)
 
-    return stack([t if t.device == device else t.to(device, non_blocking = True) for t in tensors])
+    return stack([_to_device(t, device) for t in tensors])
 
 def cat_to_device(tensors: list[Tensor], dim: int, device) -> Tensor:
-    # concatenate on source device first when homogeneous so CPU->GPU/MPS becomes a single async H2D transfer
+    # concatenate on source device first when homogeneous so CPU->GPU/MPS becomes a single H2D transfer
 
     if len(tensors) == 1:
-        t = tensors[0]
-        return t if t.device == device else t.to(device, non_blocking = True)
+        return _to_device(tensors[0], device)
 
     first_dev = tensors[0].device
     if all(t.device == first_dev for t in tensors):
-        catted = cat(tensors, dim = dim)
-        return catted if first_dev == device else catted.to(device, non_blocking = True)
+        return _to_device(cat(tensors, dim = dim), device)
 
-    return cat([t if t.device == device else t.to(device, non_blocking = True) for t in tensors], dim = dim)
+    return cat([_to_device(t, device) for t in tensors], dim = dim)
 
 def add_temp_batch_dim(fn: Callable):
     def inner(t: Tensor, *args, **kwargs) -> Tensor:
@@ -586,7 +593,7 @@ def validate_modality(modality_tensor: Tensor, modality_type: int, model) -> Non
     channel_dim = 0 if mod.channel_first_latent else -1
 
     assert mod.dim_latent == modality_tensor.shape[channel_dim], f'mismatch for modality latent dimension - expected {mod.dim_latent} but received {modality_tensor.shape[channel_dim]} - modality shape is {tuple(modality_tensor.shape)}, perhaps you need to set `channel_first_latent` to the correct value'
-    assert mod.num_dim == (len(modality_tensor.shape) - 1), f'mismatch for modality number of dimensions - expected {mod.num_dim} but received {len(modality_tensor.shape) - 1} {modality_tensor.shape}'
+    assert not exists(mod.num_dim) or mod.num_dim == (len(modality_tensor.shape) - 1), f'mismatch for modality number of dimensions - expected {mod.num_dim} but received {len(modality_tensor.shape) - 1} {modality_tensor.shape}'
 
 def model_to_pred_flow(batch_index, start_index, modality_length, unpack_fn):
     # for parsing out the predicted flow from the flattened sequence of tokens coming out of the transformer
@@ -654,7 +661,7 @@ def _gather_record_times(records: list[ModalityRecord], device) -> Tensor:
     idx = [r.batch_index * stride + r.modality_index for r in records]
     sl = _constant_step_slice(idx)
     out = flat[sl] if exists(sl) else flat.index_select(0, tensor(idx, device = flat.device, dtype = torch.long))
-    return out if out.device == device else out.to(device, non_blocking = True)
+    return _to_device(out, device)
 
 def group_records_by_shape(records) -> dict[tuple[int, ...], list[ModalityRecord]]:
     shape_groups = defaultdict(list)
@@ -2420,9 +2427,7 @@ class TimeSchedule:
             if max_m == 0:
                 times = torch.empty((batch, 0), device = device, dtype = torch.float)
             elif exists(times_fn):
-                times = times_fn(self._ensure_counts(device))
-                if times.device != device:
-                    times = times.to(device, non_blocking = True)
+                times = _to_device(times_fn(self._ensure_counts(device)), device)
             elif block_causal:
                 # under block-causal flow matching every noisy block attends only to clean context,
                 # so each modality gets an independent uniform time in [0, 1]
@@ -2440,8 +2445,8 @@ class TimeSchedule:
                 rand_num = torch.floor(torch.rand((batch, 1), device = device) * scale)
                 prev_decoded = self.arange_row < rand_num
                 times = torch.where(prev_decoded, 0.5, torch.rand((batch, 1), device = device))
-        elif times.device != device:
-            times = times.to(device, non_blocking = True)
+        else:
+            times = _to_device(times, device)
 
         clean_coords = withheld_mod_coords if (using_default_times and max_m > 0) else None
 
@@ -2502,7 +2507,7 @@ class TextPlan:
 
         if model.training and prob_uncond > 0:
             drop_sample = torch.rand((buf.shape[0], 1), device = device) < prob_uncond
-            drop_mask = drop_sample & self.user_mask
+            drop_mask = drop_sample & self.user_mask & (buf < model.null_text_id)
             if owns_buf:
                 buf.masked_fill_(drop_mask, model.null_text_id)
             else:
@@ -3069,7 +3074,9 @@ class CompiledPlan:
             if exists(excluded_spans):
                 starts, ends = excluded_spans.unbind(dim = -1)
                 is_excluded = ((seq >= starts.unsqueeze(-1)) & (seq < ends.unsqueeze(-1))).any(dim = 1)
-                mask = mask & ~(is_excluded.unsqueeze(2) | is_excluded.unsqueeze(1))
+                eye = torch.eye(self.seq_len, device = self.device, dtype = torch.bool)
+                ex_q, ex_k = rearrange(is_excluded, 'b i -> b i 1'), rearrange(is_excluded, 'b j -> b 1 j')
+                mask = (mask & ~(ex_q | ex_k)) | (ex_q & eye)
 
             return mask
 

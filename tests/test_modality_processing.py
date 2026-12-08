@@ -866,13 +866,21 @@ def test_compiled_plan_edge_cases():
     assert torch.allclose(l_n, l_a, atol = 1e-5)
     assert torch.allclose(bd_n.velocity[0], bd_a.velocity[0], atol = 1e-5)
 
-    # 5. device switch (cpu -> mps -> cpu) hits clean device-keyed cache without stale device errors
+    # 5. device switch (cpu -> mps -> cpu) & omitted modality_default_shape / modality_num_dim
+    no_shape_model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 16,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2)
+    )
+    assert torch.isfinite(no_shape_model([[randint(0, 8, (3,)), randn(3, 4, 16)]]))
+
     if torch.backends.mps.is_available():
         m_dev = build_model(modality_processing = 'auto')
         b_cpu = make_batch(batch = 2, text_len = 4, image_shape = (4, 4), num_images = 1)
         assert torch.isfinite(m_dev(b_cpu))
         m_dev = m_dev.to('mps')
-        assert torch.isfinite(m_dev(b_cpu)) # CPU tensors auto-transferred to MPS!
+        for _ in range(5):
+            assert torch.isfinite(m_dev(b_cpu))
         m_dev = m_dev.to('cpu')
         assert torch.isfinite(m_dev(b_cpu))
 

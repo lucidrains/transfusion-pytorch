@@ -1,6 +1,6 @@
 [project]
 name = "transfusion-pytorch"
-version = "0.21.2"
+version = "0.21.5"
 description = "Transfusion in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -33,8 +33,8 @@ dependencies = [
     'loguru',
     'rotary_embedding_torch>=0.8.4',
     'torchdiffeq',
-    'torch-einops-utils>=0.1.24',
-    'torch>=2.0',
+    'torch-einops-utils>=0.2.10',
+    'torch>=2.4',
     'tqdm'
 ]
 

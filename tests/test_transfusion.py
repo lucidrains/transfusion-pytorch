@@ -133,10 +133,12 @@ def test_text(
         dim_latent = 16,
         channel_first_latent = True,
         modality_default_shape = (8,),
+        ignore_index = -100,
         transformer = dict(
             dim = 16,
             depth = 1,
-            use_flex_attn = use_flex_attn
+            use_flex_attn = use_flex_attn,
+            attn_kwargs = dict(softcap_value = None if not use_flex_attn else 50.)
         )
     )
 
@@ -144,6 +146,7 @@ def test_text(
         model = model.cuda()
 
     text = randint(0, 256, (2, 64))
+    text[:, -4:] = -100
 
     model(text, return_loss = return_loss)
 
@@ -455,6 +458,16 @@ def test_self_flow():
     assert total_loss.shape == ()
     assert not any('online_model' in k for k in self_flow_wrapper.state_dict())
     assert self_flow_wrapper.student.training
+    assert len(list(self_flow_wrapper.parameters(recurse = False))) == 0
+
+    # text-only & modality-only inputs + early teacher stop parity
+    assert torch.isfinite(self_flow_wrapper(randint(0, 256, (2, 8)))[0])
+    assert torch.isfinite(self_flow_wrapper(randn(2, 16))[0])
+
+    x = randn(2, 6, 16)
+    _, full_hiddens = model.eval().transformer(x, return_hiddens = True)
+    _, early_hiddens = model.transformer(x, return_hiddens = True, stop_at_layer = -2)
+    assert torch.equal(full_hiddens[-2], early_hiddens[-1])
 
 @pytest.mark.parametrize('cache_kv', (False, True))
 @pytest.mark.parametrize('prob_uncond', (0.0, 0.5, 1.0))
@@ -574,6 +587,9 @@ def test_generate_text_only():
         )
     ).eval()
 
+    with torch.no_grad():
+        model.to_text_logits.weight[256:] = 100.
+
     prompt = torch.randint(0, 256, (1, 8))
 
     sampled_cached = model.generate_text_only(prompt, 24, temperature = 0., cache_kv = True)
@@ -581,6 +597,7 @@ def test_generate_text_only():
 
     assert sampled_cached.shape == (1, 16)
     assert torch.equal(sampled_cached, sampled_uncached)
+    assert (sampled_cached < 256).all()
 
 def test_sample_cache_kv_equivalence():
     model = Transfusion(
@@ -921,6 +938,8 @@ def test_sample_many_empty_and_mixed_prompts():
     model = make_sampling_model()
 
     prime = tensor([model.som_ids[0]])
+
+    assert model.sample_many([]) == []
 
     outs = model.sample_many([None, None], max_length = 6, text_temperature = 0., cfg_scale = 1.)
     assert len(outs) == 2
@@ -1456,8 +1475,14 @@ def test_modality_only_forward_options():
     pred_flow = model(images, times = times, return_loss = False)
     assert pred_flow.shape == images.shape
 
-    loss, breakdown = model(images, times = times, return_breakdown = True)
-    assert exists(loss) and exists(breakdown)
+    loss, (_, velocity_loss, _) = model(
+        images,
+        times = times,
+        velocity_consistency_ema_model = deepcopy(model),
+        return_breakdown = True
+    )
+    assert torch.isfinite(loss) and velocity_loss.requires_grad
+    velocity_loss.backward()
 
 # block-causal flow matching
 
