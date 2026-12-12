@@ -167,7 +167,7 @@ for step in range(1, 100_000 + 1):
         if not isinstance(maybe_image, tuple):
             continue
 
-        _, image = maybe_image
+        _, image, *_ = maybe_image
         text_tensor = text_tensor[text_tensor < 256] # todo: offer a utility function for removing meta tags and special tokens
 
         text = decode_tokens(text_tensor)

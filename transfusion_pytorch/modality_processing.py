@@ -56,15 +56,15 @@ ItemLossWeight = bool | int | float | Tensor | list
 class ModalityItem(NamedTuple):
     # a modality in a sample, with named fields - used by the sampling API for returned samples
 
-    modality_type: int
-    tensor: Float['...']
+    modality_type: int | str
+    tensor: Float['...'] | Int['...']
     loss_weight: ItemLossWeight | None = None
 
 ModalitySampleItem = (
     Int[''] | Int['_'] | Float['...'] |
-    tuple[int, Float['...']] | ModalityItem |
+    tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem |
     tuple[Int[''] | Int['_'], ItemLossWeight] | tuple[Float['...'], ItemLossWeight] |
-    tuple[int, Float['...'], ItemLossWeight]
+    tuple[int, Tensor, ItemLossWeight] | tuple[str, Tensor, ItemLossWeight]
 )
 
 ModalitySample = list[ModalitySampleItem]
@@ -73,8 +73,8 @@ class ParsedItem(NamedTuple):
     # one raw batch entry normalized to its kind, tensor, modality type and trailing loss weight spec
 
     kind: str # 'text' or 'modality'
-    tensor: Float['...']
-    modality_type: int | None
+    tensor: Tensor
+    modality_type: int | str | None
     loss_weight: ItemLossWeight | None
 
 GetPredFlows = dict[int, list[Callable[[Tensor], Tensor]]]
@@ -518,8 +518,8 @@ def parse_modality_item(item) -> ParsedItem:
     if isinstance(item, tuple):
         first, *rest = item
 
-        if isinstance(first, int):
-            # (modality_type, tensor[, loss_weight])
+        if (isinstance(first, int) and not isinstance(first, bool)) or isinstance(first, str):
+            # (modality_key, tensor[, loss_weight])
 
             tensor, weight = rest[0], rest[1] if len(rest) > 1 else None
             return ParsedItem('modality', ward_scalar(tensor), first, weight)
@@ -706,6 +706,9 @@ def scan_batch_for_structure(
                 items.append(TextItem(chunk, loss_weight, not_attended))
                 continue
 
+            if isinstance(parsed.modality_type, str):
+                raise AssertionError(f'unknown modality {parsed.modality_type!r} - register named modalities via `modalities`')
+
             # otherwise handle a modality
             # each modality instance gets its own noise level, indexed by its position in the sample
 
@@ -888,7 +891,14 @@ def build_loss_weights(weight_chunks, batch, max_len, device) -> Tensor | None:
     if not any(weight_chunks):
         return None
 
-    weights = torch.ones((batch, max_len), device = device)
+    all_cpu = all(
+        not is_tensor(weight) or weight.is_cpu
+        for chunks in weight_chunks
+        for _, _, weight in chunks
+    )
+    target_device = torch.device('cpu') if all_cpu else device
+
+    weights = torch.ones((batch, max_len), device = target_device)
 
     for batch_index, chunks in enumerate(weight_chunks):
         for start, end, weight in chunks:
@@ -896,11 +906,11 @@ def build_loss_weights(weight_chunks, batch, max_len, device) -> Tensor | None:
                 continue
 
             if is_tensor(weight):
-                weights[batch_index, start:end] = weight.to(device = device, dtype = torch.float)
+                weights[batch_index, start:end] = weight.to(device = target_device, dtype = torch.float)
             else:
                 weights[batch_index, start:end] = weight
 
-    return weights
+    return weights.to(device) if target_device != device else weights
 
 def build_excluded_spans(excluded_spans, device, dtype = torch.long) -> Tensor | None:
     # per-sample spans over the text buffer -> padded (start, end) coordinate tensor, or None when there are none
@@ -1102,6 +1112,9 @@ def process_modality_batch_naive(
                     batch_modality_pos_emb.append(zeros)
 
                 continue
+
+            if isinstance(parsed.modality_type, str):
+                raise AssertionError(f'unknown modality {parsed.modality_type!r} - register named modalities via `modalities`')
 
             # otherwise handle a modality
             # each modality instance gets its own time column, indexed by its position in the sample
@@ -2199,6 +2212,8 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
                 user_text.append(chunk)
                 sample_sig.append(chunk.shape[0])
                 spec_kind = 'text'
+            elif isinstance(parsed.modality_type, str):
+                raise AssertionError(f'unknown modality {parsed.modality_type!r} - register named modalities via `modalities`')
             else:
                 g_idx = len(mod_tensors)
                 mod_tensors.append(parsed.tensor)

@@ -257,6 +257,84 @@ action in the same shape.
 forcing only the modality type (`force_modality_at_start = 1`) falls back to the modality's default
 shape (or `fixed_modality_shape`).
 
+### Multiple discrete modalities
+
+In addition to language (the default causal discrete stream), you can register any mix of causal discrete (`num_tokens`) and continuous flow (`dim_latent`) modalities via `modalities` using `Modality` - each with its own optional `encoder` / `decoder`:
+
+```python
+from torch import nn, randint, randn
+from transfusion_pytorch import Transfusion, Modality, print_modality_sample
+
+class MockDiscreteEncoder(nn.Module):
+    def __init__(self, dim_in, num_tokens):
+        super().__init__()
+        self.to_logits = nn.Linear(dim_in, num_tokens)
+
+    def forward(self, x):
+        return self.to_logits(x).argmax(dim = -1)
+
+class MockDiscreteDecoder(nn.Module):
+    def __init__(self, num_tokens, dim_out):
+        super().__init__()
+        self.embed = nn.Embedding(num_tokens, dim_out)
+
+    def forward(self, ids):
+        return self.embed(ids)
+
+model = Transfusion(
+    num_text_tokens = 256,
+    modalities = dict(
+        vision = Modality(
+            num_tokens = 512,                        # shaped discrete
+            encoder = MockDiscreteEncoder(16, 512),
+            decoder = MockDiscreteDecoder(512, 16),
+            default_shape = (4,)
+        ),
+        actions = Modality(
+            num_tokens = 128,                        # variable-length discrete
+            encoder = MockDiscreteEncoder(7, 128),
+            decoder = MockDiscreteDecoder(128, 7)
+        ),
+        video = Modality(
+            dim_latent = 32,                         # continuous flow matching
+            channel_first = True,
+            default_shape = (2, 4, 4)
+        ),
+        audio = Modality(
+            dim_latent = 16,                         # continuous flow matching
+            default_shape = (8,)
+        )
+    ),
+    transformer = dict(
+        dim = 512,
+        depth = 8
+    )
+)
+
+# mix text with discrete and continuous modalities in any order via (name, tensor) tuples
+
+batch = [
+    [randint(0, 256, (16,)), ('vision', randn(4, 16)), ('video', randn(32, 2, 4, 4)), ('actions', randn(8, 7)), ('audio', randn(8, 16))],
+    [randint(0, 256, (12,)), ('vision', randn(4, 16)), randint(0, 256, (6,)), ('actions', randn(5, 7))]
+]
+
+loss = model(batch)
+loss.backward()
+
+# after much training
+
+sampled = model.sample(
+    [randint(0, 256, (8,)), ('vision', randn(4, 16))],
+    force_modality_at_start = 'actions',
+    max_length = 32,
+    cache_kv = True
+)
+
+print_modality_sample(sampled)
+```
+
+`modalities` also accepts a positional `list[Modality]` (indexed as `(0, x)`, `(1, x)`, ...), and omitting `modalities` preserves the backwards-compatible default (language + continuous modalities via `dim_latent`, `modality_encoder`, etc.). For an end-to-end runnable training script with held-out evaluation, see `train_multi_discrete.py`.
+
 ## Citations
 
 ```bibtex

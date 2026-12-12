@@ -15,11 +15,13 @@ cuda_available = cuda.is_available()
 
 from transfusion_pytorch.transfusion import (
     Transfusion,
+    Modality,
     flex_attention,
     exists,
     stack_same_shape_tensors_with_inverse,
     filter_with_inverse,
     apply_fn_modality_type,
+    print_modality_sample,
     SelfMaskedRepTraining
 )
 from transfusion_pytorch.modality_processing import ModalityItem, sample_context_times
@@ -1824,3 +1826,521 @@ def test_block_causal_override_context_noise_and_aux():
     loss_u = unet_model([[randint(0, 12, (3,)), randn(3, 4, 4), randint(0, 12, (2,)), randn(3, 4, 4)] for _ in range(2)])
     assert torch.isfinite(loss_u)
     loss_u.backward()
+
+
+# multiple discrete and continuous modalities tests
+
+class MockImageEncoder(nn.Module):
+    def __init__(self, num_tokens = 16, channels = 3, patch_size = 2):
+        super().__init__()
+        self.to_logits = nn.Conv2d(channels, num_tokens, kernel_size = patch_size, stride = patch_size)
+
+    def forward(self, img):
+        return self.to_logits(img).argmax(dim = 1)
+
+class MockImageDecoder(nn.Module):
+    def __init__(self, num_tokens = 16, channels = 3, patch_size = 2):
+        super().__init__()
+        self.patch_size = patch_size
+        self.embed = nn.Embedding(num_tokens, channels * patch_size * patch_size)
+
+    def forward(self, ids):
+        return rearrange(self.embed(ids), 'b h w (c p1 p2) -> b c (h p1) (w p2)', p1 = self.patch_size, p2 = self.patch_size)
+
+class MockActionEncoder(nn.Module):
+    def __init__(self, num_tokens = 10, dim = 4):
+        super().__init__()
+        self.to_logits = nn.Linear(dim, num_tokens)
+
+    def forward(self, x):
+        return self.to_logits(x).argmax(dim = -1)
+
+class MockActionDecoder(nn.Module):
+    def __init__(self, num_tokens = 10, dim = 4):
+        super().__init__()
+        self.embed = nn.Embedding(num_tokens, dim)
+
+    def forward(self, ids):
+        return self.embed(ids)
+
+def assert_samples_equal(a, b):
+    assert len(a) == len(b)
+
+    for x, y in zip(a, b):
+        if not isinstance(x, ModalityItem):
+            assert torch.equal(x, y)
+            continue
+
+        assert isinstance(y, ModalityItem)
+        assert x.modality_type == y.modality_type
+        assert torch.allclose(x.tensor, y.tensor, atol = 1e-5)
+
+def test_discrete_modalities_e2e():
+    torch.manual_seed(0)
+
+    vocab = 8
+    dec = MockActionDecoder(num_tokens = vocab, dim = 4)
+
+    model = Transfusion(
+        num_text_tokens = 4,
+        modalities = dict(
+            tokens = Modality(
+                num_tokens = vocab,
+                decoder = dec,
+                default_shape = (3,),
+                num_dim = 1
+            )
+        ),
+        transformer = dict(dim = 32, depth = 2, heads = 4)
+    )
+
+    assert model.num_modalities == 0
+    assert model.num_discrete_modalities == 1
+    assert all(p not in model.parameters_without_encoder_decoder() for p in dec.parameters())
+
+    # structured text logit mask allows [sod] but blocks [eod] and payload token ids
+
+    dmod = model.get_discrete_modality_info('tokens')
+    mask = model.non_discrete_logits_mask
+    assert mask[:4].all() and mask[model.eos_id] and mask[model.meta_id] and mask[dmod.sod_id]
+    assert not mask[dmod.eod_id]
+    assert not mask[dmod.token_offset : dmod.token_offset + dmod.num_tokens].any()
+
+    # discrete payload attention is strictly causal across both naive and compiled strategies
+
+    model.eval()
+    for strategy in ('naive', 'auto'):
+        model.modality_processing = strategy
+        with torch.no_grad():
+            a = model([[tensor([0, 1]), ('tokens', tensor([1, 2, 3]))]], return_loss = False)
+            b = model([[tensor([0, 1]), ('tokens', tensor([1, 2, 7]))]], return_loss = False)
+        assert torch.allclose(a[:, :6], b[:, :6], atol = 1e-5)
+
+    model.modality_processing = 'auto'
+    model.train()
+
+    # single-modality batched forward + self-masked rep training
+
+    loss_batched = model(randint(0, vocab, (2, 3)), modality_type = 'tokens')
+    loss_batched.backward()
+    assert loss_batched.item() > 0
+
+    embed = model(randint(0, vocab, (2, 3)), modality_type = 'tokens', return_loss = False, return_embed = True)
+    assert embed.shape == (2, 3, 32)
+
+    ssl_loss, _ = SelfMaskedRepTraining(model)([[tensor([0]), ('tokens', tensor([1, 2, 3]))]])
+    ssl_loss.backward()
+    assert torch.isfinite(ssl_loss)
+
+    # overfit two prompt -> discrete mappings and verify exact raw + decoded generation
+
+    target_0 = tensor([1, 2, 3])
+    target_1 = tensor([5, 6, 7])
+
+    batch = [
+        [tensor([0]), ('tokens', target_0)],
+        [tensor([1]), ('tokens', target_1)]
+    ]
+
+    optim = torch.optim.AdamW(model.parameters_without_encoder_decoder(), lr = 5e-3)
+
+    for _ in range(160):
+        optim.zero_grad()
+        model(batch).backward()
+        optim.step()
+
+    sample_kwargs = dict(
+        max_length = 12,
+        text_temperature = 0.,
+        cache_kv = True,
+        force_modality_at_start = ('tokens', (3,)),
+        return_without_prompt = True
+    )
+
+    for prompt_tok, expected in ((0, target_0), (1, target_1)):
+        raw = model.sample_one(tensor([prompt_tok]), return_unprocessed_modalities = True, **sample_kwargs)
+        assert raw[0].modality_type == 'tokens'
+        assert torch.equal(raw[0].tensor, expected)
+
+        decoded = model.sample_one(tensor([prompt_tok]), **sample_kwargs)
+        assert torch.allclose(decoded[0].tensor, dec(expected.unsqueeze(0))[0], atol = 1e-5)
+
+@pytest.mark.parametrize('block_causal', (False, True))
+def test_mixed_discrete_and_continuous_named_e2e(block_causal: bool):
+    torch.manual_seed(7)
+
+    vis_enc, vis_dec = MockImageEncoder(16), MockImageDecoder(16)
+    act_enc, act_dec = MockActionEncoder(10, 4), MockActionDecoder(10, 4)
+    vid_enc = nn.Conv2d(3, 16, kernel_size = 2, stride = 2)
+    vid_dec = nn.ConvTranspose2d(16, 3, kernel_size = 2, stride = 2)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(
+            vision = Modality(
+                num_tokens = 16,
+                encoder = vis_enc,
+                decoder = vis_dec,
+                default_shape = (2, 2),
+                num_dim = 2
+            ),
+            video = Modality(
+                dim_latent = 16,
+                channel_first = True,
+                add_pos_emb = True,
+                encoder = vid_enc,
+                decoder = vid_dec,
+                default_shape = (2, 2),
+                num_dim = 2
+            ),
+            actions = Modality(
+                num_tokens = 10,
+                encoder = act_enc,
+                decoder = act_dec,
+                loss_weight = 2.0
+            ),
+            audio = dict(
+                dim_latent = 8,
+                default_shape = (3,)
+            )
+        ),
+        block_causal = block_causal,
+        transformer = dict(dim = 24, depth = 2)
+    )
+
+    assert model.num_modalities == 2
+    assert model.num_discrete_modalities == 2
+    assert model.continuous_id_to_key == ['video', 'audio']
+    assert model.discrete_modality_keys == ('vision', 'actions')
+
+    trainable = model.parameters_without_encoder_decoder()
+    for codec in (vis_enc, vis_dec, act_enc, act_dec, vid_enc, vid_dec):
+        assert all(p not in trainable for p in codec.parameters())
+
+    batch = [
+        [
+            randint(0, 12, (5,)),
+            ('vision', randn(3, 4, 4), 0.),
+            ('video', randn(3, 4, 4)),
+            ('actions', randn(4, 4), tensor([1., 0., 2., 1.])),
+            ('audio', randn(3, 8))
+        ],
+        [
+            randint(0, 12, (4,)),
+            ('audio', randn(2, 8)),
+            ('vision', randn(3, 4, 4)),
+            ('video', randn(3, 4, 4)),
+            ('actions', randn(3, 4), False)
+        ]
+    ]
+    times = tensor([[0.3, 0.7], [0.4, 0.8]])
+
+    # all processing strategies match naive identically
+
+    model.eval()
+
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        model.modality_processing = 'naive'
+        torch.manual_seed(33)
+        ref_loss, ref_bd = model(batch, times = times, return_breakdown = True)
+
+        for strategy in ('grouped', 'flat', 'hybrid', 'auto'):
+            model.modality_processing = strategy
+            torch.manual_seed(33)
+            loss, bd = model(batch, times = times, return_breakdown = True)
+            assert torch.allclose(loss, ref_loss, atol = 1e-5)
+            assert torch.allclose(bd.text, ref_bd.text, atol = 1e-5)
+
+    # training with velocity consistency EMA + SelfMaskedRepTraining + single-modality dispatch
+
+    model.train()
+    ema_model = model.create_ema(update_every = 1)
+    vc_loss, vc_bd = model(batch, velocity_consistency_ema_model = ema_model, return_breakdown = True)
+    vc_loss.backward()
+    assert len(vc_bd.flow) == 2
+    assert len(vc_bd.velocity) == 2
+
+    ssl_loss, _ = SelfMaskedRepTraining(model)(batch)
+    ssl_loss.backward()
+    assert torch.isfinite(ssl_loss)
+
+    assert model(randn(2, 3, 4, 4), modality_type = 'video').item() > 0
+    assert model(randn(2, 3, 8), modality_type = 'audio').item() > 0
+    assert model(randn(2, 3, 4, 4), modality_type = 'vision').item() > 0
+    assert model(randn(2, 5, 4), modality_type = 'actions').item() > 0
+    assert model.generate_modality_only(batch_size = 2, modality_type = 'video', modality_steps = 3).shape == (2, 3, 4, 4)
+
+    # sampling (with CFG) preserves external names across cache_kv = False/True and sample_many
+
+    prompt = [randint(0, 12, (4,)), ('vision', randn(3, 4, 4)), ('audio', randn(3, 8))]
+
+    for cache_kv in (False, True):
+        vid = model.sample_one(
+            prompt,
+            max_length = 8,
+            cache_kv = cache_kv,
+            force_modality_at_start = ('video', (2, 2)),
+            cfg_scale = 2.,
+            modality_steps = 3,
+            return_without_prompt = True
+        )
+        assert vid[0].modality_type == 'video'
+        assert vid[0].tensor.shape == (3, 4, 4)
+
+        act = model.sample_one(
+            prompt,
+            max_length = 6,
+            cache_kv = cache_kv,
+            force_modality_at_start = 'actions',
+            return_without_prompt = True
+        )
+        assert act[0].modality_type == 'actions'
+        assert act[0].tensor.shape[-1] == 4
+
+    batched_aud = model.sample_many(
+        [prompt, randint(0, 12, (4,))],
+        max_length = 8,
+        force_modality_at_start = ('audio', (4,)),
+        cfg_scale = 2.,
+        modality_steps = 3,
+        return_without_prompt = True
+    )
+    assert all(s[0].modality_type == 'audio' and s[0].tensor.shape == (4, 8) for s in batched_aud)
+
+def test_mixed_discrete_and_continuous_positional_e2e():
+    torch.manual_seed(5)
+
+    model = Transfusion(
+        num_text_tokens = 10,
+        modalities = [
+            Modality(num_tokens = 12, default_shape = (4,)), # 0: discrete
+            Modality(dim_latent = 16, default_shape = (3,)), # 1: continuous slot 0
+            Modality(num_tokens = 8),                        # 2: discrete
+            Modality(dim_latent = 6, default_shape = (2,))   # 3: continuous slot 1
+        ],
+        transformer = dict(dim = 24, depth = 2)
+    )
+
+    assert model.continuous_id_to_key == [1, 3]
+    assert model.discrete_modality_keys == (0, 2)
+
+    batch = [
+        [randint(0, 10, (4,)), (0, randint(0, 12, (4,))), (1, randn(3, 16)), (2, randint(0, 8, (3,))), (3, randn(2, 6))],
+        [randint(0, 10, (3,)), (3, randn(2, 6)), (0, randint(0, 12, (4,)), 0.), (1, randn(2, 16))]
+    ]
+    times = tensor([[0.3, 0.7], [0.5, 0.8]])
+
+    model.eval()
+
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        model.modality_processing = 'naive'
+        torch.manual_seed(17)
+        naive_loss = model(batch, times = times)
+
+        model.modality_processing = 'auto'
+        torch.manual_seed(17)
+        auto_loss = model(batch, times = times)
+
+    assert torch.allclose(naive_loss, auto_loss, atol = 1e-5)
+
+    model.train()
+    model(batch, times = times).backward()
+
+    assert model(randint(0, 12, (2, 4)), modality_type = 0).item() > 0
+    assert model(randn(2, 3, 16), modality_type = 1).item() > 0
+    assert model(randint(0, 8, (2, 5)), modality_type = 2).item() > 0
+    assert model.generate_modality_only(batch_size = 2, modality_type = 3, modality_steps = 3).shape == (2, 2, 6)
+
+    prompt = [randint(0, 10, (3,)), (0, randint(0, 12, (4,))), (1, randn(3, 16))]
+
+    for cache_kv in (False, True):
+        for forced, key, expected_shape in (
+            ((0, (4,)), 0, (4,)),
+            ((1, (3,)), 1, (3, 16)),
+            ((3, (2,)), 3, (2, 6))
+        ):
+            out = model.sample_one(
+                prompt,
+                max_length = 8,
+                cache_kv = cache_kv,
+                force_modality_at_start = forced,
+                modality_steps = 3,
+                return_without_prompt = True
+            )
+            assert out[0].modality_type == key
+            assert out[0].tensor.shape == expected_shape
+
+    out_2 = model.sample_many(
+        [prompt],
+        max_length = 6,
+        force_modality_at_start = 2,
+        return_without_prompt = True
+    )[0]
+    assert out_2[0].modality_type == 2
+    assert out_2[0].tensor.dtype == torch.long
+
+def test_modalities_validation_and_backwards_compat():
+    # default (no `modalities`): 1 discrete language stream + continuous modalities with exact original vocab layout
+
+    m1 = Transfusion(num_text_tokens = 64, transformer = dict(dim = 32, depth = 1))
+    assert m1.num_modalities == 1
+    assert m1.num_discrete_modalities == 0
+    assert m1.text_embed.num_embeddings == 64 + 3 + 2 + 129
+
+    m3 = Transfusion(
+        num_text_tokens = 64,
+        dim_latent = (16, 24, 32),
+        modality_default_shape = ((4,), (2, 2), (8,)),
+        transformer = dict(dim = 32, depth = 1)
+    )
+    assert m3.num_modalities == 3
+    assert m3.num_discrete_modalities == 0
+    assert m3.text_embed.num_embeddings == 64 + 3 + 6 + 129
+    m3([[randint(0, 64, (6,)), (0, randn(4, 16)), (1, randn(2, 2, 24)), (2, randn(8, 32))]]).backward()
+
+    # legacy continuous kwargs + named `modalities` compose cleanly
+
+    hybrid = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 16,
+        modality_default_shape = (3,),
+        modalities = dict(
+            grid = Modality(num_tokens = 8, num_dim = 2, default_shape = (2, 2)),
+            actions = Modality(num_tokens = 6)
+        ),
+        transformer = dict(dim = 16, depth = 1)
+    )
+    assert hybrid.num_modalities == 1
+    assert hybrid.num_discrete_modalities == 2
+    hybrid([[randint(0, 12, (4,)), (0, randn(3, 16)), ('grid', randint(0, 8, (2, 2))), ('actions', randint(0, 6, (3,)))]]).backward()
+
+    # validation checks
+
+    with pytest.raises(AssertionError, match = 'exactly one'):
+        Modality()
+
+    with pytest.raises(AssertionError, match = 'exactly one'):
+        Modality(num_tokens = 10, dim_latent = 16)
+
+    with pytest.raises(AssertionError, match = 'duplicate modality keys'):
+        Transfusion(
+            num_text_tokens = 12,
+            dim_latent = 16,
+            modalities = {0: Modality(num_tokens = 8)},
+            transformer = dict(dim = 16, depth = 1)
+        )
+
+    with pytest.raises(AssertionError, match = 'unknown modality'):
+        hybrid([[('nonexistent', randint(0, 6, (3,)))]])
+
+    with pytest.raises(AssertionError, match = 'expects integer token ids'):
+        hybrid([[('actions', randn(3, 4))]])
+
+    with pytest.raises(AssertionError, match = 'token ids must be in'):
+        hybrid([[('actions', tensor([0, 1, 6]))]])
+
+    with pytest.raises(AssertionError, match = 'expected 2 dims'):
+        hybrid([[('grid', randint(0, 8, (4,)))]])
+
+def test_multiple_discrete_modalities_decoding_e2e():
+    torch.manual_seed(0)
+
+    speech_dec = MockActionDecoder(num_tokens = 12, dim = 3)
+    action_dec = MockActionDecoder(num_tokens = 8, dim = 4)
+    code_enc = MockImageEncoder(num_tokens = 16)
+    code_dec = MockImageDecoder(num_tokens = 16)
+
+    model = Transfusion(
+        num_text_tokens = 4,
+        modalities = dict(
+            speech = Modality(num_tokens = 12, decoder = speech_dec),
+            actions = Modality(num_tokens = 8, decoder = action_dec, default_shape = (3,), num_dim = 1),
+            code = Modality(num_tokens = 16, encoder = code_enc, decoder = code_dec, default_shape = (2, 2), num_dim = 2)
+        ),
+        transformer = dict(dim = 32, depth = 2, heads = 4)
+    )
+
+    # train two back-to-back multi-discrete sequences (variable-length + 1d shaped + 2d shaped)
+
+    speech_0, actions_0 = tensor([1, 2]), tensor([3, 4, 5])
+    code_img_0 = randn(3, 4, 4)
+    with torch.no_grad():
+        code_ids_0 = code_enc(code_img_0.unsqueeze(0))[0]
+
+    actions_1, speech_1 = tensor([5, 4, 3]), tensor([9, 10, 11])
+
+    batch = [
+        [tensor([0]), ('speech', speech_0), ('actions', actions_0), ('code', code_img_0)],
+        [tensor([1]), ('actions', actions_1), ('speech', speech_1)]
+    ]
+
+    optim = torch.optim.AdamW(model.parameters_without_encoder_decoder(), lr = 5e-3)
+    for _ in range(220):
+        optim.zero_grad()
+        model(batch).backward()
+        optim.step()
+
+    model.eval()
+
+    # verify exact multi-modality chaining and bit-for-bit equivalence: uncached == cached == batched
+
+    prompts = [tensor([0]), tensor([1])]
+    batched_raw = model.sample_many(prompts, max_length = 24, text_temperature = 0., return_without_prompt = True, return_unprocessed_modalities = True)
+
+    for p, b_out in zip(prompts, batched_raw):
+        nocache = model.sample_one(p, max_length = 24, text_temperature = 0., cache_kv = False, return_without_prompt = True, return_unprocessed_modalities = True)
+        cached = model.sample_one(p, max_length = 24, text_temperature = 0., cache_kv = True, return_without_prompt = True, return_unprocessed_modalities = True)
+        assert_samples_equal(nocache, cached)
+        assert_samples_equal(nocache, b_out)
+
+    assert [(item.modality_type, item.tensor.tolist()) for item in batched_raw[0]] == [
+        ('speech', speech_0.tolist()),
+        ('actions', actions_0.tolist()),
+        ('code', code_ids_0.tolist())
+    ]
+    assert [(item.modality_type, item.tensor.tolist()) for item in batched_raw[1]] == [
+        ('actions', actions_1.tolist()),
+        ('speech', speech_1.tolist())
+    ]
+
+    batched_dec = model.sample_many(prompts, max_length = 24, text_temperature = 0., return_without_prompt = True)
+    assert batched_dec[0][0].tensor.shape == (2, 3)
+    assert batched_dec[0][1].tensor.shape == (3, 4)
+    assert batched_dec[0][2].tensor.shape == (3, 4, 4)
+
+    # heterogeneous batch mixing text + all 3 discrete modalities + empty prompt in lockstep
+
+    mixed_prompts = [
+        tensor([0]),
+        tensor([1]),
+        None,
+        [tensor([0]), tensor([model.sod_ids['speech']])],
+        [tensor([1]), tensor([model.sod_ids['actions']])],
+        [tensor([0]), tensor([model.sod_ids['code']])],
+        [tensor([0]), ('speech', speech_0)]
+    ]
+
+    orig_forward = model.transformer.forward
+    call_count = 0
+
+    def counting_forward(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        return orig_forward(*args, **kwargs)
+
+    with patch.object(model.transformer, 'forward', side_effect = counting_forward):
+        mixed_batched = model.sample_many(mixed_prompts, max_length = 20, text_temperature = 0.)
+
+    batched_calls = call_count
+    call_count = 0
+
+    with patch.object(model.transformer, 'forward', side_effect = counting_forward):
+        mixed_serial = [model.sample_one(p, max_length = 20, text_temperature = 0., cache_kv = True) for p in mixed_prompts]
+
+    serial_calls = call_count
+
+    for b_out, s_out in zip(mixed_batched, mixed_serial):
+        assert_samples_equal(b_out, s_out)
+
+    # batched lockstep AR decoding shares forward passes across text + all 3 discrete modalities
+    assert batched_calls < serial_calls // 3
