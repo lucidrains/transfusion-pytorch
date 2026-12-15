@@ -521,11 +521,14 @@ def test_unet_encoder_positions_use_projected_lengths():
     assert out.total_tokens == 249
 
 def test_unet_encoder_flat_falls_back_for_nonlinear_projection():
+    from einops.layers.torch import Rearrange
     from transfusion_pytorch.modality_processing import latent_projection_is_linear
 
     model = build_unet_model()
 
     assert not latent_projection_is_linear(model.get_modality_info(0).latent_to_model)
+    assert latent_projection_is_linear(nn.Sequential(Rearrange('b d ... -> b ... d'), nn.Linear(8, 16)), expected_rearrange = 'b d ... -> b ... d')
+    assert not latent_projection_is_linear(Rearrange('b (h p1) (w p2) c -> b h w (p1 p2 c)', p1 = 2, p2 = 2))
 
     batch = make_unet_batch()
     times = torch.ones(2, 2)
@@ -538,6 +541,26 @@ def test_unet_encoder_flat_falls_back_for_nonlinear_projection():
 
     assert torch.equal(out_flat.modality_tokens, out_naive.modality_tokens)
     assert out_flat.modality_positions == out_naive.modality_positions
+
+    # channel-last patchifying Rearrange falls back cleanly and keeps temp batch dim in process_instance
+    _assert_forward_and_grads_match_naive(
+        lambda **kw: Transfusion(
+            num_text_tokens = 12,
+            dim_latent = 4,
+            channel_first_latent = False,
+            modality_default_shape = (4, 4),
+            pre_post_transformer_enc_dec = (
+                nn.Sequential(Rearrange('b (h p1) (w p2) c -> b h w (p1 p2 c)', p1 = 2, p2 = 2), nn.Linear(16, 16)),
+                nn.Sequential(nn.Linear(16, 16), Rearrange('b h w (p1 p2 c) -> b (h p1) (w p2) c', p1 = 2, p2 = 2)),
+            ),
+            prob_uncond = 0.0,
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2, use_flex_attn = False),
+            **kw
+        ),
+        [[randint(0, 12, (4,)), (0, randn(4, 4, 4))], [randint(0, 12, (3,)), (0, randn(6, 6, 4))]],
+        times = tensor([[0.3], [0.7]]),
+        train_mode = False
+    )
 
 def test_unet_encoder_end_to_end_auto_training():
     torch.manual_seed(0)
@@ -731,6 +754,8 @@ def test_compiled_plan_forward_and_gradient_equivalence_varied_multimodal_and_cl
         )
 
 def test_compiled_plan_forward_and_gradient_equivalence_custom_weights_and_exclusions():
+    from transfusion_pytorch.modality_processing import run_compiled_forward_prep, apply_clean_context_times
+
     w_mod = torch.rand(9)
     w_txt = torch.tensor([1., 0., 0.5, 1.])
     batch = [
@@ -739,20 +764,71 @@ def test_compiled_plan_forward_and_gradient_equivalence_custom_weights_and_exclu
     ]
     times = tensor([[0.3, 0.7], [0.4, 0.8]])
 
-    _assert_forward_and_grads_match_naive(
-        lambda **kw: Transfusion(
-            num_text_tokens = 8,
-            dim_latent = 16,
-            modality_default_shape = (3, 3),
-            reconstruction_loss_weight = 0.15,
-            prob_uncond = 0.0,
-            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
-            **kw
-        ),
-        batch,
-        times = times,
-        train_mode = False
+    for prob_uncond, train_mode in ((0.0, False), (0.5, True)):
+        _assert_forward_and_grads_match_naive(
+            lambda **kw: Transfusion(
+                num_text_tokens = 8,
+                dim_latent = 16,
+                modality_default_shape = (3, 3),
+                reconstruction_loss_weight = 0.15,
+                prob_uncond = prob_uncond,
+                transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+                **kw
+            ),
+            batch,
+            times = times,
+            train_mode = train_mode
+        )
+
+    # zero-weight prompt pruning, scalar spec caching, and all-zero text loss
+
+    model = build_model(modality_processing = 'auto', prob_uncond = 0.0)
+    prompt_batch = [
+        [(randint(0, 8, (10,)), 0.), (0, randn(3, 3, 16), 0.), randint(0, 8, (2,))],
+        [(randint(0, 8, (8,)), False), (0, randn(3, 3, 16), 0.), randint(0, 8, (3,))]
+    ]
+    prep_kwargs = dict(
+        strategy = 'auto',
+        return_loss = True,
+        return_embed = False,
+        need_axial_pos_emb = False,
+        run_encoders = True,
+        prob_uncond = 0.0,
+        need_velocity_matching = False,
+        velocity_consistency_delta_time = 1e-3,
+        block_causal = True
     )
+
+    prep = run_compiled_forward_prep(prompt_batch, tensor([[0.3], [0.7]]), None, model, model.device, prepend_sos_eos = True, **prep_kwargs)
+    prep_cached = run_compiled_forward_prep(prompt_batch, tensor([[0.3], [0.7]]), None, model, model.device, prepend_sos_eos = True, **prep_kwargs)
+
+    assert prep.text_weights is None
+    assert prep.text_loss_sel.numel() < prep.plan.text_loss_sel.numel()
+    assert prep_cached.plan._custom_spec_cache.hits == 1
+    assert prep_cached.text_loss_sel is prep.text_loss_sel
+
+    empty_batch = [[(randint(0, 8, (5,)), 0.), (0, randn(3, 3, 16), 0.)]]
+    prep_empty = run_compiled_forward_prep(empty_batch, tensor([[0.5]]), None, model, model.device, prepend_sos_eos = False, **prep_kwargs)
+
+    assert prep_empty.text_loss_sel is None
+    assert prep_empty.plan.text_loss(torch.randn(1, prep_empty.plan.seq_len, model.dim), prep_empty, model).item() == 0.0
+
+    # withheld coordinate fills: uniform column slice, strided, and ragged
+
+    base = torch.rand(4, 3)
+    coord_cases = (
+        [(b, 0) for b in range(4)],
+        [(b, c) for b in range(4) for c in (0, 1)],
+        [(0, 0), (2, 0)],
+        [(0, 2), (1, 0), (3, 1)]
+    )
+
+    for coords in coord_cases:
+        filled, _ = apply_clean_context_times(base, None, coords)
+        expected = base.clone()
+        for r, c in coords:
+            expected[r, c] = 1.
+        assert torch.equal(filled, expected)
 
 def test_compiled_plan_lru_cache_hits_and_eviction():
     from transfusion_pytorch.modality_processing import get_lru_cache, LRUCache, ByteBudgetLRUCache
@@ -801,24 +877,26 @@ def test_compiled_plan_edge_cases():
     assert torch.isfinite(loss)
     assert [len(s) for s in batch] == orig_lens
 
-    # 2. user-supplied ignore_index (-1) tokens inside text + zero-dim modalities match naive
-    batch_ig = [
-        [tensor([1, -1, 3, 4]), (0, randn(16))],
-        [tensor([2, 3, -1]), (0, randn(16)), tensor([5, 6])],
-    ]
-    _assert_forward_and_grads_match_naive(
-        lambda **kw: Transfusion(
-            num_text_tokens = 8,
-            dim_latent = 16,
-            modality_default_shape = (),
-            prob_uncond = 0.0,
-            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
-            **kw
-        ),
-        batch_ig,
-        times = tensor([[0.4], [0.7]]),
-        train_mode = False
-    )
+    # 2. user-supplied ignore_index (-1, -100, 999) tokens inside text + zero-dim modalities match naive
+    for ig in (-1, -100, 999):
+        batch_ig = [
+            [tensor([1, ig, 3, 4]), (0, randn(16))],
+            [tensor([2, 3, ig]), (0, randn(16)), tensor([5, 6])],
+        ]
+        _assert_forward_and_grads_match_naive(
+            lambda **kw: Transfusion(
+                num_text_tokens = 8,
+                dim_latent = 16,
+                modality_default_shape = (),
+                ignore_index = ig,
+                prob_uncond = 0.0,
+                transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+                **kw
+            ),
+            batch_ig,
+            times = tensor([[0.4], [0.7]]),
+            train_mode = False
+        )
 
     # 3. dynamic-shape projection triggers shape guard and recompiles cleanly
     class DynamicProj(nn.Module):
@@ -884,6 +962,44 @@ def test_compiled_plan_edge_cases():
         m_dev = m_dev.to('cpu')
         assert torch.isfinite(m_dev(b_cpu))
 
+    # 6. torch.inference_mode() eval must not poison cached plans or discrete frames for later training
+    from transfusion_pytorch.transfusion import Modality
+
+    inf_model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 16,
+        modality_default_shape = (4, 4),
+        add_pos_emb = True,
+        modality_num_dim = 2,
+        block_causal = True,
+        reconstruction_loss_weight = 0.1,
+        modality_processing = 'auto',
+        transformer = dict(dim = 16, depth = 1, use_flex_attn = False)
+    )
+    inf_batch = [[(randint(0, 8, (4,)), 0.), (0, randn(4, 4, 16)), (0, randn(3, 5, 16), False)] for _ in range(2)]
+
+    with torch.inference_mode():
+        inf_model.eval()
+        inf_model(inf_batch)
+
+    inf_model.train()
+    inf_model(inf_batch).backward()
+
+    disc_model = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(img = Modality(num_tokens = 16, default_shape = (2, 2))),
+        modality_processing = 'auto',
+        transformer = dict(dim = 16, depth = 1, use_flex_attn = False)
+    )
+    disc_batch = [[randint(0, 8, (4,)), ('img', randint(0, 16, (2, 2)))] for _ in range(2)]
+
+    with torch.inference_mode():
+        disc_model.eval()
+        disc_model(disc_batch)
+
+    disc_model.train()
+    disc_model(disc_batch).backward()
+
 def test_device_arena_coalesced_int64_and_bool():
     from types import SimpleNamespace
     from transfusion_pytorch.modality_processing import _DeviceArena
@@ -913,9 +1029,16 @@ def test_device_arena_coalesced_int64_and_bool():
         assert holder.bb.device.type == dev.type and holder.bb.dtype == torch.bool and torch.equal(holder.bb.cpu(), t_bool_b)
         assert len(holder.pair) == 2 and torch.equal(holder.pair[0].cpu(), t_long_a) and torch.equal(holder.pair[1].cpu(), t_bool_a)
 
+        empty_bool_arena = _DeviceArena()
+        empty_bool_slot = empty_bool_arena.stage(torch.empty((2, 0), dtype = torch.bool))
+        empty_bool_arena.commit(dev)
+        assert empty_bool_slot.tensor.device.type == dev.type
+        assert empty_bool_slot.tensor.shape == (2, 0)
+        assert empty_bool_slot.tensor.dtype == torch.bool
+
 def test_2d_attn_mask_matches_naive_and_exclusions():
-    from transfusion_pytorch.transfusion import naive_attn_mask
-    from transfusion_pytorch.modality_processing import run_compiled_forward_prep
+    from transfusion_pytorch.transfusion import naive_attn_mask, transfusion_attn_mask, row_end_attn_mask
+    from transfusion_pytorch.modality_processing import run_compiled_forward_prep, excluded_spans_to_mask
 
     model = build_model(dim_latent = (16, 8), modality_default_shape = ((4, 4), (6,)))
     batch = [
@@ -933,6 +1056,13 @@ def test_2d_attn_mask_matches_naive_and_exclusions():
     fast_mask = prep.plan.get_attn_mask(model, prep.excluded_spans, prep.excluded_key)
     ref_mask = naive_attn_mask(prep.plan.seq_len, prep.plan.modality_positions_tensor, device = model.device, excluded_spans = prep.excluded_spans)
     assert torch.equal(fast_mask, ref_mask)
+
+    seq = torch.arange(prep.plan.seq_len, device = model.device)
+    ref_mod = transfusion_attn_mask(prep.plan.modality_positions_tensor, excluded_spans = prep.excluded_spans)
+    fast_mod = row_end_attn_mask(prep.plan.attn_row_end, is_excluded = excluded_spans_to_mask(prep.excluded_spans, prep.plan.seq_len, 0))
+
+    for b in range(prep.plan.batch):
+        assert torch.equal(fast_mod(b, 0, seq[:, None], seq[None, :]), ref_mod(b, 0, seq[:, None], seq[None, :]))
 
 def test_uniform_cat_boundaries_and_hooks_and_b1_text():
     # 1. uniform single-modality boundary cases (modality-only return_embed, leading/trailing text) + autograd anomaly check
@@ -1028,9 +1158,27 @@ def test_static_vs_dynamic_compile_and_mixed_dtype_noise():
         train_mode = False
     )
 
-    # 3. mixed-dtype _noise_flow preserves promoted precision matching naive
+    # 3. mixed-dtype _noise_flow and block_causal_context_noise preserve promoted precision
     x = randn(4, 8, dtype = torch.float16)
     t = tensor([[0.2], [0.5], [0.7], [0.9]], dtype = torch.float32)
     noise, flow, noised = _noise_flow(x, t)
     assert torch.allclose(flow, x - noise)
     assert torch.equal(noised, x * t + noise * (1. - t))
+
+    for strategy in ('naive', 'auto'):
+        bf16_model = Transfusion(
+            num_text_tokens = 12,
+            dim_latent = 8,
+            modality_default_shape = (4, 4),
+            block_causal = True,
+            block_causal_context_noise = 0.1,
+            modality_processing = strategy,
+            transformer = dict(dim = 16, depth = 1, use_flex_attn = False)
+        )
+        bf16_batch = [[randint(0, 12, (4,)), (0, randn(4, 4, 8, dtype = torch.bfloat16))] for _ in range(2)]
+
+        with torch.autocast('cpu', dtype = torch.bfloat16):
+            loss = bf16_model(bf16_batch)
+
+        assert torch.isfinite(loss)
+        loss.backward()

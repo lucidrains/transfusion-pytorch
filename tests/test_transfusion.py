@@ -1799,6 +1799,39 @@ def test_block_causal_override_context_noise_and_aux():
     loss_w, bd_w = model(withheld_batch, block_causal = True, return_breakdown = True)
     assert torch.isfinite(loss_w) and bd_w.flow == []
 
+    # partial-withheld prompt images skip noisy projection and unlock noisy_uniform_direct
+
+    from transfusion_pytorch.modality_processing import get_lru_cache
+
+    seen_batch_sizes = []
+
+    class CountProj(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lin = nn.Linear(8, 16)
+
+        def forward(self, x):
+            seen_batch_sizes.append(x.shape[0])
+            return self.lin(x)
+
+    count_model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        pre_post_transformer_enc_dec = (CountProj(), nn.Linear(16, 8)),
+        block_causal = True,
+        prob_uncond = 0.,
+        modality_processing = 'auto',
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2, use_flex_attn = False)
+    )
+
+    count_model([[(0, randn(2, 2, 8), 0.), (0, randn(2, 2, 8))] for _ in range(3)]).backward()
+
+    assert seen_batch_sizes == [6, 3]
+    plan = next(iter(get_lru_cache(count_model, '_forward_plan_cache').store.values()))
+    assert plan.noisy_uniform_direct
+    assert isinstance(plan.groups[0].noisy_extract_sel, slice)
+
     # self-flow + rollout commit_context_time
     bc_model = make_block_causal_model(block_causal = True, block_causal_context_noise = 0.1)
     sf_loss, _ = SelfMaskedRepTraining(bc_model, student_layer = -2, teacher_layer = -1)(batch)
@@ -1823,9 +1856,30 @@ def test_block_causal_override_context_noise_and_aux():
         block_causal_context_noise = 0.1,
         transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, use_flex_attn = False)
     )
-    loss_u = unet_model([[randint(0, 12, (3,)), randn(3, 4, 4), randint(0, 12, (2,)), randn(3, 4, 4)] for _ in range(2)])
+    loss_u = unet_model([[randint(0, 12, (3,)), (0, randn(3, 4, 4), 0.), randint(0, 12, (2,)), randn(3, 4, 4)] for _ in range(2)])
     assert torch.isfinite(loss_u)
     loss_u.backward()
+
+    # non-static conv encoder with flat heterogeneous shapes + partial withheld
+
+    flat_enc_model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        channel_first_latent = True,
+        modality_default_shape = (4, 4),
+        modality_num_dim = 2,
+        add_pos_emb = True,
+        modality_encoder = nn.Conv2d(3, 8, 3, padding = 1),
+        block_causal = True,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2, use_flex_attn = False)
+    )
+
+    flat_enc_loss = flat_enc_model([
+        [randint(0, 12, (3,)), (0, randn(3, 4, 4), 0.), (0, randn(3, 4, 6))],
+        [randint(0, 12, (2,)), (0, randn(3, 5, 4), False), (0, randn(3, 4, 4))]
+    ])
+    assert torch.isfinite(flat_enc_loss)
+    flat_enc_loss.backward()
 
 
 # multiple discrete and continuous modalities tests

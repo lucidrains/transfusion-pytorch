@@ -84,7 +84,8 @@ from .modality_processing import (
     DEFAULT_PROCESSING_STRATEGY,
     get_processing_strategy,
     get_lru_cache,
-    run_compiled_forward_prep
+    run_compiled_forward_prep,
+    cached_tensor_context
 )
 
 # tensor typing
@@ -461,6 +462,23 @@ def transfusion_attn_mask(modalities: Int['b m 3'], excluded_spans: Int['b e 2']
         if exists(excluded_spans):
             for start, end in excluded_spans[b]:
                 mask = mask & excluded(start, end)(b, h, q_idx, kv_idx)
+
+        return mask
+
+    return mask_mod
+
+def row_end_attn_mask(
+    attn_row_end: Int['b seq'],
+    is_excluded: Bool['b seq'] | None = None
+):
+    def mask_mod(b, h, q_idx, kv_idx):
+        mask = kv_idx < attn_row_end[b, q_idx]
+
+        if exists(is_excluded):
+            q_ex = is_excluded[b, q_idx]
+            kv_ex = is_excluded[b, kv_idx]
+            # excluded queries keep self-diagonal so softmax never sees an all-False row
+            mask = (mask & ~(q_ex | kv_ex)) | (q_ex & (q_idx == kv_idx))
 
         return mask
 
@@ -1153,9 +1171,10 @@ def get_cached_discrete_frame(model, dmod: DiscreteModalityInfo, shape_str: str 
     if exists(cached):
         return cached
 
-    sod = tensor([dmod.sod_id], dtype = torch.long)
-    eod = tensor([dmod.eod_id], dtype = torch.long)
-    prefix = cat((tensor([model.meta_id], dtype = torch.long), model.char_tokenizer(shape_str), sod)) if exists(shape_str) else sod
+    with cached_tensor_context():
+        sod = tensor([dmod.sod_id], dtype = torch.long)
+        eod = tensor([dmod.eod_id], dtype = torch.long)
+        prefix = cat((tensor([model.meta_id], dtype = torch.long), model.char_tokenizer(shape_str), sod)) if exists(shape_str) else sod
 
     frame = (prefix, eod)
     cache.put(key, frame)
@@ -4416,6 +4435,8 @@ class Transfusion(Module):
                     if exists(num_modalities_to_times_fn):
                         times = num_modalities_to_times_fn(num_modalities)
 
+            times = times.to(device)
+
             # if needs velocity matching, make sure times are in the range of 0 - (1. - <velocity consistency delta time>)
 
             orig_times = None
@@ -4624,24 +4645,28 @@ class Transfusion(Module):
                 total_len = plan.seq_len + plan.noisy_len if is_bc else plan.seq_len
 
                 def build_block_mask():
-                    mask_mod = (
-                        block_causal_attn_mask(
-                            plan.bc_clean_row_end,
-                            plan.bc_noisy_block_id,
-                            is_excluded = excluded_spans_to_mask(excluded_spans, plan.seq_len, plan.noisy_len)
+                    with cached_tensor_context():
+                        mask_mod = (
+                            block_causal_attn_mask(
+                                plan.bc_clean_row_end,
+                                plan.bc_noisy_block_id,
+                                is_excluded = excluded_spans_to_mask(excluded_spans, plan.seq_len, plan.noisy_len)
+                            )
+                            if is_bc else
+                            row_end_attn_mask(
+                                plan.attn_row_end,
+                                is_excluded = excluded_spans_to_mask(excluded_spans, plan.seq_len, 0)
+                            )
                         )
-                        if is_bc else
-                        transfusion_attn_mask(plan.modality_positions_tensor, excluded_spans = excluded_spans)
-                    )
-                    return create_block_mask(
-                        mask_mod,
-                        B = plan.batch,
-                        H = None,
-                        Q_LEN = total_len,
-                        KV_LEN = total_len,
-                        _compile = True,
-                        device = device
-                    )
+                        return create_block_mask(
+                            mask_mod,
+                            B = plan.batch,
+                            H = None,
+                            Q_LEN = total_len,
+                            KV_LEN = total_len,
+                            _compile = True,
+                            device = device
+                        )
 
                 block_mask = get_lru_cache(self, '_block_mask_cache', max_size = 32).get_or_build(bm_key, build_block_mask)
             else:
@@ -4761,7 +4786,7 @@ class Transfusion(Module):
                 return pred_flows
 
             text_loss = plan.text_loss(clean_embed, prep, self)
-            modality_loss_weights = plan.modality_loss_weights
+            modality_loss_weights = plan.modality_loss_weights if self.has_recon_loss else None
 
             modality_weight_vectors = {
                 m_id: flow_weight_vector([w for w, _ in specs], [t for _, t in specs], self.get_modality_info(m_id).channel_first_latent)
