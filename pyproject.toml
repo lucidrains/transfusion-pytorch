@@ -1,6 +1,6 @@
 [project]
 name = "transfusion-pytorch"
-version = "0.21.7"
+version = "0.22.0"
 description = "Transfusion in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -51,7 +51,20 @@ build-backend = "hatchling.build"
 examples = [
     "adam-atan2-pytorch>=0.2.2",
     "datasets",
-    "diffusers"
+    "diffusers",
+    "fire",
+    "torchvision",
+]
+studio = [
+    "fastapi>=0.115.0",
+    "fire",
+    "imageio>=2.34.0",
+    "imageio-ffmpeg>=0.5.1",
+    "mujoco>=3.1.0",
+    "numpy>=1.24.0",
+    "pillow>=10.0.0",
+    "python-multipart>=0.0.9",
+    "uvicorn[standard]>=0.30.0",
 ]
 test = [
     "pytest",

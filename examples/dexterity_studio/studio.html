@@ -1,0 +1,1041 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Transfusion · In-Context Dexterity Studio</title>
+<style>
+:root {
+  --bg: #f4f5f7;
+  --panel: #ffffff;
+  --subtle: #f8f9fb;
+  --border: #e4e7ec;
+  --border-strong: #d0d5dd;
+  --ink: #0f172a;
+  --muted: #64748b;
+  --accent: #0284c7;
+  --accent-soft: #e0f2fe;
+  --warm: #ea580c;
+  --ok: #15803d;
+  --ok-bg: #dcfce7;
+  --fail: #b91c1c;
+  --fail-bg: #fee2e2;
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.4;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+button, input, select { font: inherit; color: inherit; }
+button {
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  border-radius: 7px;
+  padding: 5px 10px;
+  cursor: pointer;
+  font-weight: 500;
+  transition: background .12s, border-color .12s, color .12s;
+}
+button:hover:not(:disabled) { background: var(--subtle); border-color: #98a2b3; }
+button:disabled { opacity: .45; cursor: not-allowed; }
+button.primary { background: var(--ink); color: #fff; border-color: var(--ink); }
+button.primary:hover:not(:disabled) { background: #1e293b; }
+button.accent { background: var(--accent); color: #fff; border-color: var(--accent); }
+button.accent:hover:not(:disabled) { background: #0369a1; }
+button.danger { background: var(--fail); color: #fff; border-color: var(--fail); }
+button.sm { padding: 3px 8px; font-size: 11.5px; }
+button.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+
+/* header */
+header {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-shrink: 0;
+}
+.brand { display: flex; align-items: center; gap: 9px; font-weight: 650; font-size: 14px; letter-spacing: -.01em; }
+.brand-dot { width: 10px; height: 10px; border-radius: 3px; background: linear-gradient(135deg, var(--accent), var(--warm)); }
+.brand small { font-weight: 500; color: var(--muted); font-size: 12px; }
+.spacer { flex: 1; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-family: var(--mono);
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+.pill.ok { background: var(--ok-bg); border-color: #86efac; color: var(--ok); }
+.pill.kv { background: var(--accent-soft); border-color: #7dd3fc; color: #0369a1; }
+.pill.stale { background: #ffedd5; border-color: #fdba74; color: #c2410c; }
+
+/* eval strip */
+.eval-bar {
+  display: none;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 16px;
+  background: #fbfcfd;
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+.eval-bar.show { display: flex; }
+.eval-title { font-size: 11.5px; font-weight: 600; white-space: nowrap; color: var(--ink); }
+.eval-pill {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  white-space: nowrap;
+}
+.eval-pill.pass { background: var(--ok-bg); color: var(--ok); border-color: #bbf7d0; }
+.eval-pill.fail { background: var(--fail-bg); color: var(--fail); border-color: #fecaca; }
+.eval-pill.selected { outline: 2px solid var(--ink); outline-offset: 1px; }
+
+/* main 3-column grid */
+main {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: 248px minmax(360px, 1fr) 480px;
+  gap: 12px;
+  padding: 12px;
+}
+@media (max-width: 1180px) {
+  body { height: auto; overflow: auto; }
+  main { grid-template-columns: 1fr; }
+}
+.col {
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+.col-head {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.col-head h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); font-weight: 650; }
+.col-body { padding: 10px 12px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
+
+/* library */
+.folder-row { display: flex; gap: 6px; }
+.folder-row input {
+  flex: 1; min-width: 0; padding: 4px 8px; border: 1px solid var(--border-strong);
+  border-radius: 6px; font-size: 11.5px; font-family: var(--mono);
+}
+.vid-list { display: flex; flex-direction: column; gap: 8px; }
+.vid-card {
+  display: grid;
+  grid-template-columns: 78px 1fr auto;
+  gap: 8px;
+  align-items: center;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--subtle);
+  cursor: grab;
+  transition: border-color .12s, background .12s;
+}
+.vid-card:hover { border-color: var(--accent); background: #f0f9ff; }
+.vid-card img { width: 78px; height: 52px; object-fit: cover; border-radius: 5px; background: #111; }
+.vid-meta { min-width: 0; }
+.vid-name { font-size: 12px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vid-sub { font-size: 11px; color: var(--muted); font-family: var(--mono); }
+
+/* prompt queue + editor */
+.dropzone {
+  border: 1.5px dashed var(--border-strong);
+  border-radius: 8px;
+  padding: 8px;
+  background: var(--subtle);
+  min-height: 64px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  transition: border-color .12s, background .12s;
+}
+.dropzone.over { border-color: var(--accent); background: var(--accent-soft); }
+.dropzone-empty { color: var(--muted); font-size: 12px; width: 100%; text-align: center; padding: 10px 0; }
+.clip-chip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  border: 1px solid var(--border-strong);
+  background: var(--panel);
+  cursor: pointer;
+}
+.clip-chip.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.clip-chip img { width: 34px; height: 24px; object-fit: cover; border-radius: 4px; }
+.clip-chip span { font-size: 11.5px; font-weight: 500; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.clip-chip .x { border: none; background: transparent; color: var(--muted); padding: 0 3px; font-size: 13px; }
+.clip-chip .x:hover { color: var(--fail); }
+
+.prompt-row { display: flex; gap: 6px; align-items: center; }
+.prompt-row input {
+  flex: 1; padding: 6px 9px; border: 1px solid var(--border-strong); border-radius: 7px; font-size: 12.5px;
+}
+
+.editor-stage {
+  position: relative;
+  background: #0b0f17;
+  border-radius: 8px;
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+  max-height: 250px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.editor-stage video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.editor-empty { color: #94a3b8; font-size: 12px; }
+.crop-box {
+  position: absolute;
+  border: 2px solid #38bdf8;
+  box-shadow: 0 0 0 9999px rgba(15, 23, 42, .45);
+  cursor: move;
+  display: none;
+}
+.crop-box.show { display: block; }
+.crop-handle {
+  position: absolute; right: -5px; bottom: -5px; width: 11px; height: 11px;
+  background: #38bdf8; border: 1.5px solid #fff; border-radius: 2px; cursor: nwse-resize;
+}
+
+.filmstrip {
+  display: grid;
+  grid-template-columns: repeat(10, 1fr);
+  height: 36px;
+  border-radius: 6px;
+  overflow: hidden;
+  background: #111827;
+  border: 1px solid var(--border);
+}
+.filmstrip img { width: 100%; height: 100%; object-fit: cover; display: block; }
+
+.controls-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px 12px;
+}
+.ctrl { display: flex; flex-direction: column; gap: 3px; }
+.ctrl label { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+.ctrl input[type=range] { width: 100%; accent-color: var(--accent); }
+.toggle-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.toggle-row label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; cursor: pointer; }
+
+.preview-strip {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding: 4px;
+  background: var(--subtle);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  min-height: 46px;
+  align-items: center;
+}
+.preview-strip img { height: 36px; width: 36px; border-radius: 4px; image-rendering: pixelated; border: 1px solid var(--border); }
+
+/* robot stage */
+.stage-wrap {
+  position: relative;
+  background: #0b0f17;
+  border-radius: 8px;
+  overflow: hidden;
+  aspect-ratio: 4 / 3;
+}
+.stage-wrap img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.stage-hud {
+  position: absolute; top: 8px; left: 8px; right: 8px;
+  display: flex; justify-content: space-between; pointer-events: none;
+}
+.hud-tag {
+  background: rgba(15, 23, 42, .78); color: #f8fafc;
+  font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px;
+  backdrop-filter: blur(4px);
+}
+.btn-group { display: flex; gap: 4px; flex-wrap: wrap; align-items: center; }
+.task-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; }
+.task-badge {
+  text-align: center;
+  padding: 5px 6px;
+  border-radius: 7px;
+  font-size: 11px;
+  font-weight: 600;
+  border: 1px solid var(--border);
+  background: var(--subtle);
+  color: var(--muted);
+}
+.task-badge.ok { background: var(--ok-bg); border-color: #86efac; color: var(--ok); }
+
+.rollout-bar { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.num-field { display: inline-flex; align-items: center; gap: 4px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+.num-field input, .num-field select {
+  width: 56px; padding: 3px 5px; border: 1px solid var(--border-strong); border-radius: 6px; font-size: 11.5px;
+}
+.num-field select { width: auto; }
+
+.chart-wrap {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  background: var(--subtle);
+}
+.chart-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 11px; color: var(--muted); font-family: var(--mono); }
+#actionChart { width: 100%; height: 112px; display: block; cursor: ew-resize; }
+.legend { display: flex; gap: 10px; font-size: 10.5px; font-family: var(--mono); color: var(--muted); margin-top: 3px; }
+.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 3px; vertical-align: -1px; }
+
+.toast {
+  position: fixed; bottom: 16px; right: 16px;
+  background: var(--ink); color: #fff;
+  padding: 8px 14px; border-radius: 8px; font-size: 12px;
+  opacity: 0; transform: translateY(8px); pointer-events: none;
+  transition: opacity .18s, transform .18s; z-index: 50;
+}
+.toast.show { opacity: 1; transform: translateY(0); }
+.toast.err { background: var(--fail); }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="brand">
+    <span class="brand-dot"></span>
+    Transfusion <small>In-Context Dexterity Studio</small>
+  </div>
+  <span class="pill" id="modelPill">loading…</span>
+  <div class="spacer"></div>
+  <span class="pill" id="kvPill">KV: empty</span>
+</header>
+
+<div class="eval-bar" id="evalBar"></div>
+
+<main>
+  <!-- Left: Video Library -->
+  <section class="col">
+    <div class="col-head">
+      <h2>Demo Library</h2>
+      <div class="spacer"></div>
+      <label class="sm" style="cursor:pointer">
+        <input type="file" id="uploadInput" accept="video/*,.gif" multiple hidden />
+        <button class="sm" id="uploadBtn" type="button">Upload</button>
+      </label>
+      <button class="sm" id="refreshBtn" type="button">↻</button>
+    </div>
+    <div class="col-body">
+      <div class="folder-row">
+        <input id="folderInput" placeholder="video folder path" />
+        <button class="sm" id="folderBtn" type="button">Load</button>
+      </div>
+      <div class="vid-list" id="videoList"></div>
+    </div>
+  </section>
+
+  <!-- Center: Prompt Context & Clip Editor -->
+  <section class="col">
+    <div class="col-head">
+      <h2>Prompt &amp; Video Editor</h2>
+      <div class="spacer"></div>
+      <button class="sm" id="clearContextBtn" type="button">Clear</button>
+      <button class="accent sm" id="prefillBtn" type="button">Prefill KV Cache</button>
+    </div>
+    <div class="col-body">
+      <div class="dropzone" id="dropzone">
+        <div class="dropzone-empty">Drag demo video(s) here or click + in the library</div>
+      </div>
+      <div class="prompt-row">
+        <input id="textPrompt" placeholder="Optional text prompt (e.g. pick red block to tray)" />
+      </div>
+
+      <div class="editor-stage" id="editorStage">
+        <span class="editor-empty" id="editorEmpty">Select a clip above to trim, crop, or adjust</span>
+        <video id="editorVideo" muted loop playsinline style="display:none"></video>
+        <div class="crop-box" id="cropBox"><div class="crop-handle" id="cropHandle"></div></div>
+      </div>
+
+      <div class="filmstrip" id="filmstrip"></div>
+
+      <div class="controls-grid">
+        <div class="ctrl">
+          <label><span>Start (s)</span><span id="valStart">0.00</span></label>
+          <input type="range" id="inStart" min="0" max="5" step="0.02" value="0" />
+        </div>
+        <div class="ctrl">
+          <label><span>End (s)</span><span id="valEnd">2.50</span></label>
+          <input type="range" id="inEnd" min="0.05" max="5" step="0.02" value="2.5" />
+        </div>
+        <div class="ctrl">
+          <label><span>Frames</span><span id="valFrames">8</span></label>
+          <input type="range" id="inFrames" min="2" max="16" step="2" value="8" />
+        </div>
+        <div class="ctrl">
+          <label><span>Brightness / Contrast</span><span id="valBC">1.0 / 1.0</span></label>
+          <div style="display:flex;gap:6px">
+            <input type="range" id="inBright" min="0.5" max="1.6" step="0.05" value="1" />
+            <input type="range" id="inContrast" min="0.5" max="1.6" step="0.05" value="1" />
+          </div>
+        </div>
+      </div>
+
+      <div class="toggle-row">
+        <label><input type="checkbox" id="inFlip" /> Flip H</label>
+        <label><input type="checkbox" id="inReverse" /> Reverse</label>
+        <label><input type="checkbox" id="inCropToggle" /> Crop box</label>
+        <div class="spacer"></div>
+        <button class="sm" id="resetEditBtn" type="button">Reset clip</button>
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--muted);font-family:var(--mono);margin-bottom:4px">
+          <span>Model input frames</span>
+          <span id="previewMeta">—</span>
+        </div>
+        <div class="preview-strip" id="previewStrip"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Right: MuJoCo Robot Stage & Actions -->
+  <section class="col">
+    <div class="col-head">
+      <h2>MuJoCo Tabletop Arm</h2>
+      <div class="spacer"></div>
+      <div class="btn-group" id="camButtons"></div>
+    </div>
+    <div class="col-body">
+      <div class="stage-wrap">
+        <img id="robotImg" alt="MuJoCo tabletop view" />
+        <div class="stage-hud">
+          <span class="hud-tag" id="hudStatus">Idle</span>
+          <span class="hud-tag" id="hudLatency">—</span>
+        </div>
+      </div>
+
+      <div class="btn-group">
+        <span style="font-size:11px;color:var(--muted);font-family:var(--mono);margin-right:4px">Scene:</span>
+        <button class="sm" data-preset="canonical" type="button">Canonical</button>
+        <button class="sm" data-preset="swapped" type="button">Swapped</button>
+        <button class="sm" data-preset="random" type="button">Random</button>
+        <div class="spacer"></div>
+        <button class="sm" id="exportJsonBtn" type="button">JSON</button>
+        <button class="sm" id="exportPtBtn" type="button">.pt</button>
+        <button class="sm" id="saveMp4Btn" type="button">Save MP4</button>
+      </div>
+
+      <div class="task-grid" id="taskGrid">
+        <div class="task-badge" data-task="pick_red_to_tray">Red → Tray</div>
+        <div class="task-badge" data-task="pick_blue_to_tray">Blue → Tray</div>
+        <div class="task-badge" data-task="stack_red_on_blue">Stack R/B</div>
+        <div class="task-badge" data-task="push_green_to_pad">Green → Pad</div>
+      </div>
+
+      <div class="rollout-bar">
+        <button class="primary" id="runBtn" type="button">Run Rollout</button>
+        <button class="danger" id="stopBtn" type="button" disabled>Stop</button>
+        <label class="num-field">Mode
+          <select id="rollMode">
+            <option value="single_chunk">1 chunk</option>
+            <option value="closed_loop">Closed-loop</option>
+          </select>
+        </label>
+        <label class="num-field">Len <input id="chunkLen" type="number" min="8" max="64" value="32" /></label>
+        <label class="num-field">CFG <input id="cfgScale" type="number" min="1" max="5" step="0.5" value="1" /></label>
+        <label class="num-field">Steps <input id="modSteps" type="number" min="2" max="32" value="12" /></label>
+      </div>
+
+      <div class="chart-wrap">
+        <div class="chart-head">
+          <span>5-DOF Action Trajectory (drag to scrub)</span>
+          <span id="chartStep">step —</span>
+        </div>
+        <canvas id="actionChart" width="440" height="112"></canvas>
+        <div class="legend">
+          <span><i style="background:#ef4444"></i>X</span>
+          <span><i style="background:#22c55e"></i>Y</span>
+          <span><i style="background:#3b82f6"></i>Z</span>
+          <span><i style="background:#a855f7"></i>Yaw</span>
+          <span><i style="background:#f59e0b"></i>Grip</span>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const COLORS = ['#ef4444', '#22c55e', '#3b82f6', '#a855f7', '#f59e0b'];
+const LOW = [-0.24, -0.15, 0.025, -1.57, 0.0];
+const HIGH = [0.24, 0.18, 0.28, 1.57, 1.0];
+const TASK_SHORT = { pick_red_to_tray: 'Red→Tray', pick_blue_to_tray: 'Blue→Tray', stack_red_on_blue: 'Stack', push_green_to_pad: 'Push' };
+
+const state = {
+  videos: [],
+  clips: [],
+  selectedUid: null,
+  camera: 'overview',
+  prefilled: false,
+  stale: false,
+  running: false,
+  actions: [],
+  activeStep: -1,
+  evalRollouts: [],
+  ws: null,
+  previewTimer: null,
+};
+
+let toastTimer = null;
+function toast(msg, err = false) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'toast show' + (err ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2600);
+}
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+  return data;
+}
+
+const pretty = f => f.replace(/\.[^.]+$/, '').replace(/^\d+_/, '').replace(/_/g, ' ');
+const currentClip = () => state.clips.find(c => c.uid === state.selectedUid) || null;
+
+function setKvBadge(model) {
+  const pill = $('kvPill');
+  const rep = model?.prefill_report;
+  state.prefilled = Boolean(model?.prefilled && rep);
+  if (!state.prefilled) {
+    pill.textContent = 'KV: empty';
+    pill.className = 'pill';
+  } else if (state.stale) {
+    pill.textContent = `KV stale (${rep.seq_len} tok)`;
+    pill.className = 'pill stale';
+  } else {
+    pill.textContent = `KV: ${rep.seq_len} tok · ${rep.prefill_ms}ms · ${(rep.kv_bytes / 1024).toFixed(1)}KB`;
+    pill.className = 'pill kv';
+  }
+}
+
+function renderEvalBar(meta) {
+  const bar = $('evalBar');
+  const rollouts = meta?.eval_rollouts || [];
+  state.evalRollouts = rollouts;
+  if (!rollouts.length) { bar.classList.remove('show'); return; }
+  const wins = rollouts.filter(r => r.ok).length;
+  const pct = Math.round((wins / rollouts.length) * 100);
+  bar.innerHTML = `<span class="eval-title">Held-out Eval ${pct}% (${wins}/${rollouts.length})</span>`;
+  rollouts.forEach((r, idx) => {
+    const btn = document.createElement('button');
+    btn.className = `eval-pill ${r.ok ? 'pass' : 'fail'}`;
+    btn.textContent = `${r.ok ? '✓' : '✗'} ${TASK_SHORT[r.task] || r.task} ${r.human ? '✋' : '🦾'} ${r.mae_cm}cm`;
+    btn.onclick = () => {
+      bar.querySelectorAll('.eval-pill').forEach(b => b.classList.remove('selected'));
+      btn.classList.add('selected');
+      $('robotImg').src = r.frame;
+      $('hudStatus').textContent = `Eval #${idx + 1} · ${r.ok ? 'PASS' : 'FAIL'} · ${r.mae_cm}cm`;
+      $('hudLatency').textContent = r.human ? 'Human demo' : 'Robot demo';
+      updateTasks(r.task_status);
+      state.actions = r.actions || [];
+      state.activeStep = state.actions.length - 1;
+      drawChart();
+    };
+    bar.appendChild(btn);
+  });
+  bar.classList.add('show');
+}
+
+function renderVideos() {
+  const list = $('videoList');
+  list.innerHTML = '';
+  for (const v of state.videos) {
+    const card = document.createElement('div');
+    card.className = 'vid-card';
+    card.draggable = true;
+    card.ondragstart = e => e.dataTransfer.setData('text/plain', v.id);
+    card.innerHTML = `
+      <img src="/api/videos/${v.id}/thumb" alt="" loading="lazy" />
+      <div class="vid-meta">
+        <div class="vid-name" title="${v.filename}">${pretty(v.filename)}</div>
+        <div class="vid-sub">${v.duration.toFixed(1)}s · ${v.frame_count}f</div>
+      </div>
+      <button class="sm" type="button">+</button>
+    `;
+    card.querySelector('button').onclick = e => { e.stopPropagation(); addClip(v.id); };
+    card.ondblclick = () => addClip(v.id, true);
+    list.appendChild(card);
+  }
+}
+
+function addClip(videoId, replace = false) {
+  const v = state.videos.find(x => x.id === videoId);
+  if (!v) return;
+  const clip = {
+    uid: Math.random().toString(36).slice(2, 9),
+    video_id: v.id,
+    filename: v.filename,
+    duration: v.duration || 2.5,
+    start_sec: 0,
+    end_sec: v.duration || 2.5,
+    num_frames: 8,
+    crop_x: 0, crop_y: 0, crop_w: 1, crop_h: 1,
+    flip_h: false, reverse: false,
+    brightness: 1, contrast: 1,
+    showCrop: false,
+  };
+  if (replace) state.clips = [clip];
+  else state.clips.push(clip);
+  state.stale = state.prefilled;
+  renderContext();
+  selectClip(clip.uid);
+}
+
+function renderContext() {
+  const dz = $('dropzone');
+  if (!state.clips.length) {
+    dz.innerHTML = '<div class="dropzone-empty">Drag demo video(s) here or click + in the library</div>';
+    return;
+  }
+  dz.innerHTML = '';
+  state.clips.forEach(c => {
+    const chip = document.createElement('div');
+    chip.className = 'clip-chip' + (c.uid === state.selectedUid ? ' selected' : '');
+    chip.innerHTML = `
+      <img src="/api/videos/${c.video_id}/thumb" alt="" />
+      <span>${pretty(c.filename)}</span>
+      <button class="x" type="button">×</button>
+    `;
+    chip.onclick = () => selectClip(c.uid);
+    chip.querySelector('.x').onclick = e => {
+      e.stopPropagation();
+      state.clips = state.clips.filter(x => x.uid !== c.uid);
+      if (state.selectedUid === c.uid) selectClip(state.clips[0]?.uid || null);
+      state.stale = state.prefilled;
+      renderContext();
+    };
+    dz.appendChild(chip);
+  });
+}
+
+async function selectClip(uid) {
+  state.selectedUid = uid;
+  renderContext();
+  const c = currentClip();
+  const vid = $('editorVideo');
+  if (!c) {
+    vid.style.display = 'none';
+    $('editorEmpty').style.display = '';
+    $('cropBox').classList.remove('show');
+    $('filmstrip').innerHTML = '';
+    $('previewStrip').innerHTML = '';
+    $('previewMeta').textContent = '—';
+    return;
+  }
+  $('editorEmpty').style.display = 'none';
+  vid.style.display = 'block';
+  vid.src = `/api/videos/${c.video_id}/stream`;
+  vid.play().catch(() => {});
+
+  $('inStart').max = c.duration.toFixed(2);
+  $('inEnd').max = c.duration.toFixed(2);
+  syncEditorInputs(c);
+
+  try {
+    const fs = await api(`/api/videos/${c.video_id}/filmstrip?count=10`);
+    $('filmstrip').innerHTML = fs.frames.map(u => `<img src="${u}" alt="" />`).join('');
+  } catch {}
+  schedulePreview();
+}
+
+function syncEditorInputs(c) {
+  $('inStart').value = c.start_sec;
+  $('inEnd').value = c.end_sec;
+  $('inFrames').value = c.num_frames;
+  $('inBright').value = c.brightness;
+  $('inContrast').value = c.contrast;
+  $('inFlip').checked = c.flip_h;
+  $('inReverse').checked = c.reverse;
+  $('inCropToggle').checked = c.showCrop;
+  $('valStart').textContent = Number(c.start_sec).toFixed(2);
+  $('valEnd').textContent = Number(c.end_sec).toFixed(2);
+  $('valFrames').textContent = c.num_frames;
+  $('valBC').textContent = `${Number(c.brightness).toFixed(1)} / ${Number(c.contrast).toFixed(1)}`;
+
+  const vid = $('editorVideo');
+  vid.style.transform = c.flip_h ? 'scaleX(-1)' : '';
+  vid.style.filter = `brightness(${c.brightness}) contrast(${c.contrast})`;
+
+  const box = $('cropBox');
+  box.classList.toggle('show', Boolean(c.showCrop));
+  box.style.left = `${c.crop_x * 100}%`;
+  box.style.top = `${c.crop_y * 100}%`;
+  box.style.width = `${c.crop_w * 100}%`;
+  box.style.height = `${c.crop_h * 100}%`;
+}
+
+function schedulePreview() {
+  clearTimeout(state.previewTimer);
+  state.previewTimer = setTimeout(async () => {
+    const c = currentClip();
+    if (!c) return;
+    try {
+      const res = await api('/api/editor/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ clip: c }),
+      });
+      $('previewStrip').innerHTML = res.frames.map(u => `<img src="${u}" alt="" />`).join('');
+      $('previewMeta').textContent = `${res.meta.sampled_frames}f · ~${res.estimated_tokens} tok`;
+    } catch {}
+  }, 140);
+}
+
+async function prefill() {
+  const text = $('textPrompt').value.trim();
+  if (!state.clips.length && !text) return toast('Add a demo clip or text prompt first', true);
+  $('prefillBtn').disabled = true;
+  $('prefillBtn').textContent = 'Prefilling…';
+  try {
+    const res = await api('/api/prefill', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clips: state.clips, text_prompt: text, cache_uncond: true }),
+    });
+    state.stale = false;
+    setKvBadge(res.model);
+    toast(`Prefilled ${res.report.seq_len} tokens in ${res.report.prefill_ms}ms`);
+  } catch (e) {
+    toast(e.message, true);
+  } finally {
+    $('prefillBtn').disabled = false;
+    $('prefillBtn').textContent = 'Prefill KV Cache';
+  }
+}
+
+function updateTasks(status = {}) {
+  document.querySelectorAll('.task-badge').forEach(el => {
+    el.classList.toggle('ok', Boolean(status[el.dataset.task]));
+  });
+}
+
+function drawChart() {
+  const cvs = $('actionChart');
+  const ctx = cvs.getContext('2d');
+  const w = cvs.width, h = cvs.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillRect(0, 0, w, h);
+
+  ctx.strokeStyle = '#e5e7eb';
+  ctx.lineWidth = 1;
+  [0.25, 0.5, 0.75].forEach(f => {
+    ctx.beginPath(); ctx.moveTo(0, h * f); ctx.lineTo(w, h * f); ctx.stroke();
+  });
+
+  const acts = state.actions;
+  if (!acts.length) { $('chartStep').textContent = 'step —'; return; }
+
+  const n = acts.length;
+  for (let d = 0; d < 5; d++) {
+    ctx.strokeStyle = COLORS[d];
+    ctx.lineWidth = 1.75;
+    ctx.beginPath();
+    for (let i = 0; i < n; i++) {
+      const x = n > 1 ? (i / (n - 1)) * (w - 12) + 6 : w / 2;
+      const norm = (acts[i][d] - LOW[d]) / Math.max(1e-5, HIGH[d] - LOW[d]);
+      const y = h - 8 - Math.max(0, Math.min(1, norm)) * (h - 16);
+      if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+  }
+
+  if (state.activeStep >= 0 && state.activeStep < n) {
+    const x = n > 1 ? (state.activeStep / (n - 1)) * (w - 12) + 6 : w / 2;
+    ctx.strokeStyle = '#0f172a';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    $('chartStep').textContent = `step ${state.activeStep + 1}/${n}`;
+  }
+}
+
+function connectWS() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws/rollout`);
+  state.ws = ws;
+  ws.onmessage = ev => {
+    const m = JSON.parse(ev.data);
+    if (m.type === 'camera_frame' || m.type === 'replay_frame') {
+      $('robotImg').src = m.frame;
+      if (m.task_status) updateTasks(m.task_status);
+      if (typeof m.step_index === 'number') { state.activeStep = m.step_index; drawChart(); }
+    } else if (m.type === 'sampling_start') {
+      $('hudStatus').textContent = `Sampling chunk ${m.chunk_index + 1}…`;
+    } else if (m.type === 'chunk_sampled') {
+      $('hudLatency').textContent = `${m.sample_ms}ms · ${m.used_prefilled_kv ? 'KV hit' : 'no KV'}`;
+    } else if (m.type === 'step') {
+      $('robotImg').src = m.frame;
+      $('hudStatus').textContent = `Step ${m.step_index + 1}/${m.total_steps}`;
+      state.actions.push(m.action);
+      state.activeStep = state.actions.length - 1;
+      updateTasks(m.task_status);
+      drawChart();
+    } else if (m.type === 'settle') {
+      $('robotImg').src = m.frame;
+      updateTasks(m.task_status);
+    } else if (m.type === 'done') {
+      state.running = false;
+      $('runBtn').disabled = false;
+      $('stopBtn').disabled = true;
+      updateTasks(m.task_status);
+      const anyOk = Object.values(m.task_status || {}).some(Boolean);
+      $('hudStatus').textContent = m.stopped ? 'Stopped' : (anyOk ? 'Success ✓' : `Done (${m.total_steps} steps)`);
+    } else if (m.type === 'error') {
+      state.running = false;
+      $('runBtn').disabled = false;
+      $('stopBtn').disabled = true;
+      toast(m.message, true);
+    }
+  };
+  ws.onclose = () => setTimeout(connectWS, 1500);
+}
+
+async function resetScene(preset) {
+  try {
+    const body = preset === 'random' ? { camera: state.camera } : { preset, camera: state.camera };
+    const res = await api('/api/robot/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    $('robotImg').src = res.frame;
+    $('hudStatus').textContent = `Reset (${preset})`;
+    updateTasks(res.state.task_status);
+    state.actions = [];
+    state.activeStep = -1;
+    drawChart();
+  } catch (e) { toast(e.message, true); }
+}
+
+function wireCropDrag() {
+  const stage = $('editorStage'), box = $('cropBox'), handle = $('cropHandle');
+  let mode = null, sx = 0, sy = 0, orig = null;
+  const start = (m, e) => {
+    const c = currentClip(); if (!c) return;
+    e.preventDefault(); e.stopPropagation();
+    mode = m; sx = e.clientX; sy = e.clientY;
+    orig = { x: c.crop_x, y: c.crop_y, w: c.crop_w, h: c.crop_h };
+  };
+  box.onmousedown = e => start('move', e);
+  handle.onmousedown = e => start('resize', e);
+  window.addEventListener('mousemove', e => {
+    if (!mode) return;
+    const c = currentClip(); if (!c) return;
+    const r = stage.getBoundingClientRect();
+    const dx = (e.clientX - sx) / r.width, dy = (e.clientY - sy) / r.height;
+    if (mode === 'move') {
+      c.crop_x = Math.max(0, Math.min(1 - orig.w, orig.x + dx));
+      c.crop_y = Math.max(0, Math.min(1 - orig.h, orig.y + dy));
+    } else {
+      c.crop_w = Math.max(0.1, Math.min(1 - orig.x, orig.w + dx));
+      c.crop_h = Math.max(0.1, Math.min(1 - orig.y, orig.h + dy));
+    }
+    state.stale = state.prefilled;
+    syncEditorInputs(c);
+  });
+  window.addEventListener('mouseup', () => { if (mode) { mode = null; schedulePreview(); } });
+}
+
+function wireEvents() {
+  const dz = $('dropzone');
+  dz.ondragover = e => { e.preventDefault(); dz.classList.add('over'); };
+  dz.ondragleave = () => dz.classList.remove('over');
+  dz.ondrop = e => {
+    e.preventDefault(); dz.classList.remove('over');
+    const vid = e.dataTransfer.getData('text/plain');
+    if (vid) addClip(vid);
+  };
+
+  $('uploadBtn').onclick = () => $('uploadInput').click();
+  $('uploadInput').onchange = async e => {
+    for (const f of e.target.files) {
+      const fd = new FormData(); fd.append('file', f);
+      try {
+        await api('/api/videos/upload', { method: 'POST', body: fd });
+      } catch (err) { toast(err.message, true); }
+    }
+    const res = await api('/api/videos');
+    state.videos = res.videos;
+    renderVideos();
+    e.target.value = '';
+  };
+
+  $('refreshBtn').onclick = async () => {
+    const res = await api('/api/videos');
+    state.videos = res.videos;
+    renderVideos();
+  };
+
+  $('folderBtn').onclick = async () => {
+    try {
+      const res = await api('/api/videos/folder', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder: $('folderInput').value.trim() }),
+      });
+      state.videos = res.videos;
+      renderVideos();
+      toast(`Loaded ${res.videos.length} videos`);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  $('prefillBtn').onclick = prefill;
+  $('clearContextBtn').onclick = async () => {
+    state.clips = [];
+    selectClip(null);
+    await api('/api/prefill/clear', { method: 'POST' });
+    setKvBadge(null);
+  };
+
+  const onEdit = fn => () => {
+    const c = currentClip(); if (!c) return;
+    fn(c);
+    state.stale = state.prefilled;
+    syncEditorInputs(c);
+    schedulePreview();
+  };
+  $('inStart').oninput = onEdit(c => { c.start_sec = Math.min(Number($('inStart').value), c.end_sec - 0.05); });
+  $('inEnd').oninput = onEdit(c => { c.end_sec = Math.max(Number($('inEnd').value), c.start_sec + 0.05); });
+  $('inFrames').oninput = onEdit(c => { c.num_frames = Number($('inFrames').value); });
+  $('inBright').oninput = onEdit(c => { c.brightness = Number($('inBright').value); });
+  $('inContrast').oninput = onEdit(c => { c.contrast = Number($('inContrast').value); });
+  $('inFlip').onchange = onEdit(c => { c.flip_h = $('inFlip').checked; });
+  $('inReverse').onchange = onEdit(c => { c.reverse = $('inReverse').checked; });
+  $('inCropToggle').onchange = onEdit(c => {
+    c.showCrop = $('inCropToggle').checked;
+    if (c.showCrop && c.crop_w === 1 && c.crop_h === 1) { c.crop_x = 0.1; c.crop_y = 0.1; c.crop_w = 0.8; c.crop_h = 0.8; }
+    if (!c.showCrop) { c.crop_x = 0; c.crop_y = 0; c.crop_w = 1; c.crop_h = 1; }
+  });
+  $('resetEditBtn').onclick = onEdit(c => {
+    Object.assign(c, { start_sec: 0, end_sec: c.duration, num_frames: 8, crop_x: 0, crop_y: 0, crop_w: 1, crop_h: 1, flip_h: false, reverse: false, brightness: 1, contrast: 1, showCrop: false });
+  });
+
+  document.querySelectorAll('[data-preset]').forEach(b => { b.onclick = () => resetScene(b.dataset.preset); });
+
+  $('runBtn').onclick = async () => {
+    if (!state.prefilled && (state.clips.length || $('textPrompt').value.trim())) await prefill();
+    if (!state.ws || state.ws.readyState !== 1) return toast('WebSocket reconnecting…', true);
+    state.running = true;
+    state.actions = [];
+    state.activeStep = -1;
+    $('runBtn').disabled = true;
+    $('stopBtn').disabled = false;
+    state.ws.send(JSON.stringify({
+      type: 'run',
+      mode: $('rollMode').value,
+      chunk_len: Number($('chunkLen').value),
+      cfg_scale: Number($('cfgScale').value),
+      modality_steps: Number($('modSteps').value),
+      camera: state.camera,
+    }));
+  };
+  $('stopBtn').onclick = () => state.ws?.send(JSON.stringify({ type: 'stop' }));
+
+  $('exportJsonBtn').onclick = () => location.href = '/api/rollout/export?fmt=json';
+  $('exportPtBtn').onclick = () => location.href = '/api/rollout/export?fmt=pt';
+  $('saveMp4Btn').onclick = async () => {
+    try {
+      const res = await api('/api/rollout/save-video', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      state.videos = res.videos;
+      renderVideos();
+      toast(`Saved ${res.filename}`);
+    } catch (e) { toast(e.message, true); }
+  };
+
+  const cvs = $('actionChart');
+  let scrubbing = false;
+  const scrub = e => {
+    if (!state.actions.length || state.running) return;
+    const r = cvs.getBoundingClientRect();
+    const frac = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+    const idx = Math.round(frac * (state.actions.length - 1));
+    state.activeStep = idx;
+    drawChart();
+    state.ws?.send(JSON.stringify({ type: 'replay_step', index: idx }));
+  };
+  cvs.onmousedown = e => { scrubbing = true; scrub(e); };
+  window.addEventListener('mousemove', e => { if (scrubbing) scrub(e); });
+  window.addEventListener('mouseup', () => { scrubbing = false; });
+
+  wireCropDrag();
+}
+
+async function init() {
+  wireEvents();
+  connectWS();
+  const data = await api('/api/status');
+  const m = data.model;
+  $('modelPill').textContent = `${m.trained ? 'Trained' : 'Untrained'} · ${(m.num_params / 1e6).toFixed(2)}M · ${m.device}`;
+  $('modelPill').className = 'pill' + (m.trained ? ' ok' : '');
+  setKvBadge(m);
+  renderEvalBar(m.metadata);
+
+  $('folderInput').value = data.video_dir;
+  state.videos = data.videos || [];
+  renderVideos();
+
+  const camWrap = $('camButtons');
+  (data.robot.cameras || ['overview']).forEach(cam => {
+    const b = document.createElement('button');
+    b.className = 'sm' + (cam === state.camera ? ' active' : '');
+    b.textContent = cam;
+    b.onclick = () => {
+      state.camera = cam;
+      camWrap.querySelectorAll('button').forEach(x => x.classList.toggle('active', x.textContent === cam));
+      if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: 'set_camera', camera: cam }));
+      else $('robotImg').src = `/api/robot/frame?camera=${cam}&t=${Date.now()}`;
+    };
+    camWrap.appendChild(b);
+  });
+
+  $('robotImg').src = `/api/robot/frame?camera=${state.camera}`;
+  updateTasks(data.robot.task_status);
+  drawChart();
+  if (state.videos.length) addClip(state.videos[0].id);
+}
+
+init().catch(e => toast(e.message, true));
+</script>
+</body>
+</html>

@@ -2,6 +2,7 @@
 
 data/mnist/
 results/
+studio_assets/
 
 # Byte-compiled / optimized / DLL files
 __pycache__/

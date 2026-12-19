@@ -16,6 +16,8 @@ cuda_available = cuda.is_available()
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
+    PrefilledContext,
+    WelfordNormalizer,
     flex_attention,
     exists,
     stack_same_shape_tensors_with_inverse,
@@ -2398,3 +2400,498 @@ def test_multiple_discrete_modalities_decoding_e2e():
 
     # batched lockstep AR decoding shares forward passes across text + all 3 discrete modalities
     assert batched_calls < serial_calls // 3
+
+
+@pytest.mark.parametrize('cfg_scale', (1.0, 3.0))
+def test_prefill_and_extend_equivalence(cfg_scale: float):
+    torch.manual_seed(0)
+
+    video_encoder = nn.Conv3d(3, 16, kernel_size = 2, stride = 2)
+    obs_encoder = nn.Conv2d(3, 16, kernel_size = 2, stride = 2)
+
+    model = Transfusion(
+        num_text_tokens = 32,
+        modalities = dict(
+            video = Modality(
+                dim_latent = 16,
+                channel_first = True,
+                default_shape = (2, 2, 2),
+                encoder = video_encoder
+            ),
+            obs = Modality(
+                dim_latent = 16,
+                channel_first = True,
+                default_shape = (2, 2),
+                encoder = obs_encoder
+            ),
+            actions = Modality(
+                dim_latent = 5,
+                default_shape = (8,)
+            )
+        ),
+        transformer = dict(
+            dim = 32,
+            depth = 2,
+            dim_head = 16,
+            heads = 2
+        )
+    )
+    model.eval()
+
+    text = tensor([1, 5, 9])
+    demo_video = randn(3, 4, 4, 4)
+    obs_frame = randn(3, 4, 4)
+    init_noise = randn(8, 5)
+
+    # 1. prefill demo video once (with cached unconditional CFG branch)
+
+    demo_ctx = model.prefill([text, ('video', demo_video)], cache_uncond = True)
+    assert isinstance(demo_ctx, PrefilledContext)
+    assert demo_ctx.seq_len > 0
+    assert demo_ctx.num_past_modalities == 1
+    assert exists(demo_ctx.uncond_cache)
+    assert demo_ctx.num_bytes > 0
+
+    # 2. verify single-stage prefill + forced action chunk matches uncached sample_one
+
+    baseline_direct = model.sample_one(
+        [text, ('video', demo_video)],
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        cache_kv = True,
+        return_without_prompt = True
+    )
+
+    prefilled_direct = model.sample_one(
+        prefilled = demo_ctx,
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        return_without_prompt = True
+    )
+
+    assert len(prefilled_direct) == 1
+    assert prefilled_direct[0].modality_type == 'actions'
+    assert torch.allclose(baseline_direct[0].tensor, prefilled_direct[0].tensor, atol = 1e-4)
+
+    # 3. verify incremental extend_prefill with new observation frame matches full prompt from scratch
+
+    baseline_with_obs = model.sample_one(
+        [text, ('video', demo_video), ('obs', obs_frame)],
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        cache_kv = True,
+        return_without_prompt = True
+    )
+
+    extended_out = model.sample_one(
+        [('obs', obs_frame)],
+        prefilled = demo_ctx,
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        return_without_prompt = True
+    )
+
+    assert torch.allclose(baseline_with_obs[0].tensor, extended_out[0].tensor, atol = 1e-4)
+
+    # 4. verify demo_ctx is immutable and never re-processes the prefix length on subsequent sampling
+
+    orig_transformer_fwd = model.transformer.forward
+    max_q_len = 0
+
+    def spy_forward(x, *args, **kwargs):
+        nonlocal max_q_len
+        max_q_len = max(max_q_len, x.shape[1])
+        return orig_transformer_fwd(x, *args, **kwargs)
+
+    with patch.object(model.transformer, 'forward', side_effect = spy_forward):
+        extended_again = model.sample_one(
+            [('obs', obs_frame)],
+            prefilled = demo_ctx,
+            max_length = 8,
+            force_modality_at_start = ('actions', (8,)),
+            init_modality_noise = init_noise,
+            modality_steps = 4,
+            cfg_scale = cfg_scale,
+            return_without_prompt = True
+        )
+
+    assert torch.allclose(extended_out[0].tensor, extended_again[0].tensor, atol = 1e-5)
+    # prefix had text + [meta][shape][som] + 8 video tokens + [eom]; incremental query only sees obs + forced framing or action chunk
+    assert max_q_len < demo_ctx.seq_len
+
+    # 5. verify broadcasting a single PrefilledContext across a batch of different observations
+
+    obs_frame_2 = randn(3, 4, 4)
+    batched = model.sample_many(
+        [[('obs', obs_frame)], [('obs', obs_frame_2)]],
+        prefilled = demo_ctx,
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        return_without_prompt = True
+    )
+
+    baseline_2 = model.sample_one(
+        [text, ('video', demo_video), ('obs', obs_frame_2)],
+        max_length = 8,
+        force_modality_at_start = ('actions', (8,)),
+        init_modality_noise = init_noise,
+        modality_steps = 4,
+        cfg_scale = cfg_scale,
+        cache_kv = True,
+        return_without_prompt = True
+    )
+
+    assert torch.allclose(batched[0][0].tensor, baseline_with_obs[0].tensor, atol = 1e-4)
+    assert torch.allclose(batched[1][0].tensor, baseline_2[0].tensor, atol = 1e-4)
+
+
+def test_prefill_text_discrete_and_ema():
+    torch.manual_seed(1)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            code = Modality(num_tokens = 8, default_shape = (3,), num_dim = 1),
+            actions = Modality(dim_latent = 4, default_shape = (4,))
+        ),
+        transformer = dict(dim = 24, depth = 2, dim_head = 12, heads = 2)
+    )
+    model.eval()
+    ema = model.create_ema()
+
+    prompt = [tensor([1, 2, 3]), ('code', tensor([0, 4, 7]))]
+    ctx = ema.prefill(prompt, cache_uncond = True)
+    ctx_ext = ema.extend_prefill(ctx, tensor([5, 6]))
+
+    baseline = ema.sample_one(
+        [tensor([1, 2, 3]), ('code', tensor([0, 4, 7])), tensor([5, 6])],
+        max_length = 6,
+        text_temperature = 0.,
+        cache_kv = True,
+        return_without_prompt = True
+    )
+    from_prefill = ema.sample_one(
+        prefilled = ctx_ext,
+        max_length = 6,
+        text_temperature = 0.,
+        return_without_prompt = True
+    )
+
+    assert len(baseline) == len(from_prefill)
+    for a, b in zip(baseline, from_prefill):
+        assert a.modality_type == b.modality_type
+        assert torch.allclose(a.tensor.float(), b.tensor.float(), atol = 1e-4)
+
+
+@pytest.mark.parametrize('modality_processing', ('auto', 'flat', 'naive'))
+def test_welford_normalize_latent_and_pos_emb_norm(modality_processing: str):
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modality_processing = modality_processing,
+        modalities = dict(
+            obs = Modality(
+                dim_latent = 4,
+                channel_first = True,
+                default_shape = (2, 2),
+                num_dim = 2,
+                add_pos_emb = True,
+                normalize_latent = True,
+            ),
+            actions = Modality(
+                dim_latent = 3,
+                channel_first = False,
+                default_shape = (8,),
+                num_dim = 1,
+                add_pos_emb = True,
+                normalize_latent = True,
+            ),
+        ),
+        transformer = dict(dim = 32, depth = 2, dim_head = 16, heads = 2),
+    )
+
+    # axial pos_emb defaults to unit-L2 RMSNorm (`dim ** -0.5`), and can be toggled / scaled per modality
+    pos_emb = model.pos_emb_mlp[1](tensor([32]))
+    assert torch.allclose(pos_emb.norm(dim = -1), torch.ones(32), atol = 1e-4)
+
+    unnormed_pos_model = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            a = Modality(dim_latent = 4, default_shape = (8,), num_dim = 1, add_pos_emb = True, pos_emb_norm = False),
+            b = Modality(dim_latent = 4, default_shape = (8,), num_dim = 1, add_pos_emb = True, pos_emb_init_scale = 0.05),
+        ),
+        transformer = dict(dim = 32, depth = 1, dim_head = 16, heads = 2),
+    )
+    assert not hasattr(unnormed_pos_model.pos_emb_mlp[0].mlps[0][-1], 'init_scale')
+    assert torch.allclose(unnormed_pos_model.pos_emb_mlp[1](tensor([8])).pow(2).mean(dim = -1).sqrt(), torch.full((8,), 0.05), atol = 1e-4)
+
+    ema = model.create_ema(beta = 0.99, update_every = 1)
+
+    # train on strongly shifted / small-variance latents (mean ~ [10, -5, 0.5], std ~ [0.05, 2.0, 0.01])
+    mean_act = tensor([10., -5., 0.5])
+    std_act = tensor([0.05, 2.0, 0.01])
+
+    for _ in range(4):
+        batch = [
+            [('obs', randn(4, 2, 2) * 0.1 + 3., 0.), ('actions', randn(8, 3) * std_act + mean_act)]
+            for _ in range(3)
+        ]
+        loss = model(batch)
+        loss.backward()
+        ema.update()
+
+    act_norm = model.modality_normalizers[1]
+    assert isinstance(act_norm, WelfordNormalizer)
+    assert act_norm.count.item() > 0
+    assert torch.allclose(act_norm.mean.squeeze(0), mean_act, atol = 0.8)
+
+    # EMA buffers are exact copies of running Welford stats, never lerped
+    ema_act_norm = ema.ema_model.modality_normalizers[1]
+    assert torch.equal(act_norm.count, ema_act_norm.count)
+    assert torch.equal(act_norm.mean, ema_act_norm.mean)
+    assert torch.equal(act_norm.m2, ema_act_norm.m2)
+
+    # eval sampling denormalizes back to original scale and matches across prefill / cache_kv
+    model.eval()
+    obs = randn(4, 2, 2) * 0.1 + 3.
+    noise = randn(8, 3)
+
+    ctx = model.prefill([('obs', obs)], cache_uncond = True)
+    out_prefill = model.sample_one(
+        prefilled = ctx,
+        force_modality_at_start = ('actions', (8,)),
+        max_length = 8,
+        modality_steps = 4,
+        init_modality_noise = noise,
+        cfg_scale = 2.0,
+        return_without_prompt = True,
+    )[0].tensor
+
+    out_direct_kv = model.sample_one(
+        [('obs', obs)],
+        force_modality_at_start = ('actions', (8,)),
+        max_length = 8,
+        modality_steps = 4,
+        init_modality_noise = noise,
+        cfg_scale = 2.0,
+        cache_kv = True,
+        return_without_prompt = True,
+    )[0].tensor
+
+    out_direct_nokv = model.sample_one(
+        [('obs', obs)],
+        force_modality_at_start = ('actions', (8,)),
+        max_length = 8,
+        modality_steps = 4,
+        init_modality_noise = noise,
+        cfg_scale = 2.0,
+        cache_kv = False,
+        return_without_prompt = True,
+    )[0].tensor
+
+    assert torch.allclose(out_prefill, out_direct_kv, atol = 1e-4)
+    assert torch.allclose(out_prefill, out_direct_nokv, atol = 1e-4)
+
+    # denormalized action channel 0 should sit near mean ~ 10.0, not ~ 0.0
+    assert abs(out_prefill[:, 0].mean().item() - 10.0) < 1.0
+
+    # custom WelfordNormalizer(scale = 2.0) is identity before first update, then scales to std ~ 2.0 and round-trips cleanly
+    scaled_norm = WelfordNormalizer(data_shape = (3,), dim = -1, scale = 2.0)
+    raw = randn(64, 3) * std_act + mean_act
+    assert torch.allclose(scaled_norm.normalize(raw), raw)
+    assert torch.allclose(scaled_norm.denormalize(raw), raw)
+    normed = scaled_norm(raw)
+    assert torch.allclose(normed.std(dim = 0), torch.full((3,), 2.0), atol = 0.2)
+    assert torch.allclose(scaled_norm.denormalize(normed), raw, atol = 1e-4)
+
+    # min_std floors near-constant channels without breaking identity-before-update or round-trip
+    floored_norm = WelfordNormalizer(data_shape = (2,), dim = -1, min_std = 0.1)
+    const_and_var = torch.stack((torch.zeros(32), randn(32)), dim = -1)
+    normed_fv = floored_norm(const_and_var)
+    assert floored_norm.std.squeeze(0)[0].item() >= 0.1 - 1e-6
+    assert torch.allclose(floored_norm.denormalize(normed_fv), const_and_var, atol = 1e-4)
+
+    # forward_modality + generate_modality_only also normalize & denormalize cleanly
+    mod_loss = model.forward_modality(randn(2, 8, 3) * std_act + mean_act, modality_type = 'actions')
+    assert mod_loss.ndim == 0
+    gen = model.generate_modality_only(batch_size = 2, modality_type = 'actions', modality_steps = 4)
+    assert gen.shape == (2, 8, 3)
+    assert abs(gen[..., 0].mean().item() - 10.0) < 1.0
+
+
+@pytest.mark.parametrize('modality_processing', ('auto', 'flat', 'naive'))
+@pytest.mark.parametrize('block_causal', (False, True))
+def test_per_modality_time_dist(modality_processing: str, block_causal: bool):
+    torch.manual_seed(0)
+
+    const_time_fn = lambda shape, device: torch.full(shape, 0.25, device = device)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modality_processing = modality_processing,
+        block_causal = block_causal,
+        modalities = dict(
+            ctx = Modality(dim_latent = 4, default_shape = (3,), num_dim = 1),
+            const_mod = Modality(dim_latent = 4, default_shape = (3,), num_dim = 1, time_dist = const_time_fn),
+            beta_mod = Modality(dim_latent = 4, default_shape = (3,), num_dim = 1, time_dist = torch.distributions.Beta(0.7, 2.0)),
+        ),
+        transformer = dict(dim = 24, depth = 2, dim_head = 12, heads = 2),
+    )
+
+    # 1. withheld prompt modality stays clean (t = 1.), active modality draws from its own time_dist
+    batch = [
+        [('ctx', randn(3, 4), 0.), ('const_mod', randn(3, 4))]
+        for _ in range(8)
+    ]
+    loss, times = model(batch, return_times = True)
+    loss.backward()
+
+    assert torch.allclose(times[:, 0], torch.ones(8))
+    assert torch.allclose(times[:, 1], torch.full((8,), 0.25))
+
+    # 2. Beta(0.7, 2.0) distribution has expected mean 0.7 / 2.7 ~= 0.259 (well below uniform 0.5)
+    beta_samples = []
+    for _ in range(16):
+        b_beta = [[('ctx', randn(3, 4), 0.), ('beta_mod', randn(3, 4))] for _ in range(16)]
+        _, t_beta = model(b_beta, return_times = True)
+        assert torch.allclose(t_beta[:, 0], torch.ones(16))
+        beta_samples.append(t_beta[:, 1])
+
+    all_beta = torch.cat(beta_samples)
+    assert (all_beta > 0.).all() and (all_beta < 1.).all()
+    assert abs(all_beta.mean().item() - (0.7 / 2.7)) < 0.05
+
+    # 3. explicit times= or num_modalities_to_times_fn= always overrides per-modality time_dist
+    override = torch.full((8, 2), 0.77)
+    _, t_override = model(batch, times = override, return_times = True)
+    assert torch.allclose(t_override, override)
+
+    _, t_fn_override = model(
+        batch,
+        num_modalities_to_times_fn = lambda n: torch.full((n.shape[0], int(n.amax().item())), 0.63, device = n.device),
+        return_times = True,
+    )
+    assert torch.allclose(t_fn_override, torch.full((8, 2), 0.63))
+
+    # 4. forward_modality respects per-modality time_dist
+    _, fm_times = model.forward_modality(randn(6, 3, 4), modality_type = 'const_mod', return_times = True)
+    assert torch.allclose(fm_times, torch.full((6,), 0.25))
+
+    # 5. varying modality orders & counts in the same batch hit every modality's own time_dist
+    mixed_batch = [
+        [('ctx', randn(3, 4), 0.), ('const_mod', randn(3, 4))],
+        [('ctx', randn(3, 4), 0.), ('ctx', randn(3, 4), 0.), ('const_mod', randn(3, 4))],
+    ]
+    _, t_mixed = model(mixed_batch, return_times = True)
+    assert torch.allclose(t_mixed[0, 0], tensor(1.))
+    assert torch.allclose(t_mixed[0, 1], tensor(0.25))
+    assert torch.allclose(t_mixed[1, :2], torch.ones(2))
+    assert torch.allclose(t_mixed[1, 2], tensor(0.25))
+
+
+@pytest.mark.parametrize('modality_processing', ('auto', 'flat', 'naive'))
+@pytest.mark.parametrize('channel_first', (False, True))
+def test_per_modality_noise_dist(modality_processing: str, channel_first: bool):
+    torch.manual_seed(0)
+
+    calls = {'train': 0, 'sample': 0}
+
+    def constant_noise(shape, device, dtype):
+        calls['train'] += 1
+        return torch.full(shape, 0.3, device = device, dtype = dtype)
+
+    mvn = torch.distributions.MultivariateNormal(torch.zeros(4), torch.eye(4) * 0.04)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modality_processing = modality_processing,
+        modalities = dict(
+            const_n = Modality(
+                dim_latent = 4,
+                channel_first = channel_first,
+                default_shape = (2, 2) if channel_first else (4,),
+                num_dim = 2 if channel_first else 1,
+                noise_dist = constant_noise,
+            ),
+            mvn_n = Modality(
+                dim_latent = 4,
+                channel_first = channel_first,
+                default_shape = (2, 2) if channel_first else (4,),
+                num_dim = 2 if channel_first else 1,
+                noise_dist = mvn,
+            ),
+        ),
+        transformer = dict(dim = 24, depth = 2, dim_head = 12, heads = 2),
+    )
+
+    make_x = lambda: randn(4, 2, 2) if channel_first else randn(4, 4)
+    batch = [
+        [('const_n', make_x()), ('mvn_n', make_x())]
+        for _ in range(3)
+    ]
+
+    # training forward (standard + block_causal + forward_modality) uses per-modality noise_dist
+    loss = model(batch, times = torch.full((3, 2), 0.5))
+    loss.backward()
+    assert calls['train'] > 0
+
+    loss_bc = model(batch, block_causal = True)
+    loss_bc.backward()
+
+    loss_fm = model.forward_modality(torch.stack([make_x(), make_x()]), modality_type = 'mvn_n')
+    loss_fm.backward()
+
+    # EMA copy preserves custom time_dist / noise_dist cleanly
+    ema = model.create_ema()
+    ema.update()
+
+    # verify sampling (sample_one, sample_many, generate_modality_only) draws initial noise from noise_dist
+    model.eval()
+    prev_calls = calls['train']
+    shape_req = (2, 2) if channel_first else (4,)
+
+    out_one = model.sample_one(
+        force_modality_at_start = ('const_n', shape_req),
+        max_length = 4,
+        modality_steps = 3,
+        return_without_prompt = True,
+    )
+    assert len(out_one) == 1
+    assert calls['train'] == prev_calls + 1
+
+    out_many = model.sample_many(
+        [None, None],
+        force_modality_at_start = ('const_n', shape_req),
+        max_length = 4,
+        modality_steps = 3,
+        return_without_prompt = True,
+    )
+    assert len(out_many) == 2
+    assert calls['train'] == prev_calls + 3
+
+    gen_only = model.generate_modality_only(batch_size = 2, modality_type = 'mvn_n', modality_steps = 3)
+    assert gen_only.shape == ((2, 4, 2, 2) if channel_first else (2, 4, 4))
+
+    # deterministic noise_dist produces exact repeatable flow outputs across strategies
+    t_fixed = torch.full((2, 1), 0.4)
+    x_fixed = [[('const_n', make_x())], [('const_n', make_x())]]
+    with torch.no_grad():
+        l1 = model(x_fixed, times = t_fixed)
+        l2 = model(x_fixed, times = t_fixed)
+    assert torch.allclose(l1, l2, atol = 1e-6)

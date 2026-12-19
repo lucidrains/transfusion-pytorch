@@ -257,6 +257,39 @@ action in the same shape.
 forcing only the modality type (`force_modality_at_start = 1`) falls back to the modality's default
 shape (or `fixed_modality_shape`).
 
+### In-Context Dexterity
+
+Prefill demonstration video(s) into a reusable KV cache once with `model.prefill(...)`, then sample action chunks conditioned on live frames:
+
+```python
+demo_ctx = model.prefill([text, ('video', human_demo_video)], cache_uncond = True)
+
+samples = model.sample(
+    [('obs', curr_robot_frame)],
+    prefilled = demo_ctx,
+    force_modality_at_start = ('actions', (32,)),
+    return_without_prompt = True
+)
+
+robot_actions = samples[0].tensor
+```
+
+To train the MuJoCo tabletop example ([train_in_context_dexterity.py](./train_in_context_dexterity.py)) and launch the demo UI ([video](./assets/in_context_dexterity.mp4)):
+
+<img src="./assets/studio.png" width="800px"></img>
+
+```bash
+$ uv run --extra studio train_in_context_dexterity.py
+```
+
+### Multimodal Mnist
+
+[train_any_order_mnist.py](./train_any_order_mnist.py) trains a single model on `order? | text | audio | image` MNIST digits in randomized order, with independent `WelfordNormalizer` statistics (`normalize_latent = True`) for raw-Hz audio and raw-pixel images, where the optional 3-token discrete `order` modality (`0 = text, 1 = audio, 2 = image`) controls decoding order at inference across all 6 permutations:
+
+```bash
+$ uv run --extra examples train_any_order_mnist.py
+```
+
 ### Multiple discrete modalities
 
 In addition to language (the default causal discrete stream), you can register any mix of causal discrete (`num_tokens`) and continuous flow (`dim_latent`) modalities via `modalities` using `Modality` - each with its own optional `encoder` / `decoder`:
