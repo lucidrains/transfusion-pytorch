@@ -242,6 +242,8 @@ def train(
     dim: int = 96,
     depth: int = 4,
     heads: int = 4,
+    modality_experts = False,
+    attn_backend: str = 'default',
     demos_per_task: int = 20,
     num_scenes: int = 500,
     device: str | None = None,
@@ -276,9 +278,12 @@ def train(
         train_scenes = scenes[:-n_eval_scenes]
         eval_scene_seeds = [s['seed'] for s in scenes[-n_eval_scenes:]]
 
-        model = build_dexterity_transfusion(dim = dim, depth = depth, heads = heads, dim_head = dim // heads).to(dev)
+        model = build_dexterity_transfusion(
+            dim = dim, depth = depth, heads = heads, dim_head = dim // heads,
+            modality_experts = modality_experts, attn_backend = attn_backend,
+        ).to(dev)
         ema = model.create_ema(beta = 0.97, update_after_step = max(1, steps // 3), update_every = 1)
-        print(f'[train] params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M', flush = True)
+        print(f'[train] experts={model.expert_keys} attn_backend={attn_backend} params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M', flush = True)
 
         opt = AdamW(model.parameters(), lr = lr, weight_decay = 1e-4)
         sched = CosineAnnealingLR(opt, T_max = steps, eta_min = 1e-4)
@@ -310,6 +315,7 @@ def train(
                 dim = dim, depth = depth, heads = heads, dim_head = dim // heads,
                 action_dim = ACTION_DIM, default_chunk_len = DEFAULT_CHUNK_LEN,
                 default_num_frames = DEFAULT_NUM_FRAMES, video_size = list(DEFAULT_VIDEO_SIZE), action_norm_scale = 2.,
+                modality_experts = modality_experts, attn_backend = attn_backend,
             ),
             model_state_dict = model.state_dict(),
             ema_state_dict = ema.ema_model.state_dict(),

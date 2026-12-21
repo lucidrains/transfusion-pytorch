@@ -1,9 +1,21 @@
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
+    Chunk,
     PrefilledContext,
     WelfordNormalizer,
     SelfMaskedRepTraining,
     print_modality_sample,
     create_dataloader
+)
+from transfusion_pytorch.triton_transfusion_attention import (
+    triton_transfusion_attention,
+    TransfusionAttnPlan,
+    is_triton_transfusion_available,
+    can_use_triton_transfusion
+)
+from transfusion_pytorch.mps_transfusion_attention import (
+    mps_transfusion_attention,
+    is_mps_transfusion_available,
+    can_use_mps_transfusion
 )

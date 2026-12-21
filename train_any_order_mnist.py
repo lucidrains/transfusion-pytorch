@@ -1,6 +1,6 @@
-# any-order multimodal MNIST: order? | text | audio | image
+# any-order multimodal MNIST: order? | subset & permutation of {text, audio, image}
 #
-#   order: 3-token discrete permutation of {0: text, 1: audio, 2: image}
+#   order: 2- or 3-token discrete permutation of {0: text, 1: audio, 2: image}
 #   text:  discrete digit token (0..9)
 #   audio: 16-frame pitch contour in raw Hz (~260..1320 Hz, decoded to .wav)
 #   image: 28x28 MNIST digit in raw [0, 255] scale (4x4 patches -> 7x7 grid)
@@ -9,9 +9,13 @@
 #
 # usage:
 #   uv run --extra examples train_any_order_mnist.py
+#   uv run --extra examples train_any_order_mnist.py --self_flow=image
+#   uv run --extra examples train_any_order_mnist.py --self_flow=audio,image
+#   uv run --extra examples train_any_order_mnist.py --self_flow='{"image": 0.25, "audio": 0.5}'
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import itertools
 import random
 import time
@@ -30,7 +34,7 @@ import torchvision
 import torchvision.transforms as T
 from torchvision.utils import save_image
 
-from transfusion_pytorch import Modality, Transfusion
+from transfusion_pytorch import Modality, SelfMaskedRepTraining, Transfusion
 
 # constants
 
@@ -41,6 +45,7 @@ AUDIO_FRAMES = 16
 DIGIT_FREQS = (261.63, 293.66, 329.63, 349.23, 392.00, 440.00, 493.88, 523.25, 587.33, 659.25)
 MODALITY_NAMES = ('text', 'audio', 'image')
 ALL_PERMUTATIONS = tuple(itertools.permutations((0, 1, 2)))
+PAIR_PERMUTATIONS = tuple(itertools.permutations((0, 1, 2), 2))
 
 # helpers
 
@@ -97,6 +102,17 @@ def extract_tail_digit(items) -> int:
     # skip leading [eom] delimiter attached to the previous modality
     return next((int(tok) for tok in toks[1:] if 0 <= int(tok) < 10), -1)
 
+def parse_self_flow_config(spec, mask_ratio: float) -> dict | None:
+    if not spec or spec == 'none':
+        return None
+    if isinstance(spec, dict):
+        return dict(dual_timestep_mask_ratio = spec)
+    if spec is True or spec == 'all':
+        return dict(modalities = None, dual_timestep_mask_ratio = mask_ratio)
+    if isinstance(spec, str) and ',' in spec:
+        spec = tuple(k.strip() for k in spec.split(',') if k.strip())
+    return dict(modalities = spec, dual_timestep_mask_ratio = mask_ratio)
+
 # encoders & dataset
 
 class ImagePatchEncoder(nn.Module):
@@ -123,12 +139,19 @@ class AnyOrderMnistDataset(Dataset):
             ('image', T.PILToTensor()(pil).float()),
         ]
 
-def build_model(dim: int = 128, depth: int = 6, heads: int = 4) -> Transfusion:
+def build_model(
+    dim: int = 128,
+    depth: int = 6,
+    heads: int = 4,
+    modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
+    attn_backend: str = 'default',
+) -> Transfusion:
     return Transfusion(
         num_text_tokens = 10,
         block_causal = True,
         prob_uncond = 0.1,
         text_loss_weight = 2.0,
+        modality_experts = modality_experts,
         modalities = dict(
             order = Modality(num_tokens = 3, default_shape = (3,), num_dim = 1),
             audio = Modality(
@@ -150,7 +173,7 @@ def build_model(dim: int = 128, depth: int = 6, heads: int = 4) -> Transfusion:
                 normalize_latent = True,
             ),
         ),
-        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim // heads),
+        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim // heads, attn_backend = attn_backend),
     )
 
 # eval
@@ -165,31 +188,32 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
     print(f'[welford] audio (Hz):     mean={audio_norm.mean.squeeze(0).round(decimals = 1).tolist()} std={audio_norm.std.squeeze(0).round(decimals = 1).tolist()}')
     print(f'[welford] image (0..255): mean={image_norm.mean.mean().item():.1f} std={image_norm.std.mean().item():.1f}')
 
-    # 1. order-controlled free decoding across all 6 permutations (no forced start)
+    # 1. order-controlled free decoding across all 6 triple permutations and all 6 pair permutations
 
-    order_hits = 0
-    for perm in ALL_PERMUTATIONS:
-        hits = 0
-        for trial in range(3):
-            out = model.sample_one(
-                [('order', tensor(perm, dtype = torch.long))],
-                max_length = 128,
-                text_temperature = 0.7 if trial > 0 else 0.,
-                modality_steps = 16,
-                cfg_scale = 1.0,
-                cache_kv = True,
-                return_without_prompt = False,
-            )
-            hits += int(extract_decoded_order(out) == perm)
-        order_hits += hits
-        names = ' -> '.join(MODALITY_NAMES[i] for i in perm)
-        print(f'[order] {perm} ({names:24s}): {hits}/3')
+    for label, perms, trials in (('triples', ALL_PERMUTATIONS, 3), ('pairs', PAIR_PERMUTATIONS, 2)):
+        order_hits, total = 0, len(perms) * trials
+        for perm in perms:
+            hits = 0
+            for trial in range(trials):
+                out = model.sample_one(
+                    [('order', tensor(perm, dtype = torch.long))],
+                    max_length = 128,
+                    text_temperature = 0.7 if trial > 0 else 0.,
+                    modality_steps = 16,
+                    cfg_scale = 1.0,
+                    cache_kv = True,
+                    return_without_prompt = False,
+                )
+                hits += int(extract_decoded_order(out) == perm)
+            order_hits += hits
+            names = ' -> '.join(MODALITY_NAMES[i] for i in perm)
+            print(f'[order:{label:7s}] {str(perm):9s} ({names:24s}): {hits}/{trials}')
 
-    print(f'[eval] order-controlled free decode: {order_hits}/18 ({100. * order_hits / 18:.0f}%)')
+        print(f'[eval] order-controlled free decode ({label}): {order_hits}/{total} ({100. * order_hits / total:.0f}%)')
 
     # 2. text -> {image, audio} and audio -> {text, image}
 
-    t2i_imgs, a2i_imgs = [], []
+    t2i_imgs, a2i_imgs, a2i_pair_imgs = [], [], []
     t2a_hits, a2t_hits, t2a_err = 0, 0, []
 
     for d in range(10):
@@ -217,15 +241,16 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
         )
         a2t_hits += int(extract_tail_digit(out) == d)
 
-        a2i = model.sample_one(
-            [('order', tensor([1, 2, 0])), aud_prompt],
-            force_modality_at_start = ('image', (7, 7)),
-            max_length = 49, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
-        )[0].tensor.cpu()
-        a2i_imgs.append(a2i)
+        for order_perm, dest in (([1, 2, 0], a2i_imgs), ([1, 2], a2i_pair_imgs)):
+            a2i = model.sample_one(
+                [('order', tensor(order_perm)), aud_prompt],
+                force_modality_at_start = ('image', (7, 7)),
+                max_length = 49, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
+            )[0].tensor.cpu()
+            dest.append(a2i)
 
     save_image(torch.stack(t2i_imgs), out_dir / 'text_to_image.png', nrow = 10)
-    save_image(torch.stack(a2i_imgs), out_dir / 'audio_to_image.png', nrow = 10)
+    save_image(torch.stack((*a2i_imgs, *a2i_pair_imgs)), out_dir / 'audio_to_image.png', nrow = 10)
 
     # 3. image -> {text, audio} and order-free (audio + image) -> text
 
@@ -272,42 +297,67 @@ def train(
     depth: int = 6,
     heads: int = 4,
     prob_order_prefix: float = 0.5,
+    prob_pair_subset: float = 0.35,
+    modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
+    self_flow: bool | str | tuple[str, ...] | list[str] | dict[str, float] = False,
+    self_flow_mask_ratio: float = 0.25,
+    self_flow_weight: float = 0.8,
+    attn_backend: str = 'default',
+    amp: bool = False,
     seed: int = 42,
+    eval_every: int = 0,
     out_dir: str = 'results/any_order_mnist',
 ):
     torch.manual_seed(seed)
     random.seed(seed)
     device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
+    amp_dtype = torch.bfloat16 if device.type == 'cuda' else torch.float16
+    amp_ctx = (lambda: torch.amp.autocast(device.type, dtype = amp_dtype)) if (amp and device.type in ('cuda', 'mps')) else nullcontext
 
     train_ds = AnyOrderMnistDataset(train = True)
     test_ds = AnyOrderMnistDataset(train = False)
-    model = build_model(dim = dim, depth = depth, heads = heads).to(device)
-    ema = model.create_ema(beta = 0.99, update_after_step = 300, update_every = 1)
+    model = build_model(dim = dim, depth = depth, heads = heads, modality_experts = modality_experts, attn_backend = attn_backend).to(device)
+
+    sf_cfg = parse_self_flow_config(self_flow, self_flow_mask_ratio)
+    wrapper = SelfMaskedRepTraining(
+        model,
+        rep_loss_weight = self_flow_weight,
+        ema_beta = 0.99,
+        **sf_cfg,
+    ).to(device) if sf_cfg else None
+
+    ema = wrapper.teacher if wrapper else model.create_ema(beta = 0.99, update_after_step = 300, update_every = 1)
+    train_params = list((wrapper or model).parameters())
 
     iter_dl = cycle(model.create_dataloader(train_ds, batch_size = batch_size, shuffle = True))
-    opt = AdamW(model.parameters(), lr = lr, weight_decay = 1e-4)
+    opt = AdamW(train_params, lr = lr, weight_decay = 1e-4)
     sched = CosineAnnealingLR(opt, T_max = steps, eta_min = 1e-4)
 
-    print(f'[train] device={device} params={sum(p.numel() for p in model.parameters()) / 1e6:.2f}M steps={steps}')
+    print(f'[train] device={device} attn_backend={attn_backend} amp={amp} experts={model.expert_keys} self_flow={self_flow} pair_prob={prob_pair_subset} params={sum(p.numel() for p in train_params) / 1e6:.2f}M steps={steps}', flush = True)
     t0 = time.perf_counter()
 
     for step in range(1, steps + 1):
         model.train()
         opt.zero_grad()
 
-        perm = random.choice(ALL_PERMUTATIONS)
+        perm = random.choice(PAIR_PERMUTATIONS if random.random() < prob_pair_subset else ALL_PERMUTATIONS)
         prefix = [('order', tensor(perm, dtype = torch.long))] if random.random() < prob_order_prefix else []
         batch = [prefix + [item[i] for i in perm] for item in next(iter_dl)]
 
-        loss = model(batch)
+        with amp_ctx():
+            loss, extra_losses = wrapper(batch) if wrapper else (model(batch), None)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+        torch.nn.utils.clip_grad_norm_(train_params, 1.)
         opt.step()
         sched.step()
         ema.update()
 
         if step == 1 or divisible_by(step, 400):
-            print(f'[train] step {step:4d}/{steps} | loss={loss.item():.4f} | {time.perf_counter() - t0:.1f}s', flush = True)
+            extra = f' (base={extra_losses[0].item():.4f} rep={extra_losses[1].item():.4f})' if extra_losses else ''
+            print(f'[train] step {step:4d}/{steps} | loss={loss.item():.4f}{extra} | {time.perf_counter() - t0:.1f}s', flush = True)
+
+        if eval_every > 0 and step < steps and divisible_by(step, eval_every):
+            evaluate(ema.ema_model, test_ds, Path(out_dir) / f'step_{step}')
 
     evaluate(ema.ema_model, test_ds, Path(out_dir))
 

@@ -771,11 +771,14 @@ def build_dexterity_transfusion(
     video_size: tuple[int, int] = DEFAULT_VIDEO_SIZE,
     prob_uncond: float = 0.05,
     action_norm_scale: float = 2.,
+    modality_experts = False,
+    attn_backend: str = 'default',
 ) -> Transfusion:
     vid_grid = video_size[0] // VIDEO_PATCH_HW
     obs_grid = video_size[0] // OBS_PATCH_HW
     return Transfusion(
         num_text_tokens = DEFAULT_TEXT_VOCAB,
+        modality_experts = modality_experts,
         modalities = dict(
             video = Modality(
                 dim_latent = VIDEO_PACK_DIM,
@@ -810,7 +813,7 @@ def build_dexterity_transfusion(
         prob_uncond = prob_uncond,
         text_loss_weight = 0.,
         flow_loss_weight = 1.,
-        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim_head, ff_expansion_factor = 2),
+        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim_head, ff_expansion_factor = 2, attn_backend = attn_backend),
     )
 
 class DexterityTransfusionAdapter:
@@ -849,6 +852,8 @@ class DexterityTransfusionAdapter:
             default_num_frames = int(cfg.get('default_num_frames', DEFAULT_NUM_FRAMES)),
             video_size = tuple(cfg.get('video_size', DEFAULT_VIDEO_SIZE)),
             action_norm_scale = float(cfg.get('action_norm_scale', 2.)),
+            modality_experts = cfg.get('modality_experts', False),
+            attn_backend = cfg.get('attn_backend', 'default'),
         )
         model.load_state_dict(payload.get('ema_state_dict') or payload.get('model_state_dict') or payload, strict = True)
         return cls(
