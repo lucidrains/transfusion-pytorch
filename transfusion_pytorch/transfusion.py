@@ -131,6 +131,9 @@ from .modality_processing import (
     is_withheld,
     apply_clean_context_times,
     sample_modality_times,
+    logit_normal_time_dist,
+    LogitNormal,
+    clean_to_flow,
     sample_modality_noise,
     sample_modality_noise_like,
     sample_batch_modality_times,
@@ -140,7 +143,6 @@ from .modality_processing import (
     build_block_causal_dense_mask,
     build_block_causal_naive_meta,
     to_named_modality_item,
-    get_model_output_to_flow_fn,
     evaluate_modality_pos_emb,
     get_cached_meta_tokens,
     DEFAULT_PROCESSING_STRATEGY,
@@ -184,6 +186,8 @@ except ImportError:
 
 Scalar = Float['']
 ModalityKey = int | str
+TimeDist = Distribution | Callable | None
+TimeDistSpec = TimeDist | tuple[TimeDist, ...] | list[TimeDist] | dict[ModalityKey, TimeDist]
 
 RawModalityPositions = list[list[tuple[int, int, int]]]
 SamplePrompt = list[Any] | Tensor | tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem | Chunk | str | None
@@ -1206,6 +1210,29 @@ def parse_modalities_config(
             continuous.append((key, cfg))
 
     return continuous, discrete, learned_entries, ordered_keys
+
+def resolve_modality_time_dists(
+    continuous_entries: list[tuple[ModalityKey, Modality]],
+    modality_time_dist: TimeDistSpec = None,
+    default_time_dist: TimeDist = None
+) -> tuple[TimeDist, ...]:
+    num_modalities = len(continuous_entries)
+
+    if isinstance(modality_time_dist, dict):
+        unknown = set(modality_time_dist) - {key for key, _ in continuous_entries}
+        assert not unknown, f'unknown modality keys in `modality_time_dist`: {sorted(unknown, key = str)}'
+        overrides = tuple(modality_time_dist.get(key) for key, _ in continuous_entries)
+    elif isinstance(modality_time_dist, (tuple, list)):
+        assert len(modality_time_dist) == num_modalities, \
+            f'`modality_time_dist` length ({len(modality_time_dist)}) must match continuous modalities ({num_modalities})'
+        overrides = tuple(modality_time_dist)
+    else:
+        overrides = (modality_time_dist,) * num_modalities
+
+    return tuple(
+        default(cfg.time_dist, default(override, default_time_dist))
+        for (_, cfg), override in zip(continuous_entries, overrides)
+    )
 
 def build_discrete_modalities(
     discrete_entries: list[tuple[ModalityKey, Modality]],
@@ -2589,6 +2616,7 @@ class Transfusion(Module):
         fallback_to_default_shape_if_invalid = False,
         modality_num_dim: int | tuple[int, ...] | None = None,
         to_modality_shape_fn: Callable | tuple[Callable, ...] = default_to_modality_shape_fn,
+        modality_time_dist: TimeDistSpec = None,
         modalities: dict[ModalityKey, dict | Modality] | list[dict | Modality] | tuple[dict | Modality, ...] | None = None,
         modality_experts: bool | Sequence[ModalityKey] | dict[ModalityKey, bool | ModalityKey] | None = None,
         attn_rules: dict[tuple[ModalityKey, ModalityKey], AttnRuleValue] | Tensor | list | tuple | None = None,
@@ -2603,7 +2631,7 @@ class Transfusion(Module):
             rtol = 1e-5,
             method = 'midpoint'
         ),
-        eps = 1e-2,
+        eps = 5e-2,
         prob_uncond = 0.1,
         modality_processing: str = DEFAULT_PROCESSING_STRATEGY, # which strategy to use for processing a batch of interspersed text + modalities, see `PROCESSING_STRATEGIES` in `modality_processing.py`
         block_causal: bool = True, # dual-stream [clean context C || noisy modality targets Z] flow matching
@@ -2704,7 +2732,8 @@ class Transfusion(Module):
             for _, cfg in all_continuous
         ])
 
-        self.modality_time_dists = tuple(cfg.time_dist for _, cfg in all_continuous)
+        default_time_dist = LogitNormal() if model_output_clean else None
+        self.modality_time_dists = resolve_modality_time_dists(all_continuous, modality_time_dist, default_time_dist)
         self.modality_noise_dists = tuple(cfg.noise_dist for _, cfg in all_continuous)
         self.has_custom_time_dist = any(exists(d) for d in self.modality_time_dists)
 
@@ -4406,6 +4435,8 @@ class Transfusion(Module):
                             )
 
                     def ode_step_fn(step_times, denoised):
+                        to_flow = partial(clean_to_flow, noised = denoised, times = step_times, eps = self.eps) if self.model_output_clean else identity
+
                         # Conditional Input (Text + Image)
                         cond_input = [[*modality_sample, (curr_modality_key, denoised)]]
 
@@ -4421,7 +4452,7 @@ class Transfusion(Module):
 
                         parse_cond = get_pred_flows_cond[curr_modality_id][-1]
                         parsed_cond = parse_cond(embeds_cond, need_splice = True)
-                        final_flow = add_temp_batch_dim(mod.model_to_latent)(parsed_cond)
+                        final_flow = to_flow(add_temp_batch_dim(mod.model_to_latent)(parsed_cond))
 
                         if use_cfg:
                             uncond_input = [[*uncond_history, (curr_modality_key, denoised)]]
@@ -4438,7 +4469,7 @@ class Transfusion(Module):
 
                             parse_uncond = get_pred_flows_uncond[curr_modality_id][-1]
                             parsed_uncond = parse_uncond(embeds_uncond, need_splice = not exists(uncond_cache))
-                            uncond_flow = add_temp_batch_dim(mod.model_to_latent)(parsed_uncond)
+                            uncond_flow = to_flow(add_temp_batch_dim(mod.model_to_latent)(parsed_uncond))
 
                             final_flow = uncond_flow + cfg_scale * (final_flow - uncond_flow)
 
@@ -5143,36 +5174,33 @@ class Transfusion(Module):
             def embed_modality_batch(latents):
                 if is_uniform:
                     raw = project_to_model(mods[0], latents, group[0].modality_shape)
-                    x = (raw + pos_embs[0]) if exists(pos_embs[0]) else raw
-                    return x, raw
+                    return (raw + pos_embs[0]) if exists(pos_embs[0]) else raw
 
                 x = torch.zeros((group_batch, max_modality_length, self.dim), device = device)
-                raw_out = torch.zeros_like(x) if self.model_output_clean else None
 
                 for ind, (modality_length, dim_latent, state, mod, pos_emb) in enumerate(zip(modality_lengths, dim_latents, group, mods, pos_embs)):
                     raw = project_to_model(mod, latents[ind:ind + 1, :modality_length, :dim_latent], state.modality_shape)[0]
-                    if exists(raw_out):
-                        raw_out[ind, :modality_length] = raw
                     x[ind, :modality_length] = (raw + pos_emb) if exists(pos_emb) else raw
 
-                return x, raw_out
+                return x
 
-            def parse_flows(embed, raw_proj, step_times):
-                if self.model_output_clean:
-                    embed = (embed - raw_proj) / (1. - step_times).clamp_min(self.eps)
-
+            def parse_flows(embed, denoised, step_times):
                 if is_uniform:
-                    return project_to_latent(mods[0], embed, group[0].modality_shape)
+                    out = project_to_latent(mods[0], embed, group[0].modality_shape)
+                    return clean_to_flow(out, denoised, step_times, self.eps) if self.model_output_clean else out
 
                 flows = torch.zeros((group_batch, max_modality_length, max_dim_latent), device = device)
 
                 for ind, (modality_length, dim_latent, state, mod) in enumerate(zip(modality_lengths, dim_latents, group, mods)):
-                    flows[ind, :modality_length, :dim_latent] = project_to_latent(mod, embed[ind:ind + 1, :modality_length], state.modality_shape)[0]
+                    out = project_to_latent(mod, embed[ind:ind + 1, :modality_length], state.modality_shape)[0]
+                    if self.model_output_clean:
+                        out = clean_to_flow(out, denoised[ind, :modality_length, :dim_latent], step_times, self.eps)
+                    flows[ind, :modality_length, :dim_latent] = out
 
                 return flows
 
             def ode_step_fn(step_times, denoised):
-                x, raw_proj = embed_modality_batch(denoised)
+                x = embed_modality_batch(denoised)
 
                 embed = self.transformer(
                     repeat(x, 'b ... -> (2 b) ...') if use_cfg else x,
@@ -5186,11 +5214,11 @@ class Transfusion(Module):
                 )
 
                 if not use_cfg:
-                    flows = parse_flows(embed, raw_proj, step_times)
+                    flows = parse_flows(embed, denoised, step_times)
                 else:
                     embed_cond, embed_uncond = embed.chunk(2, dim = 0)
-                    cond_flows = parse_flows(embed_cond, raw_proj, step_times)
-                    uncond_flows = parse_flows(embed_uncond, raw_proj, step_times)
+                    cond_flows = parse_flows(embed_cond, denoised, step_times)
+                    uncond_flows = parse_flows(embed_uncond, denoised, step_times)
                     flows = uncond_flows + cfg_scale * (cond_flows - uncond_flows)
 
                 if exists(guide_fn):
@@ -5240,7 +5268,7 @@ class Transfusion(Module):
                 else:
                     commit_final = final
 
-                final_x, _ = embed_modality_batch(commit_final)
+                final_x = embed_modality_batch(commit_final)
                 final_t = tensor(commit_context_time, device = device)
 
                 _, new_kv_cache = self.transformer(
@@ -5535,12 +5563,9 @@ class Transfusion(Module):
             else:
                 noised_tokens = tokens
 
-        # save the noised and times
+        # keep noised latents for clean -> flow conversion
 
-        model_output_to_flow = identity
-
-        if self.model_output_clean:
-            model_output_to_flow = get_model_output_to_flow_fn(noised_tokens, padded_times, self.eps)
+        noised_latent = noised_tokens
 
         # from latent to model tokens
 
@@ -5598,7 +5623,7 @@ class Transfusion(Module):
 
         model_output = mod.model_to_latent(embed)
 
-        pred_flow = model_output_to_flow(model_output)
+        pred_flow = clean_to_flow(model_output, noised_latent, padded_times, self.eps) if self.model_output_clean else model_output
 
         if not return_loss:
             return pack_optional(
@@ -6221,7 +6246,8 @@ class Transfusion(Module):
                 noisy_blocks,
                 naive_item_spans,
                 naive_total_lens,
-                naive_dual_meta
+                naive_dual_meta,
+                to_flows
             ) = process_modality_batch_fn(
                 modalities,
                 times,
@@ -6633,23 +6659,20 @@ class Transfusion(Module):
 
             for modality_id in range(self.num_modalities):
                 mod = self.get_modality_info(modality_id)
-
-                modality_get_pred_flows = get_pred_flows[modality_id]
-                modality_get_recon_losses = get_recon_losses[modality_id]
+                mod_to_flows = to_flows[modality_id] if exists(to_flows) else ()
 
                 modality_pred_flows = []
                 modality_recon_losses = []
 
-                for get_pred_flow, get_recon_loss in zip(modality_get_pred_flows, modality_get_recon_losses):
+                for ind, (get_pred_flow, get_recon_loss) in enumerate(zip(get_pred_flows[modality_id], get_recon_losses[modality_id])):
+                    pred_flow = add_temp_batch_dim(mod.model_to_latent)(get_pred_flow(noisy_embed))
+                    if mod_to_flows:
+                        pred_flow = mod_to_flows[ind](pred_flow)
 
-                    pred_flow = get_pred_flow(noisy_embed)
-                    pred_flow = add_temp_batch_dim(mod.model_to_latent)(pred_flow)
                     modality_pred_flows.append(pred_flow)
 
-                    if not self.has_recon_loss:
-                        continue
-
-                    modality_recon_losses.append(get_recon_loss(pred_flow))
+                    if self.has_recon_loss:
+                        modality_recon_losses.append(get_recon_loss(pred_flow))
 
                 pred_flows.append(modality_pred_flows)
                 recon_losses.append(modality_recon_losses)

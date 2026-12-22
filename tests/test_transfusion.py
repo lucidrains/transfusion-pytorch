@@ -18,6 +18,8 @@ cuda_available = cuda.is_available()
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
+    LogitNormal,
+    logit_normal_time_dist,
     Chunk,
     PrefilledContext,
     WelfordNormalizer,
@@ -38,7 +40,12 @@ from transfusion_pytorch.attn_rules import (
     chunk_attn_mask_mod,
     build_chunk_dense_attn_mask,
 )
-from transfusion_pytorch.modality_processing import ModalityItem, sample_context_times
+from transfusion_pytorch.modality_processing import (
+    ModalityItem,
+    sample_context_times,
+    add_temp_batch_dim,
+    clean_to_flow,
+)
 from transfusion_pytorch.triton_transfusion_attention import (
     triton_transfusion_attention,
     TransfusionAttnPlan,
@@ -1599,7 +1606,9 @@ def test_block_causal_kv_cache_inference_equivalence(strategy, model_output_clea
             decode_length = mod_len,
             decoding_text_or_modality = 'modality'
         )
-        pf_inf = model.get_modality_info(mtype).model_to_latent(get_pf[mtype][-1](emb_noisy, need_splice = False).unsqueeze(0))[0]
+        embed_slice = get_pf[mtype][-1](emb_noisy, need_splice = False)
+        pred = add_temp_batch_dim(model.get_modality_info(mtype).model_to_latent)(embed_slice)
+        pred_flow = clean_to_flow(pred, noised_m, tensor(t_val), model.eps) if model.model_output_clean else pred
 
         _, cache = model(
             [[*history, (mtype, clean_m)]],
@@ -1611,7 +1620,7 @@ def test_block_causal_kv_cache_inference_equivalence(strategy, model_output_clea
             return_kv_cache = True,
             decoding_text_or_modality = 'modality'
         )
-        return [*history, (mtype, clean_m)], pf_inf, cache
+        return [*history, (mtype, clean_m)], pred_flow, cache
 
     with torch.no_grad():
         seg0 = torch.cat((tensor([model.sos_id]), t0, frame_prefix(0, (2, 2))))
@@ -4156,3 +4165,100 @@ def test_self_flow_single_modality_selection(block_causal: bool, modality_proces
     # unknown / non-continuous modality raises
     with pytest.raises(AssertionError):
         SelfMaskedRepTraining(model, modalities = 'order')
+
+
+def test_logit_normal_time_dist():
+    custom = LogitNormal(mean = 0., std = 1.)
+    assert isinstance(custom, torch.distributions.Distribution)
+    assert custom.sample((4,)).shape == (4,)
+    assert torch.isfinite(custom.log_prob(tensor(0.3)))
+    assert logit_normal_time_dist((4,)).shape == (4,)
+
+    # model_output_clean defaults unspecified modalities to LogitNormal(-0.8, 0.8); Modality.time_dist wins
+    model = Transfusion(
+        num_text_tokens = 12,
+        model_output_clean = True,
+        modality_time_dist = dict(a = logit_normal_time_dist),
+        modalities = dict(
+            a = Modality(dim_latent = 6, default_shape = (3,), num_dim = 1),
+            b = Modality(dim_latent = 4, default_shape = (2,), num_dim = 1),
+            c = Modality(dim_latent = 4, default_shape = (2,), num_dim = 1, time_dist = custom),
+        ),
+        transformer = dict(dim = 24, depth = 1, dim_head = 12, heads = 2),
+    )
+    assert model.modality_time_dists == (logit_normal_time_dist, LogitNormal(-0.8, 0.8), custom)
+
+    legacy = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = (6, 4),
+        modality_default_shape = ((3,), (2,)),
+        modality_time_dist = (custom, logit_normal_time_dist),
+        transformer = dict(dim = 24, depth = 1, dim_head = 12, heads = 2),
+    )
+    assert legacy.modality_time_dists == (custom, logit_normal_time_dist)
+
+    batch = [[tensor([1, 2]), ('a', randn(3, 6)), ('b', randn(2, 4)), ('c', randn(2, 4))]]
+    assert torch.isfinite(model(batch))
+
+
+def test_model_output_clean_latent_space_parity():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        model_output_clean = True,
+        prob_uncond = 0.,
+        reconstruction_loss_weight = 0.1,
+        modalities = dict(
+            a = Modality(dim_latent = 6, default_shape = (3,), num_dim = 1, add_pos_emb = True),
+            b = Modality(dim_latent = 4, channel_first = True, default_shape = (2, 2), num_dim = 2, add_pos_emb = True),
+        ),
+        transformer = dict(dim = 24, depth = 1, dim_head = 12, heads = 2),
+    ).eval()
+
+    # nonzero output bias exercises latent-space clean -> flow conversion
+    for proj in model.model_to_latent_projs:
+        for layer in proj.modules():
+            if isinstance(layer, nn.Linear) and exists(layer.bias):
+                nn.init.constant_(layer.bias, 0.35)
+
+    batch = [
+        [tensor([1, 2]), ('a', randn(3, 6)), tensor([3]), ('b', randn(4, 2, 2))],
+        [tensor([4, 5]), ('a', randn(2, 6)), ('b', randn(4, 2, 2)), tensor([6])],
+    ]
+    times = tensor([[0.3, 0.75], [0.55, 0.85]])
+
+    for block_causal in (False, True):
+        strategy_losses = []
+
+        for strategy in ('naive', 'grouped', 'flat', 'hybrid', 'auto'):
+            candidate = deepcopy(model)
+            candidate.block_causal = block_causal
+            candidate.modality_processing = strategy
+
+            with patch('torch.randn_like', side_effect = torch.zeros_like):
+                loss = candidate(batch, times = times)
+
+            loss.backward()
+            strategy_losses.append(loss.item())
+
+        ref_loss, *other_losses = strategy_losses
+        assert all(abs(other - ref_loss) < 1e-4 for other in other_losses)
+
+    modality_loss = model(randn(2, 3, 6), modality_type = 'a')
+    modality_loss.backward()
+    assert torch.isfinite(modality_loss)
+
+    prompt = [tensor([1, 2])]
+    sample_kwargs = dict(
+        force_modality_at_start = ('b', (2, 2)),
+        init_modality_noise = randn(4, 4),
+        max_length = 4,
+        modality_steps = 4,
+        cfg_scale = 2.0,
+        return_without_prompt = True
+    )
+
+    sampled_no_cache = model.sample_one(prompt, cache_kv = False, **sample_kwargs)[0].tensor
+    sampled_cached = model.sample_one(prompt, cache_kv = True, **sample_kwargs)[0].tensor
+    assert torch.allclose(sampled_no_cache, sampled_cached, atol = 1e-5)

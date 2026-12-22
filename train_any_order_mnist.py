@@ -144,11 +144,13 @@ def build_model(
     depth: int = 6,
     heads: int = 4,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
+    model_output_clean: bool = False,
     attn_backend: str = 'default',
 ) -> Transfusion:
     return Transfusion(
         num_text_tokens = 10,
         block_causal = True,
+        model_output_clean = model_output_clean,
         prob_uncond = 0.1,
         text_loss_weight = 2.0,
         modality_experts = modality_experts,
@@ -299,6 +301,7 @@ def train(
     prob_order_prefix: float = 0.5,
     prob_pair_subset: float = 0.35,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
+    model_output_clean: bool = False,
     self_flow: bool | str | tuple[str, ...] | list[str] | dict[str, float] = False,
     self_flow_mask_ratio: float = 0.25,
     self_flow_weight: float = 0.8,
@@ -316,7 +319,7 @@ def train(
 
     train_ds = AnyOrderMnistDataset(train = True)
     test_ds = AnyOrderMnistDataset(train = False)
-    model = build_model(dim = dim, depth = depth, heads = heads, modality_experts = modality_experts, attn_backend = attn_backend).to(device)
+    model = build_model(dim = dim, depth = depth, heads = heads, modality_experts = modality_experts, model_output_clean = model_output_clean, attn_backend = attn_backend).to(device)
 
     sf_cfg = parse_self_flow_config(self_flow, self_flow_mask_ratio)
     wrapper = SelfMaskedRepTraining(

@@ -1,6 +1,8 @@
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
+    LogitNormal,
+    logit_normal_time_dist,
     Chunk,
     PrefilledContext,
     WelfordNormalizer,

@@ -26,7 +26,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, tensor, is_tensor, cat, stack
 from torch import nn
-from torch.distributions import Distribution
+from torch.distributions import Distribution, Normal, SigmoidTransform, TransformedDistribution
 
 from einops import rearrange
 from einops.layers.torch import Rearrange
@@ -253,6 +253,33 @@ def cached_tensor_context():
     with torch.inference_mode(False), torch.no_grad():
         yield
 
+def logit_normal_time_dist(
+    shape: tuple[int, ...],
+    device: torch.device | None = None,
+    mean: float = -0.8,
+    std: float = 0.8
+) -> Tensor:
+    # JiT shifted logit-normal timestep schedule (https://arxiv.org/abs/2511.13720)
+    return (torch.randn(shape, device = device) * std + mean).sigmoid()
+
+class LogitNormal(TransformedDistribution):
+    # JiT shifted logit-normal timestep distribution (https://arxiv.org/abs/2511.13720)
+
+    def __init__(self, mean: float = -0.8, std: float = 0.8):
+        assert std > 0., f'std must be positive, got {std}'
+        self.loc = mean
+        self.scale = std
+        super().__init__(Normal(mean, std), SigmoidTransform())
+
+    def __call__(self, shape: tuple[int, ...], device: torch.device | None = None) -> Tensor:
+        return logit_normal_time_dist(shape, device = device, mean = self.loc, std = self.scale)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, LogitNormal) and self.loc == other.loc and self.scale == other.scale
+
+    def __repr__(self) -> str:
+        return f'LogitNormal(mean={self.loc}, std={self.scale})'
+
 def sample_modality_times(
     time_dist: Distribution | Callable | None,
     shape: tuple[int, ...],
@@ -261,12 +288,14 @@ def sample_modality_times(
     if not exists(time_dist):
         return torch.rand(shape, device = device)
 
-    if isinstance(time_dist, Distribution):
+    if callable(time_dist):
+        out = time_dist(shape, device).to(device = device, dtype = torch.float32)
+    elif isinstance(time_dist, Distribution):
         assert len(time_dist.batch_shape) == 0 and len(time_dist.event_shape) == 0, \
             f'time_dist must be a scalar distribution, got batch_shape {tuple(time_dist.batch_shape)} event_shape {tuple(time_dist.event_shape)}'
         out = time_dist.sample(shape).to(device = device, dtype = torch.float32)
     else:
-        out = time_dist(shape, device).to(device = device, dtype = torch.float32)
+        raise TypeError(f'unsupported time_dist type: {type(time_dist).__name__}')
 
     assert tuple(out.shape) == shape, f'time_dist returned shape {tuple(out.shape)}, expected {shape}'
     return out
@@ -604,35 +633,15 @@ def add_temp_batch_dim(fn: Callable):
         return out
     return inner
 
-# decorator for model output to flow
+# clean x-prediction to velocity conversion
 
-def get_model_output_to_flow_fn(
+def clean_to_flow(
+    pred_clean: Tensor,
     noised: Tensor,
     times: Tensor,
-    eps = 5e-2,
-    return_decorator = False
-):
-    if times.ndim == 0:
-        times = rearrange(times, '-> 1')
-
-    def to_flow(out):
-        nonlocal noised
-        noised = noised.reshape_as(out)
-        padded_times = times if times.ndim == out.ndim else append_dims(times, out.ndim - times.ndim)
-
-        flow = (out - noised) / (1. - padded_times).clamp_min(eps)
-        return flow
-
-    if not return_decorator:
-        return to_flow
-
-    def decorator(fn):
-        def inner(embed, *args, **kwargs):
-            out = fn(embed, *args, **kwargs)
-            return to_flow(out)
-        return inner
-
-    return decorator
+    eps: float = 5e-2
+) -> Tensor:
+    return (pred_clean - noised) / (1. - times).clamp_min(eps)
 
 @dataclass(eq = False)
 class ModalityRecord:
@@ -681,6 +690,7 @@ class ProcessedModalityBatch(NamedTuple):
     sample_item_spans: list[list[tuple[str, int, int, int, int, int]]] | None = None
     sample_total_lens: list[int] | None = None
     naive_dual_meta: dict[tuple[int, int], DualTokenMeta] | None = None
+    to_flows: dict[int, list[Callable[[Tensor], Tensor]]] | None = None
 
 def parse_modality_item(item) -> ParsedItem:
     # normalize one batch item to its kind, tensor (warding a lone zero-dim text token to length 1),
@@ -1253,6 +1263,8 @@ def process_modality_batch_naive(
 
     flow_weights = defaultdict(list)
 
+    to_flows = defaultdict(list)
+
     pos_emb_max_axial_dims: dict[int, list[Tensor]] = defaultdict(list)
 
     for batch_index, batch_modalities in enumerate(modalities):
@@ -1329,7 +1341,6 @@ def process_modality_batch_naive(
             # noise
 
             noised_modality = nm = None
-            tok_t_for_clean = modality_time
 
             if return_loss and (not use_bc or participates_in_loss):
                 axial = clean_latent.shape[1:] if mod.channel_first_latent else clean_latent.shape[:-1]
@@ -1338,8 +1349,6 @@ def process_modality_batch_naive(
                     modality_type, mod, dual_ctx, channel_first = mod.channel_first_latent, batched = False
                 )
                 noised_modality = nm.noised
-                if exists(nm.dual):
-                    tok_t_for_clean = nm.dual.times if (is_student_dual(dual_ctx) and dual_ctx.is_active(modality_type) and _is_shape_preserving_proj(mod.latent_to_model)) else nm.times[0]
 
                 if not use_bc:
                     modality_tensor = noised_modality
@@ -1350,6 +1359,8 @@ def process_modality_batch_naive(
                     flows[modality_type].append(nm.flow)
                     flow_weights[modality_type].append(weight.to(device = device, dtype = torch.float) if is_tensor(weight) else weight)
                     get_recon_losses[modality_type].append(get_recon_loss(nm.noise, nm.t_scale, noised_modality, weight, mod.channel_first_latent))
+                    if model.model_output_clean:
+                        to_flows[modality_type].append(partial(clean_to_flow, noised = noised_modality, times = nm.t_scale, eps = model.eps))
 
             # go through maybe encoder (clean/context stream in block_causal, noised stream otherwise)
 
@@ -1420,16 +1431,10 @@ def process_modality_batch_naive(
                     noisy_pe = (modality_type, modality_shape_tuple, (0, 0)) if exists(mod.pos_emb_mlp) else torch.zeros(modality_length, dim, device = device)
                     batch_noisy_pos_emb.append(noisy_pe)
             else:
-                pred_proj, pred_unpack, pred_offset = modality_tensor, unpack_modality_shape, clean_scatter_offset
+                pred_unpack, pred_offset = unpack_modality_shape, clean_scatter_offset
 
             if not return_loss or participates_in_loss:
                 inverse_fn = model_to_pred_flow(batch_index, pred_offset, modality_length, pred_unpack)
-
-                if model.model_output_clean:
-                    t_clean_arg = tok_t_for_clean.reshape(*modality_shape_tuple, 1) if (is_tensor(tok_t_for_clean) and tok_t_for_clean.ndim == 1) else tok_t_for_clean
-                    decorator = get_model_output_to_flow_fn(pred_proj, t_clean_arg, model.eps, return_decorator = True)
-                    inverse_fn = decorator(inverse_fn)
-
                 get_pred_flows[modality_type].append(inverse_fn)
 
             # the whole span (meta tokens included) is not attended and has no loss when excluded
@@ -1520,7 +1525,8 @@ def process_modality_batch_naive(
         noisy_blocks = noisy_blocks,
         sample_item_spans = sample_item_spans,
         sample_total_lens = sample_total_lens,
-        naive_dual_meta = naive_dual_meta if naive_dual_meta else None
+        naive_dual_meta = naive_dual_meta if naive_dual_meta else None,
+        to_flows = to_flows if (model.model_output_clean and return_loss) else None
     )
 
 class ProcessedRecord(NamedTuple):
@@ -1729,18 +1735,18 @@ def build_record_closures(
     flows,
     get_pred_flows,
     get_recon_losses,
-    flow_weights
+    flow_weights,
+    to_flows
 ):
     # build the flow extraction functions and loss closures in scan order, so per type lists stay aligned
 
     channel_first = model.get_modality_info(modality_type).channel_first_latent
-    model_output_clean = model.model_output_clean
-    eps = model.eps
     device = model.device
     type_pred_flows = get_pred_flows[modality_type]
     type_flows = flows[modality_type]
     type_flow_weights = flow_weights[modality_type]
     type_recon_losses = get_recon_losses[modality_type]
+    type_to_flows = to_flows[modality_type]
 
     for record in records:
 
@@ -1759,13 +1765,6 @@ def build_record_closures(
 
         inverse_fn = model_to_pred_flow(record.batch_index, record.scatter_offset, record.length, unpack_fn)
 
-        # maybe decorate the function if model output is predicting clean
-
-        if model_output_clean:
-            rec_packed = processed.group_packed[processed.packed_start:processed.packed_end]
-            decorator = get_model_output_to_flow_fn(rec_packed, record.time, eps, return_decorator = True)
-            inverse_fn = decorator(inverse_fn)
-
         type_pred_flows.append(inverse_fn)
 
         if return_loss:
@@ -1773,6 +1772,11 @@ def build_record_closures(
 
             weight = record.loss_weight.to(device = device, dtype = torch.float) if is_tensor(record.loss_weight) else record.loss_weight
             type_flow_weights.append(weight)
+
+            if model.model_output_clean:
+                noised = processed.slice_(processed.noised, processed.start, processed.end) if exists(processed.slice_) else processed.noised
+                noised = noised.reshape(processed.shape) if exists(processed.shape) else noised
+                type_to_flows.append(partial(clean_to_flow, noised = noised, times = record.time, eps = model.eps))
 
             if exists(processed.slice_):
                 # group-style processing: slice noise / noised & time lazily only if recon loss is invoked
@@ -1935,6 +1939,7 @@ def _process_modality_batch_with(
     get_pred_flows: GetPredFlows = defaultdict(list)
     get_recon_losses = defaultdict(list)
     flow_weights = defaultdict(list)
+    to_flows = defaultdict(list)
 
     processed_by_record = {}
     packed_groups: list[tuple[list[ModalityRecord], Tensor]] = []
@@ -1957,7 +1962,7 @@ def _process_modality_batch_with(
     )
 
     for modality_type, records in records_by_type.items():
-        build_record_closures(records, processed_by_record, model, dim, modality_type, return_loss, flows, get_pred_flows, get_recon_losses, flow_weights)
+        build_record_closures(records, processed_by_record, model, dim, modality_type, return_loss, flows, get_pred_flows, get_recon_losses, flow_weights, to_flows)
 
     # pass 4 - bulk scatter into pre-allocated buffers
 
@@ -1987,7 +1992,8 @@ def _process_modality_batch_with(
         total_tokens = total_tokens,
         loss_weights = loss_weights,
         excluded = excluded,
-        flow_weights = flow_weights
+        flow_weights = flow_weights,
+        to_flows = to_flows if (model.model_output_clean and return_loss) else None
     )
 
 def process_modality_batch(
@@ -2462,10 +2468,6 @@ def _flatten_latent(t: Tensor, channel_first: bool) -> Tensor:
 def _flat_slice(t: Tensor, start: int, end: int, channel_first: bool) -> Tensor:
     return t[:, start:end] if channel_first else t[start:end]
 
-def _clean_to_flow(embed: Tensor, clean: Tensor, times: Tensor, eps: float) -> Tensor:
-    padded_times = times if times.ndim == embed.ndim else append_dims(times, embed.ndim - times.ndim)
-    return (embed - clean.reshape_as(embed)) / (1. - padded_times).clamp_min(eps)
-
 def _flat_span_array(batch_indices, offsets, lengths, seq_len: int) -> array.array:
     spans = [
         (b * seq_len + off, min(off + ln, seq_len) - off)
@@ -2829,12 +2831,11 @@ class TextPlan:
 
 class GroupOutput(NamedTuple):
     packed: Tensor # (total_group_tokens, dim), with axial pos emb fused (noisy stream when block_causal)
-    projected_clean: Tensor | None # pre-pos-emb noised tokens (for model_output_clean / return_embed)
     noise: Tensor | None
     noised: Tensor | None
     flow: Tensor | None
     times: Tensor | None # (G,) per-record times
-    flat_times: Tensor | None # (1, S) or (S, 1) for 'flat' mode
+    t_scale: Tensor | None # broadcastable time scale for latent-space ops
     clean_packed: Tensor | None = None # (total_group_tokens, dim) clean/context stream projections when block_causal
     dual: DualTokenMeta | None = None # per-token Self-Flow dual-timestep metadata
 
@@ -2921,7 +2922,6 @@ class GroupPlan:
         device,
         *,
         return_loss: bool,
-        need_clean_ref: bool,
         validate: bool = False,
         block_causal: bool = False,
         context_times: Tensor | None = None,
@@ -2930,12 +2930,12 @@ class GroupPlan:
 
         mod = model.get_modality_info(self.modality_type)
         tensors = [mod_tensors[i] for i in self.mod_indices] if exists(self.mod_indices) else mod_tensors
-        need_times = (return_loss and (not block_causal or self.has_noisy)) or need_clean_ref
+        need_times = return_loss and (not block_causal or self.has_noisy)
         times_sel = self.noisy_time_sel if (block_causal and exists(self.noisy_time_sel)) else None
         times_vec = self.gather_times(times_aligned, times_sel) if need_times else None
         ctx_times_vec = self.gather_times(context_times) if (block_causal and exists(context_times)) else None
         cf = self.channel_first
-        enc_shapes = flat_times = rec_lens = r_idx = None
+        enc_shapes = t_scale = rec_lens = r_idx = None
         has_noisy_subset = block_causal and self.has_noisy and exists(self.noisy_local_indices)
 
         # 1. batch / encode latent tensors
@@ -3001,9 +3001,8 @@ class GroupPlan:
 
             if need_times:
                 u_len, r_idx = (self.noisy_flat_uniform_len, self.noisy_flat_repeat_idx) if has_noisy_subset else (self.flat_uniform_len, self.flat_repeat_idx)
-                flat_times = expand_flat_times(times_vec, u_len, r_idx)
+                t_scale = expand_flat_times(times_vec, u_len, r_idx)
 
-            t_scale = flat_times
             ctx_scale = expand_flat_times(ctx_times_vec, self.flat_uniform_len, self.flat_repeat_idx) if exists(ctx_times_vec) else None
 
         # 2. noise, flow target & projection
@@ -3034,7 +3033,7 @@ class GroupPlan:
 
             if not self.has_noisy:
                 empty = clean_packed.new_empty((0, model.dim))
-                return GroupOutput(empty, None, None, None, None, None, None, clean_packed), proj_axial, enc_shapes
+                return GroupOutput(empty, None, None, None, None, None, clean_packed), proj_axial, enc_shapes
 
             if not has_noisy_subset:
                 noisy_latent = latent
@@ -3047,7 +3046,7 @@ class GroupPlan:
             nm = apply_noise(noisy_latent)
             packed = _fast_latent_to_model(mod.latent_to_model, nm.noised, cf, is_flat = is_flat).reshape(-1, model.dim)
             dual = reconcile_projected_dual(nm, packed.shape[0], is_dual_active)
-            out = GroupOutput(packed, packed if need_clean_ref else None, nm.noise, nm.noised, nm.flow, nm.times, nm.t_scale if is_flat else flat_times, clean_packed, dual)
+            out = GroupOutput(packed, nm.noise, nm.noised, nm.flow, nm.times, nm.t_scale, clean_packed, dual)
             return out, proj_axial, enc_shapes
 
         nm = apply_noise(latent) if return_loss else None
@@ -3059,9 +3058,9 @@ class GroupPlan:
         packed = projected.reshape(-1, model.dim)
         if exists(nm):
             dual = reconcile_projected_dual(nm, packed.shape[0], is_dual_active)
-            out = GroupOutput(packed, packed if need_clean_ref else None, nm.noise, nm.noised, nm.flow, nm.times, nm.t_scale if is_flat else flat_times, None, dual)
+            out = GroupOutput(packed, nm.noise, nm.noised, nm.flow, nm.times, nm.t_scale, None, dual)
         else:
-            out = GroupOutput(packed, packed if need_clean_ref else None, None, noised, None, times_vec, flat_times)
+            out = GroupOutput(packed, None, noised, None, times_vec, t_scale)
         return out, proj_axial, enc_shapes
 
     def apply_pos_emb(self, g_out: GroupOutput, factorized: list[Tensor]) -> GroupOutput:
@@ -3170,44 +3169,35 @@ class GroupPlan:
             n_part = n_recs if all_part else len(part_locals)
             g_embed = g_embed.reshape(n_part, *self.proj_shape, dim)
 
-            dual_t = g_out.dual.times if exists(g_out.dual) else None
+            fields = (g_out.flow, g_out.noise, g_out.noised, g_out.t_scale)
             if all_part or block_causal:
-                target_flow, g_times, g_noise, g_noised, g_clean = g_out.flow, g_out.times, g_out.noise, g_out.noised, g_out.projected_clean
-                g_tok_t = dual_t.reshape(n_part, *self.proj_shape) if (exists(dual_t) and dual_t.numel() == n_part * math.prod(self.proj_shape)) else None
+                target_flow, noise, noised, t_scale = fields
             else:
                 idx = tensor(part_locals, device = device, dtype = torch.long)
-                target_flow = g_out.flow.index_select(0, idx)
-                g_times = g_out.times.index_select(0, idx)
-                g_noise = g_out.noise.index_select(0, idx) if exists(g_out.noise) else None
-                g_noised = g_out.noised.index_select(0, idx) if exists(g_out.noised) else None
-                g_clean = g_out.projected_clean.reshape(n_recs, -1, dim).index_select(0, idx) if exists(g_out.projected_clean) else None
-                g_tok_t = dual_t.reshape(n_recs, *self.proj_shape).index_select(0, idx) if (exists(dual_t) and dual_t.numel() == n_recs * math.prod(self.proj_shape)) else None
+                target_flow, noise, noised, t_scale = (
+                    t.index_select(0, idx) if exists(t) else None for t in fields
+                )
 
-            if model.model_output_clean:
-                t_for_clean = g_tok_t.unsqueeze(-1) if exists(g_tok_t) else g_times
-                g_embed = _clean_to_flow(g_embed, g_clean, t_for_clean, model.eps)
-
-            pred_flow = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = False)
+            pred = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = False)
             tok_count = target_flow.numel() // (n_part * target_flow.shape[1 if cf else -1])
             lengths = (tok_count,) * n_part
         else:
             g_embed = g_embed.reshape(-1, dim)
 
+            fields = (g_out.flow, g_out.noised, g_out.t_scale) if model.model_output_clean else (g_out.flow, None, None)
             if all_part or block_causal:
-                target_flow = g_out.flow
-                g_clean, g_ft = g_out.projected_clean, (g_out.flat_times.reshape(-1) if exists(g_out.flat_times) else None)
+                target_flow, noised, t_scale = fields
             else:
-                target_flow = cat([_flat_slice(g_out.flow, *self.record_offsets[li], cf) for li in part_locals], dim = 1 if cf else 0)
-                if model.model_output_clean:
-                    g_clean = cat([g_out.projected_clean[self.record_offsets[li][0]:self.record_offsets[li][1]] for li in part_locals], dim = 0)
-                    ft_full = g_out.flat_times.reshape(-1)
-                    g_ft = cat([ft_full[self.record_offsets[li][0]:self.record_offsets[li][1]] for li in part_locals], dim = 0)
+                flat_dim = 1 if cf else 0
+                target_flow, noised, t_scale = (
+                    cat([_flat_slice(t, *self.record_offsets[li], cf) for li in part_locals], dim = flat_dim) if exists(t) else None
+                    for t in fields
+                )
 
-            if model.model_output_clean:
-                g_embed = _clean_to_flow(g_embed, g_clean, g_ft, model.eps)
-
-            pred_flow = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = True)
+            pred = _fast_model_to_latent(mod.model_to_latent, g_embed, cf, is_flat = True)
             lengths = [self.record_proj_lengths[li] for li in locals_iter]
+
+        pred_flow = clean_to_flow(pred, noised, t_scale, model.eps) if model.model_output_clean else pred
 
         # flow MSE sum
 
@@ -3234,11 +3224,7 @@ class GroupPlan:
                     weight_slots[mtype][t_i] = (part_weights_dev[k] if exists(part_weights_dev) else 1.0, pf_i)
 
             if exists(recon_slots):
-                if exists(g_tok_t):
-                    t_rec = g_tok_t.unsqueeze(1) if cf else g_tok_t.unsqueeze(-1)
-                else:
-                    t_rec = append_dims(g_times, pred_flow.ndim - 1)
-                sq_err = (g_noise + pred_flow * (1. - t_rec) - g_noised) ** 2
+                sq_err = (noise + pred_flow * (1. - t_scale) - noised) ** 2
 
                 if not has_non_unit:
                     for li, r_loss in zip(locals_iter, sq_err.mean(dim = tuple(range(1, sq_err.ndim))).unbind(0)):
@@ -3668,11 +3654,6 @@ class CompiledPlan:
             )):
                 unpack_fn = lambda e, shape = p_shape, d = dim: e.reshape(*shape, d)
                 inv_fn = model_to_pred_flow(b_idx, scatter_off, p_len, unpack_fn)
-
-                if model.model_output_clean:
-                    decorator = get_model_output_to_flow_fn(g_out.projected_clean[s0:e0], g_out.times[li], model.eps, return_decorator = True)
-                    inv_fn = decorator(inv_fn)
-
                 slots[t_scan_i] = inv_fn
 
         for mtype, slots in per_type_slots.items():
@@ -4350,7 +4331,6 @@ def _compile_plan(
     )
 
     arena = _DeviceArena()
-    need_clean_ref = model.model_output_clean and (return_loss or return_embed)
     proj_axial_by_mod = [()] * total_mod_count
     proj_len_by_mod = [0] * total_mod_count
 
@@ -4390,7 +4370,7 @@ def _compile_plan(
         for gp, mod_idxs in zip(groups, full_mod_indices):
             g_out, proj_axial, enc_shapes = gp.execute(
                 scan.mod_tensors, times_aligned, model, device,
-                return_loss = return_loss, need_clean_ref = need_clean_ref,
+                return_loss = return_loss,
                 validate = True, block_causal = block_causal, context_times = context_times,
                 dual_ctx = dual_ctx
             )
@@ -4507,7 +4487,7 @@ def _compile_plan(
         group_outputs = [
             gp.execute(
                 scan.mod_tensors, times_aligned, model, device,
-                return_loss = return_loss, need_clean_ref = need_clean_ref,
+                return_loss = return_loss,
                 block_causal = block_causal, context_times = context_times,
                 dual_ctx = dual_ctx
             )[0]
@@ -4616,7 +4596,6 @@ def run_compiled_forward_prep(
 
     plan_cache = get_lru_cache(model, '_forward_plan_cache', max_size = 128)
     plan: CompiledPlan | None = plan_cache.get(plan_key)
-    need_clean_ref = model.model_output_clean and (return_loss or return_embed)
     staged_text = None
     context_times = None
 
@@ -4645,7 +4624,7 @@ def run_compiled_forward_prep(
         for gp in plan.groups:
             g_out, proj_axial, _ = gp.execute(
                 scan.mod_tensors, times_aligned, model, device,
-                return_loss = return_loss, need_clean_ref = need_clean_ref,
+                return_loss = return_loss,
                 block_causal = block_causal, context_times = context_times,
                 dual_ctx = dual_ctx
             )
