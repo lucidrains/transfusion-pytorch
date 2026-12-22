@@ -129,8 +129,13 @@ def can_use_triton_transfusion(
 ) -> bool:
     if not is_triton_transfusion_available() or not is_valid_triton_device(q.device) or not (0. <= dropout_p < 1.):
         return False
-    if not (k.device == q.device == v.device and is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype == v.dtype):
+
+    if not (k.device == q.device == v.device):
         return False
+
+    if not (is_supported_triton_dtype(q.dtype, q.device) and k.dtype == q.dtype == v.dtype):
+        return False
+
     return valid_attn_shapes(q, k, v)
 
 def dot_precision_for_dtype(dtype: torch.dtype, device: torch.device) -> str:
@@ -362,7 +367,14 @@ class TransfusionAttnPlan:
         if exists(attn_mask):
             mask = attn_mask.bool()
             if exists(key_mask):
-                mask = einx.logical_and('b ... j, b j -> b ... j', mask, key_mask.bool())
+                assert key_mask.ndim == 2, f'key_mask must be 2D (batch, k_len), got {tuple(key_mask.shape)}'
+                if mask.ndim == 2:
+                    mask = rearrange(mask, 'i j -> 1 i j')
+                assert mask.ndim in (3, 4), f'attn_mask must be 2D, 3D, or 4D, got {mask.ndim}D'
+
+                pattern = 'b j -> b 1 j' if mask.ndim == 3 else 'b j -> b 1 1 j'
+                mask = mask & rearrange(key_mask.bool(), pattern)
+
             return cls(
                 mode = MASK_DENSE,
                 dense_mask = mask.to(dtype = torch.uint8).contiguous(),
@@ -370,9 +382,10 @@ class TransfusionAttnPlan:
                 dense_causal = causal
             )
 
+        assert key_mask.ndim == 2, f'key_mask must be 2D (batch, k_len), got {tuple(key_mask.shape)}'
         return cls(
             mode = MASK_DENSE,
-            dense_mask = key_mask.to(dtype = torch.uint8).contiguous(),
+            dense_mask = key_mask.bool().to(dtype = torch.uint8).contiguous(),
             dense_is_key_only = True,
             dense_causal = causal
         )
@@ -403,6 +416,47 @@ class TransfusionAttnPlan:
             return sb, sh, k_len
 
         raise AssertionError(f'attn_mask must be 2D, 3D, or 4D, got {m.ndim}D')
+
+    def validate(self, batch: int, heads: int, q_len: int, k_len: int) -> None:
+        def check_shape(t: Tensor | None, expected: tuple[int, ...], name: str):
+            got = tuple(t.shape) if exists(t) else None
+            assert exists(t) and got == expected, f'{name} must have shape {expected}, got {got}'
+
+        def check_q_offset():
+            assert 0 <= self.q_offset and self.q_offset + q_len <= k_len, (
+                f'q_offset={self.q_offset} out of range for q_len={q_len}, k_len={k_len}'
+            )
+
+        if self.mode == MASK_ROW_END:
+            check_shape(self.row_end, (batch, q_len), 'row_end')
+
+            if exists(self.is_excluded):
+                check_shape(self.is_excluded, (batch, k_len), 'is_excluded')
+                check_q_offset()
+
+        elif self.mode == MASK_BLOCK_CAUSAL:
+            check_shape(self.row_end, (batch, q_len), 'clean_row_end')
+            check_shape(self.noisy_block_id, (batch, k_len), 'noisy_block_id')
+            check_q_offset()
+
+            if exists(self.is_excluded):
+                check_shape(self.is_excluded, (batch, k_len), 'is_excluded')
+
+        elif self.mode == MASK_CHUNK:
+            check_shape(self.tok_chunk_id, (batch, k_len), 'tok_chunk_id')
+            check_shape(self.tok_role, (batch, k_len), 'tok_role')
+
+            ca = self.chunk_attn
+            ca_ok = exists(ca) and ca.ndim == 3 and ca.shape[0] == batch and ca.shape[1] == ca.shape[2]
+            assert ca_ok, f'chunk_attn must have shape ({batch}, c, c), got {tuple(ca.shape) if exists(ca) else None}'
+
+            check_q_offset()
+
+        elif self.mode == MASK_DENSE:
+            if self.dense_is_key_only:
+                check_shape(self.dense_mask, (batch, k_len), 'key_mask')
+            else:
+                self.dense_mask_strides(batch, heads, q_len, k_len)
 
     def get_fwd_table(self, batch: int, q_len: int, k_len: int, block_m: int, block_n: int, device: torch.device) -> _BlockTable:
         key = (block_m, block_n, q_len, k_len)
@@ -509,6 +563,9 @@ def normalize_attn_bias(
     b = attn_bias
 
     if b.ndim == 2:
+        assert b.shape == (q_len, k_len), (
+            f'cannot broadcast 2D attn_bias {tuple(attn_bias.shape)} to ({q_len}, {k_len})'
+        )
         b = rearrange(b, 'i j -> 1 1 i j')
     elif b.ndim == 3:
         assert b.shape[1:] == (q_len, k_len)
@@ -519,8 +576,9 @@ def normalize_attn_bias(
         else:
             raise AssertionError(f'cannot broadcast 3D attn_bias {tuple(attn_bias.shape)} to ({batch}, {heads}, {q_len}, {k_len})')
     elif b.ndim == 4:
-        assert b.shape[0] in (1, batch) and b.shape[1] in (1, heads) and b.shape[2:] == (q_len, k_len), \
+        assert b.shape[0] in (1, batch) and b.shape[1] in (1, heads) and b.shape[2:] == (q_len, k_len), (
             f'cannot broadcast 4D attn_bias {tuple(attn_bias.shape)} to ({batch}, {heads}, {q_len}, {k_len})'
+        )
     else:
         raise AssertionError(f'attn_bias must be 2D, 3D, or 4D, got {b.ndim}D')
 
@@ -645,28 +703,76 @@ if HAS_TRITON:
         RowEnd_ptr, NoisyBlk_ptr, Excl_ptr, ChunkId_ptr, Role_ptr,
         ChunkMaskLo_ptr, ChunkMaskHi_ptr,
         b_q, b_k, b_c, offs_m, m_valid, q_offset,
-        BLOCK_M: tl.constexpr, MASK_MODE: tl.constexpr, HAS_EXCLUDED: tl.constexpr, CHUNK_BITS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        MASK_MODE: tl.constexpr,
+        HAS_EXCLUDED: tl.constexpr,
+        CHUNK_BITS: tl.constexpr,
     ):
-        q_row_end = tl.load(RowEnd_ptr + b_q + offs_m, mask = m_valid, other = 0) if ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)) else tl.zeros([BLOCK_M], dtype = tl.int32)
-        q_blk_id = tl.load(NoisyBlk_ptr + b_k + offs_m + q_offset, mask = m_valid, other = -1) if (MASK_MODE == MODE_BLOCK_CAUSAL) else tl.zeros([BLOCK_M], dtype = tl.int32)
-        q_ex = (tl.load(Excl_ptr + b_k + offs_m + q_offset, mask = m_valid, other = 0) != 0) if (HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL))) else tl.zeros([BLOCK_M], dtype = tl.int1)
-        q_cid = tl.load(ChunkId_ptr + b_k + offs_m + q_offset, mask = m_valid, other = 0) if (MASK_MODE == MODE_CHUNK) else tl.zeros([BLOCK_M], dtype = tl.int32)
-        q_role = tl.load(Role_ptr + b_k + offs_m + q_offset, mask = m_valid, other = 0) if (MASK_MODE == MODE_CHUNK) else tl.zeros([BLOCK_M], dtype = tl.int32)
+        q_kv_offs = b_k + offs_m + q_offset
+
+        if (MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL):
+            q_row_end = tl.load(RowEnd_ptr + b_q + offs_m, mask = m_valid, other = 0)
+        else:
+            q_row_end = tl.zeros([BLOCK_M], dtype = tl.int32)
+
+        if MASK_MODE == MODE_BLOCK_CAUSAL:
+            q_blk_id = tl.load(NoisyBlk_ptr + q_kv_offs, mask = m_valid, other = -1)
+        else:
+            q_blk_id = tl.zeros([BLOCK_M], dtype = tl.int32)
+
+        if HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)):
+            q_ex = tl.load(Excl_ptr + q_kv_offs, mask = m_valid, other = 0) != 0
+        else:
+            q_ex = tl.zeros([BLOCK_M], dtype = tl.int1)
+
+        if MASK_MODE == MODE_CHUNK:
+            q_cid = tl.load(ChunkId_ptr + q_kv_offs, mask = m_valid, other = 0)
+            q_role = tl.load(Role_ptr + q_kv_offs, mask = m_valid, other = 0)
+        else:
+            q_cid = tl.zeros([BLOCK_M], dtype = tl.int32)
+            q_role = tl.zeros([BLOCK_M], dtype = tl.int32)
+
         qi_s = tl.maximum(q_cid, 0).to(tl.int64)
-        q_mask_lo = tl.load(ChunkMaskLo_ptr + b_c + qi_s, mask = m_valid, other = 0) if ((MASK_MODE == MODE_CHUNK) and (CHUNK_BITS >= 64)) else tl.zeros([BLOCK_M], dtype = tl.int64)
-        q_mask_hi = tl.load(ChunkMaskHi_ptr + b_c + qi_s, mask = m_valid, other = 0) if ((MASK_MODE == MODE_CHUNK) and (CHUNK_BITS == 128)) else tl.zeros([BLOCK_M], dtype = tl.int64)
+
+        if (MASK_MODE == MODE_CHUNK) and (CHUNK_BITS >= 64):
+            q_mask_lo = tl.load(ChunkMaskLo_ptr + b_c + qi_s, mask = m_valid, other = 0)
+        else:
+            q_mask_lo = tl.zeros([BLOCK_M], dtype = tl.int64)
+
+        if (MASK_MODE == MODE_CHUNK) and (CHUNK_BITS == 128):
+            q_mask_hi = tl.load(ChunkMaskHi_ptr + b_c + qi_s, mask = m_valid, other = 0)
+        else:
+            q_mask_hi = tl.zeros([BLOCK_M], dtype = tl.int64)
+
         return q_row_end, q_blk_id, q_ex, q_cid, q_role, q_mask_lo, q_mask_hi
 
     @triton.jit
     def _load_k_struct_meta(
         NoisyBlk_ptr, Excl_ptr, ChunkId_ptr, Role_ptr,
         b_k, offs_n, n_valid,
-        BLOCK_N: tl.constexpr, MASK_MODE: tl.constexpr, HAS_EXCLUDED: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        MASK_MODE: tl.constexpr,
+        HAS_EXCLUDED: tl.constexpr,
     ):
-        k_blk_id = tl.load(NoisyBlk_ptr + b_k + offs_n, mask = n_valid, other = -1) if (MASK_MODE == MODE_BLOCK_CAUSAL) else tl.zeros([BLOCK_N], dtype = tl.int32)
-        k_ex = (tl.load(Excl_ptr + b_k + offs_n, mask = n_valid, other = 0) != 0) if (HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL))) else tl.zeros([BLOCK_N], dtype = tl.int1)
-        k_cid = tl.load(ChunkId_ptr + b_k + offs_n, mask = n_valid, other = 0) if (MASK_MODE == MODE_CHUNK) else tl.zeros([BLOCK_N], dtype = tl.int32)
-        k_role = tl.load(Role_ptr + b_k + offs_n, mask = n_valid, other = 0) if (MASK_MODE == MODE_CHUNK) else tl.zeros([BLOCK_N], dtype = tl.int32)
+        k_offs = b_k + offs_n
+
+        if MASK_MODE == MODE_BLOCK_CAUSAL:
+            k_blk_id = tl.load(NoisyBlk_ptr + k_offs, mask = n_valid, other = -1)
+        else:
+            k_blk_id = tl.zeros([BLOCK_N], dtype = tl.int32)
+
+        if HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)):
+            k_ex = tl.load(Excl_ptr + k_offs, mask = n_valid, other = 0) != 0
+        else:
+            k_ex = tl.zeros([BLOCK_N], dtype = tl.int1)
+
+        if MASK_MODE == MODE_CHUNK:
+            k_cid = tl.load(ChunkId_ptr + k_offs, mask = n_valid, other = 0)
+            k_role = tl.load(Role_ptr + k_offs, mask = n_valid, other = 0)
+        else:
+            k_cid = tl.zeros([BLOCK_N], dtype = tl.int32)
+            k_role = tl.zeros([BLOCK_N], dtype = tl.int32)
+
         return k_blk_id, k_ex, k_cid, k_role
 
     @triton.jit
@@ -709,8 +815,10 @@ if HAS_TRITON:
             cross = ((stat_mask_lo.to(tl.uint64, bitcast = True) >> other_cid.to(tl.uint64)) & 1) != 0
         elif CHUNK_BITS == 128:
             other_cid = qi_safe if K_STATIONARY else kj_safe
-            lo_hit = ((stat_mask_lo.to(tl.uint64, bitcast = True) >> other_cid.to(tl.uint64)) & 1) != 0
-            hi_hit = ((stat_mask_hi.to(tl.uint64, bitcast = True) >> tl.maximum(other_cid - 64, 0).to(tl.uint64)) & 1) != 0
+            lo_shift = tl.minimum(other_cid, 63).to(tl.uint64)
+            hi_shift = tl.maximum(other_cid - 64, 0).to(tl.uint64)
+            lo_hit = ((stat_mask_lo.to(tl.uint64, bitcast = True) >> lo_shift) & 1) != 0
+            hi_hit = ((stat_mask_hi.to(tl.uint64, bitcast = True) >> hi_shift) & 1) != 0
             cross = tl.where(other_cid < 64, lo_hit, hi_hit)
         else:
             ca_off = batch_idx.to(tl.int64) * (chunk_stride * chunk_stride) + qi_safe.to(tl.int64) * chunk_stride + kj_safe.to(tl.int64)
@@ -783,11 +891,14 @@ if HAS_TRITON:
             bias_sb, bias_sh, bias_sq,
             HAS_BIAS, HAS_SOFTCLAMP, False, USE_PTX_TANH
         )
-        if IS_MASKED:
-            new_max = tl.maximum(run_max, tl.max(tl.where(valid, qk_log2, -float('inf')), axis = 1))
+        if IS_MASKED or HAS_BIAS:
+            scores = tl.where(valid, qk_log2, -float('inf')) if IS_MASKED else qk_log2
+            new_max = tl.maximum(run_max, tl.max(scores, axis = 1))
             safe_new = tl.where(new_max == -float('inf'), 0.0, new_max)
             alpha = tl.where((run_max == -float('inf')) | (new_max == run_max), 1.0, tl.exp2(run_max - safe_new))
-            p = tl.where(valid, tl.exp2(qk_log2 - safe_new[:, None]), 0.0)
+            p = tl.exp2(qk_log2 - safe_new[:, None])
+            if IS_MASKED:
+                p = tl.where(valid, p, 0.0)
         else:
             new_max = tl.maximum(run_max, tl.max(qk_log2, axis = 1))
             alpha = tl.exp2(run_max - new_max)
@@ -951,20 +1062,37 @@ if HAS_TRITON:
             BLOCK_M, MASK_MODE, HAS_EXCLUDED, CHUNK_BITS
         )
 
-        r_max = tl.max(q_row_end, axis = 0) if ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)) else 0
-        r_min = tl.min(tl.where(m_valid, q_row_end, 2147483647), axis = 0) if ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)) else 0
-        q_has_ex = (tl.max(q_ex.to(tl.int32), axis = 0) != 0) if (HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL))) else False
-        qb_max = tl.max(tl.where(m_valid, q_blk_id, -2147483648), axis = 0) if (MASK_MODE == MODE_BLOCK_CAUSAL) else 0
-        qb_min = tl.min(tl.where(m_valid, q_blk_id, 2147483647), axis = 0) if (MASK_MODE == MODE_BLOCK_CAUSAL) else 0
+        if (MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL):
+            r_max = tl.max(q_row_end, axis = 0)
+            r_min = tl.min(tl.where(m_valid, q_row_end, 2147483647), axis = 0)
+        else:
+            r_max = 0
+            r_min = 0
+
+        if HAS_EXCLUDED and ((MASK_MODE == MODE_ROW_END) or (MASK_MODE == MODE_BLOCK_CAUSAL)):
+            q_has_ex = tl.max(q_ex.to(tl.int32), axis = 0) != 0
+        else:
+            q_has_ex = False
+
+        if MASK_MODE == MODE_BLOCK_CAUSAL:
+            qb_max = tl.max(tl.where(m_valid, q_blk_id, -2147483648), axis = 0)
+            qb_min = tl.min(tl.where(m_valid, q_blk_id, 2147483647), axis = 0)
+        else:
+            qb_max = 0
+            qb_min = 0
 
         if MASK_MODE == MODE_CHUNK:
             qc_min = tl.min(tl.where(m_valid, q_cid, 2147483647), axis = 0)
             qc_max = tl.max(tl.where(m_valid, q_cid, -2147483648), axis = 0)
             qr_min = tl.min(tl.where(m_valid, q_role, 2147483647), axis = 0)
             qr_max = tl.max(tl.where(m_valid, q_role, -2147483648), axis = 0)
-            q_uniform, q_c0, q_r0 = (qc_min == qc_max) & (qr_min == qr_max), qc_min, qr_min
+            q_uniform = (qc_min == qc_max) & (qr_min == qr_max)
+            q_c0 = qc_min
+            q_r0 = qr_min
         else:
-            q_uniform, q_c0, q_r0 = False, 0, 0
+            q_uniform = False
+            q_c0 = 0
+            q_r0 = 0
 
         row_base = (b.to(tl.int64) * num_m + q_blk) * num_n
         full_cnt = 0
@@ -1008,9 +1136,12 @@ if HAS_TRITON:
                 no_pad_self = (qb_min > BC_PAD_C) | no_self_overlap
                 no_ex_self = (not q_has_ex) | no_self_overlap
 
+                same_noisy_blk = (qb_min >= 0) & (qb_min == qb_max) & (kb_min == qb_min) & (kb_max == qb_min)
+                all_allowed = (k_end <= r_min) | same_noisy_blk
+
                 if (k_start >= r_max) & no_noisy_match & no_pad_self & no_ex_self:
                     state = TILE_EMPTY_C
-                elif tile_full_in & (not q_has_ex) & (not k_has_ex) & (qb_min > BC_PAD_C) & ((k_end <= r_min) | ((qb_min >= 0) & (qb_min == qb_max) & (kb_min == qb_min) & (kb_max == qb_min))):
+                elif tile_full_in & (not q_has_ex) & (not k_has_ex) & (qb_min > BC_PAD_C) & all_allowed:
                     state = TILE_FULL_C
                 else:
                     need_exact = True
@@ -1532,12 +1663,27 @@ if HAS_TRITON:
             k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
             v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
 
-            b_q, b_k, b_c = b.to(tl.int64) * N_q, b.to(tl.int64) * N_k, b.to(tl.int64) * chunk_stride
+            b_q = b.to(tl.int64) * N_q
+            b_k = b.to(tl.int64) * N_k
+            b_c = b.to(tl.int64) * chunk_stride
+
             if m_part > 0:
-                k_blk_id, k_ex, k_cid, k_role = _load_k_struct_meta(NoisyBlk_ptr, Excl_ptr, ChunkId_ptr, Role_ptr, b_k, offs_n, n_valid, BLOCK_N, MASK_MODE, HAS_EXCLUDED)
+                k_blk_id, k_ex, k_cid, k_role = _load_k_struct_meta(
+                    NoisyBlk_ptr, Excl_ptr, ChunkId_ptr, Role_ptr,
+                    b_k, offs_n, n_valid,
+                    BLOCK_N, MASK_MODE, HAS_EXCLUDED
+                )
                 kj_s = tl.maximum(k_cid, 0).to(tl.int64)
-                k_mask_t_lo = tl.load(ChunkMaskTLo_ptr + b_c + kj_s, mask = n_valid, other = 0) if ((MASK_MODE == MODE_CHUNK) and (CHUNK_BITS >= 64)) else tl.zeros([BLOCK_N], dtype = tl.int64)
-                k_mask_t_hi = tl.load(ChunkMaskTHi_ptr + b_c + kj_s, mask = n_valid, other = 0) if ((MASK_MODE == MODE_CHUNK) and (CHUNK_BITS == 128)) else tl.zeros([BLOCK_N], dtype = tl.int64)
+
+                if (MASK_MODE == MODE_CHUNK) and (CHUNK_BITS >= 64):
+                    k_mask_t_lo = tl.load(ChunkMaskTLo_ptr + b_c + kj_s, mask = n_valid, other = 0)
+                else:
+                    k_mask_t_lo = tl.zeros([BLOCK_N], dtype = tl.int64)
+
+                if (MASK_MODE == MODE_CHUNK) and (CHUNK_BITS == 128):
+                    k_mask_t_hi = tl.load(ChunkMaskTHi_ptr + b_c + kj_s, mask = n_valid, other = 0)
+                else:
+                    k_mask_t_hi = tl.zeros([BLOCK_N], dtype = tl.int64)
             else:
                 k_blk_id = tl.zeros([BLOCK_N], dtype = tl.int32)
                 k_ex = tl.zeros([BLOCK_N], dtype = tl.int1)
@@ -1749,6 +1895,8 @@ def launch_transfusion_forward(
     _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
     device = q.device
 
+    plan.validate(batch, heads, q_len, k_len)
+
     dim_qk_pad, dim_v_pad = next_pow2_ge16(dim_qk), next_pow2_ge16(dim_v)
     block_m, block_n, num_warps, num_stages = select_fwd_tiles(dim_qk_pad, dim_v_pad, q.dtype, q_len, k_len)
 
@@ -1784,7 +1932,11 @@ class TritonTransfusionAttention(torch.autograd.Function):
         ctx.rng_seed = rng_seed
         ctx.return_lse = return_lse
 
-        return (out, lse) if return_lse else out
+        if return_lse:
+            ctx.mark_non_differentiable(lse)
+            return out, lse
+
+        return out
 
     @staticmethod
     def backward(ctx, *grad_outputs):

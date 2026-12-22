@@ -101,10 +101,14 @@ from .triton_transfusion_attention import (
     HAS_TRITON,
     TransfusionAttnPlan,
     triton_transfusion_attention,
-    can_use_triton_transfusion
+    can_use_triton_transfusion,
+    is_triton_transfusion_available,
+    is_valid_triton_device,
+    is_supported_triton_dtype
 )
 
 from .mps_transfusion_attention import (
+    DTYPE_TO_MSL as MPS_DTYPE_TO_MSL,
     mps_transfusion_attention,
     can_use_mps_transfusion,
     is_mps_transfusion_available
@@ -2100,7 +2104,7 @@ class Attention(Module):
         # whether to use triton/mps transfusion attention, flex attention, fused sdpa, or softcapped attention
 
         dropout_p = self.dropout.p if self.training else 0.
-        should_use_triton_attn = self.use_triton_attn and input_is_cuda and can_use_triton_transfusion(q, k, v, dropout_p = dropout_p)
+        should_use_triton_attn = self.use_triton_attn and is_valid_triton_device(device) and can_use_triton_transfusion(q, k, v, dropout_p = dropout_p)
         should_use_mps_attn = self.use_mps_attn and input_is_mps and can_use_mps_transfusion(q, k, v, dropout_p = dropout_p)
 
         if should_use_triton_attn or should_use_mps_attn:
@@ -2262,7 +2266,30 @@ class Transformer(Module):
         self.norm = ModuleList([RMSNorm(dim) for _ in range(num_experts)])
 
     def uses_custom_attn_plan(self, t: Tensor) -> bool:
-        return (t.is_cuda and self.use_triton_attn) or (t.device.type == 'mps' and self.use_mps_attn and not (self.training and self._has_attn_dropout))
+        if not (1 <= self.dim_head <= 256):
+            return False
+
+        device = t.device
+        dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else t.dtype
+        dropouts = [layer[1].fn.dropout.p for layer in self.layers] if self.training else ()
+
+        use_triton = (
+            self.use_triton_attn
+            and is_triton_transfusion_available()
+            and is_valid_triton_device(device)
+            and is_supported_triton_dtype(dtype, device)
+            and all(p < 1. for p in dropouts)
+        )
+        if use_triton:
+            return True
+
+        return (
+            self.use_mps_attn
+            and device.type == 'mps'
+            and is_mps_transfusion_available()
+            and dtype in MPS_DTYPE_TO_MSL
+            and all(p == 0. for p in dropouts)
+        )
 
     @property
     def attn_backend(self) -> AttnBackend:
@@ -5594,7 +5621,10 @@ class Transfusion(Module):
             is_active = dual_ctx.is_active(modality_id)
             align_mask = torch.full(noised_tokens.shape[:2], is_active, device = device, dtype = torch.bool)
             if exists(masked_align_flat) and masked_align_flat.shape != noised_tokens.shape[:2]:
-                masked_align_flat = None if is_active else torch.zeros(noised_tokens.shape[:2], device = device, dtype = torch.bool)
+                if is_active:
+                    masked_align_flat = masked_align_flat.any(dim = -1, keepdim = True).expand_as(align_mask)
+                else:
+                    masked_align_flat = torch.zeros(noised_tokens.shape[:2], device = device, dtype = torch.bool)
             record_dual_masks(dual_ctx, align_mask, masked_align_flat)
 
         transformer_times = token_times_flat if (exists(token_times_flat) and token_times_flat.shape == noised_tokens.shape[:2]) else times
@@ -5664,16 +5694,27 @@ class Transfusion(Module):
         if self.has_recon_loss:
             assert encode_modality
 
-            recon = noise + pred_flow * (1. - padded_times)
+            recon = noised_latent + pred_flow * (1. - padded_times)
 
             if exists(mod.decoder):
-                with torch.no_grad():
-                    mod.decoder.eval()
-                    recon = mod.decoder(recon)
+                if exists(mod.normalizer):
+                    recon = apply_latent_normalizer(
+                        mod.normalizer,
+                        recon,
+                        mod.channel_first_latent,
+                        batched = True,
+                        denormalize = True
+                    )
+
+                mod.decoder.eval()
+                recon = mod.decoder(recon)
+                recon_target = orig_modalities
+            else:
+                recon_target = tokens
 
             recon_loss = F.mse_loss(
                 recon,
-                orig_modalities
+                recon_target
             )
 
         # total loss
@@ -6923,8 +6964,14 @@ class SelfMaskedRepTraining(Module):
 
     def _sync_teacher_normalizers(self):
         for s_norm, t_norm in zip(self.student.modality_normalizers, self.teacher.ema_model.modality_normalizers):
-            if exists(s_norm) and exists(t_norm):
-                for s_buf, t_buf in zip(s_norm.buffers(), t_norm.buffers()):
+            if not (exists(s_norm) and exists(t_norm)):
+                continue
+
+            for name, s_buf in s_norm.named_buffers():
+                t_buf = getattr(t_norm, name)
+                if t_buf.shape != s_buf.shape:
+                    setattr(t_norm, name, s_buf.detach().clone().to(device = t_buf.device, dtype = t_buf.dtype))
+                else:
                     t_buf.copy_(s_buf)
 
     def forward(
@@ -6958,6 +7005,11 @@ class SelfMaskedRepTraining(Module):
         if not self.has_ssl_loss:
             return student_loss, (student_loss, self.zero)
 
+        align_mask = dual_ctx.select_align_mask(self.align_masked_only) if exists(dual_ctx) else None
+
+        if exists(dual_ctx) and not (exists(align_mask) and align_mask.any()):
+            return student_loss, (student_loss, self.zero)
+
         # extract student representation at layer l
 
         student_rep = student_hiddens[self.student_layer]
@@ -6989,12 +7041,8 @@ class SelfMaskedRepTraining(Module):
 
         student_pred = self.student_predict_head(student_rep)
 
-        align_mask = dual_ctx.select_align_mask(self.align_masked_only) if exists(dual_ctx) else None
-
-        if exists(align_mask) and align_mask.any():
+        if exists(align_mask):
             self_flow_loss = self.loss_fn(student_pred[align_mask], teacher_rep[align_mask])
-        elif exists(self.active_modality_ids):
-            self_flow_loss = self.zero
         else:
             self_flow_loss = self.loss_fn(student_pred, teacher_rep)
 

@@ -1,3 +1,4 @@
+import math
 import time
 
 import pytest
@@ -1182,3 +1183,90 @@ def test_static_vs_dynamic_compile_and_mixed_dtype_noise():
 
         assert torch.isfinite(loss)
         loss.backward()
+
+
+def test_recon_loss_zero_at_exact_flow_and_self_flow_flat_parity():
+    from copy import deepcopy
+    from unittest import mock
+
+    from transfusion_pytorch import Modality, SelfMaskedRepTraining
+    from transfusion_pytorch.modality_processing import get_recon_loss
+
+    # 1. one-step clean reconstruction loss must vanish at exact ground-truth velocity (v = x - noise)
+    for channel_first in (False, True):
+        shape = (8, 3, 4) if channel_first else (3, 4, 8)
+        clean = randn(*shape)
+        noise = randn(*shape)
+        t = tensor(0.25)
+        noised = noise * (1. - t) + clean * t
+        true_flow = clean - noise
+
+        for w in (None, 0.5, torch.rand(12)):
+            loss = get_recon_loss(noised, t, clean, w, channel_first = channel_first)(true_flow)
+            assert loss.item() < 1e-6, f'expected 0 recon loss at exact flow, got {loss.item()}'
+
+    # 2. forward_modality recon loss with encoder + normalizer + decoder propagates gradients to transformer
+    m_dec = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(x = Modality(dim_latent = 8, default_shape = (4,), encoder = nn.Linear(8, 8), decoder = nn.Linear(8, 8), normalize_latent = True)),
+        reconstruction_loss_weight = 1.0,
+        flow_loss_weight = 0.0,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+    _, (_, _, recon_loss) = m_dec(randn(2, 4, 8), modality_type = 'x', return_breakdown = True)
+    assert recon_loss.requires_grad
+    recon_loss.backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in m_dec.transformer.parameters())
+
+    # 3. Dual-Timestep Self-Flow + flat heterogeneous shapes + reconstruction_loss_weight matches naive exactly
+    def const_t2(shape, device):
+        return torch.full(shape, 0.85, device = device)
+
+    def det_rand(*args, **kw):
+        shape = args[0] if isinstance(args[0], (tuple, list)) else args
+        dev = kw.get('device', None)
+        return torch.linspace(0., 1., math.prod(shape), device = dev).reshape(shape)
+
+    m_flat = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        modality_time_dist = const_t2,
+        reconstruction_loss_weight = 0.2,
+        modality_processing = 'flat',
+        block_causal = True,
+        prob_uncond = 0.,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    ).eval()
+    sf_flat = SelfMaskedRepTraining(m_flat)
+
+    m_naive = deepcopy(m_flat)
+    m_naive.modality_processing = 'naive'
+    sf_naive = SelfMaskedRepTraining(m_naive)
+    sf_naive.load_state_dict(sf_flat.state_dict())
+
+    batch = [
+        [randint(0, 12, (4,)), (0, randn(2, 2, 8))],
+        [randint(0, 12, (3,)), (0, randn(3, 2, 8))],
+    ]
+    times = tensor([[0.3], [0.7]])
+
+    with mock.patch('torch.randn_like', side_effect = torch.zeros_like), mock.patch('torch.rand', side_effect = det_rand):
+        l_flat, _ = sf_flat(batch, times = times)
+        l_naive, _ = sf_naive(batch, times = times)
+
+    assert torch.allclose(l_flat, l_naive, atol = 1e-5)
+
+    # 4. all registered strategies accept uniform block_causal / context_times / dual_ctx kwargs
+    m_bc = build_model()
+    for name in PROCESSING_STRATEGIES:
+        out = get_processing_strategy(name)(
+            make_batch(num_images = 1),
+            tensor([[0.5], [0.5]]),
+            m_bc,
+            need_axial_pos_emb = False,
+            return_loss = True,
+            return_embed = False,
+            block_causal = True
+        )
+        assert out.noisy_tokens is not None

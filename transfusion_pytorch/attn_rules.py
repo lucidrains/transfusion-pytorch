@@ -271,7 +271,10 @@ def build_modality_attn_rules(
     default_rules = build_default_modality_rules(mod_kinds)
     all_ids = set(range(num_mods))
 
-    cross_levels, self_rules, key_attendable = [], [], []
+    cross_levels = []
+    self_rules = []
+    key_attendable = []
+
     q_mask = torch.zeros((num_mods, num_mods), dtype = torch.bool)
     k_mask = torch.zeros((num_mods, num_mods), dtype = torch.bool)
 
@@ -279,29 +282,41 @@ def build_modality_attn_rules(
         if not exists(cfg):
             cross_levels.append(ATTN_CAUSAL)
             self_rules.append(ATTN_CAUSAL)
-            q_mask[i] = k_mask[i] = True
+            q_mask[i] = True
+            k_mask[i] = True
             key_attendable.append(True)
             continue
 
         cross_levels.append(parse_cross_attn(cfg.cross_attn))
-        self_rules.append(parse_attn_rule(cfg.self_attn) if exists(cfg.self_attn) else int(default_rules[i, i].item()))
+
+        self_rule = (
+            parse_attn_rule(cfg.self_attn)
+            if exists(cfg.self_attn)
+            else int(default_rules[i, i].item())
+        )
+        self_rules.append(self_rule)
 
         q_set = select_modality_ids(cfg.attend_to, all_ids, key_to_id, 'attend_to')
         if exists(cfg.ignore):
             q_set -= resolve_key_ids(cfg.ignore, key_to_id, 'ignore')
+
         if q_set:
             q_mask[i, list(q_set)] = True
 
         att_by = cfg.attended_by if exists(cfg.attended_by) else ('none' if kind == 'learned' else 'all')
         k_set = select_modality_ids(att_by, all_ids, key_to_id, 'attended_by')
+
         if k_set:
             k_mask[i, list(k_set)] = True
+
         key_attendable.append(bool(k_set))
 
     diag = torch.eye(num_mods, dtype = torch.bool)
     cross_col = rearrange(tensor(cross_levels, dtype = torch.long), 'q -> q 1')
     self_col = rearrange(tensor(self_rules, dtype = torch.long), 'q -> q 1')
-    rules = torch.where(diag, self_col, torch.where(q_mask & k_mask.T, cross_col, ATTN_NONE))
+
+    cross_rules = torch.where(q_mask & k_mask.T, cross_col, ATTN_NONE)
+    rules = torch.where(diag, self_col, cross_rules)
 
     if exists(attn_rules):
         rules = apply_attn_rules_override(rules, attn_rules, key_to_id, default_rules)
@@ -446,13 +461,23 @@ def build_sample_chunk_attn(
     if any(exists(m.spec) and not m.spec.is_empty() for m in chunk_metas):
         user_tags = [chunk_metas[i].tag for i in user_to_internal]
         cross_full = tensor([
-            (parse_cross_attn(m.spec.cross_attn) if exists(m.spec) and exists(m.spec.cross_attn) else cross_levels[m.attn_mod_id]) == ATTN_FULL
+            (
+                parse_cross_attn(m.spec.cross_attn)
+                if exists(m.spec) and exists(m.spec.cross_attn)
+                else cross_levels[m.attn_mod_id]
+            ) == ATTN_FULL
             for m in chunk_metas
         ], dtype = torch.bool)
-        learned_hidden = tensor([m.kind == 'learned' and not (exists(m.spec) and exists(m.spec.attended_by)) for m in chunk_metas], dtype = torch.bool)
+
+        learned_hidden = tensor([
+            m.kind == 'learned' and not (exists(m.spec) and exists(m.spec.attended_by))
+            for m in chunk_metas
+        ], dtype = torch.bool)
+
         col_forbidden = torch.zeros(n, dtype = torch.bool)
 
-        mod_in = lambda ids: tensor([m.attn_mod_id in ids for m in chunk_metas], dtype = torch.bool)
+        def mod_in(ids: set[int]) -> Tensor:
+            return tensor([m.attn_mod_id in ids for m in chunk_metas], dtype = torch.bool)
 
         for i, meta in enumerate(chunk_metas):
             if not exists(meta.spec) or not exists(meta.spec.attended_by):
@@ -610,9 +635,16 @@ def prepare_chunk_batch(
 ) -> tuple[ChunkBatchPlan, list[list[Any]]]:
     user_masks = normalize_chunk_attn_masks(chunk_attn_mask, len(modalities))
 
-    metas_all, attns_all, c_modalities, c_cids_all, p_chunks_all, c_learned_all = ([] for _ in range(6))
+    metas_all = []
+    attns_all = []
+    c_modalities = []
+    c_cids_all = []
+    p_chunks_all = []
+    c_learned_all = []
+
     has_any_c = add_sos_eos or add_sos_only
-    has_c_learned = has_p_learned = False
+    has_c_learned = False
+    has_p_learned = False
 
     attn_cache: dict[tuple, tuple[Tensor, dict[int, bool]]] = {}
 
@@ -765,6 +797,9 @@ def scatter_c_learned_and_adjust_rotary(
 
     return tokens, rot_cpu.to(device), rot_cpu[:, :clean_seq_len]
 
+def _same_span_layout(a, b) -> bool:
+    return len(a) == len(b) and all(x[0] == y[0] and x[2:] == y[2:] for x, y in zip(a, b))
+
 def is_uniform_chunk_layout(chunk_plan: ChunkBatchPlan, c_user_spans, sample_total_lens, c_rot_cpu, noisy_len: int, z_blocks) -> bool:
     batch = len(chunk_plan.chunk_metas)
     if batch <= 1 or chunk_plan.has_c_learned:
@@ -776,7 +811,7 @@ def is_uniform_chunk_layout(chunk_plan: ChunkBatchPlan, c_user_spans, sample_tot
     return (
         all(chunk_plan.chunk_attns[b] is chunk_plan.chunk_attns[0] for b in range(1, batch))
         and all(chunk_plan.c_user_chunk_ids[b] == chunk_plan.c_user_chunk_ids[0] for b in range(1, batch))
-        and all(c_user_spans[b] == c_user_spans[0] for b in range(1, batch))
+        and all(_same_span_layout(c_user_spans[b], c_user_spans[0]) for b in range(1, batch))
         and (not chunk_plan.add_sos_eos or not sample_total_lens or all(l == sample_total_lens[0] for l in sample_total_lens[1:]))
         and (not exists(c_rot_cpu) or bool((c_rot_cpu == c_rot_cpu[0:1]).all().item()))
         and all(
@@ -855,14 +890,18 @@ def build_chunk_stream_and_meta(
         sample_token_locs: list[tuple[int, int, int, ModalityKey]] = []
 
         if chunk_plan.add_sos_eos and clean_seq_len > 0:
-            tok_chunk_id[b, 0], tok_role[b, 0] = 0, ROLE_CAUSAL
+            tok_chunk_id[b, 0] = 0
+            tok_role[b, 0] = ROLE_CAUSAL
             chunk_rot_end[0] = int(c_rot_cpu[b, 0].item()) + 1
 
         if clean_seq_len > 0:
             for c_idx, cid in enumerate(chunk_plan.c_user_chunk_ids[b]):
                 _, _, item_start, payload_start, item_end, payload_len = c_user_spans[b][c_idx]
-                s, e = min(item_start, clean_seq_len), min(item_end, clean_seq_len)
-                ps, pe = min(payload_start, clean_seq_len), min(payload_start + payload_len, clean_seq_len)
+                s = min(item_start, clean_seq_len)
+                e = min(item_end, clean_seq_len)
+                ps = min(payload_start, clean_seq_len)
+                pe = min(payload_start + payload_len, clean_seq_len)
+
                 if e <= s:
                     continue
 
@@ -895,7 +934,8 @@ def build_chunk_stream_and_meta(
                 eos_pos = sample_total_lens[b] - 1
                 if 0 <= eos_pos < clean_seq_len:
                     eos_cid = n_b - 1
-                    tok_chunk_id[b, eos_pos], tok_role[b, eos_pos] = eos_cid, ROLE_CAUSAL
+                    tok_chunk_id[b, eos_pos] = eos_cid
+                    tok_role[b, eos_pos] = ROLE_CAUSAL
                     chunk_rot_end[eos_cid] = int(c_rot_cpu[b, eos_pos].item()) + 1
 
         max_c_rot_end = max(max_c_rot_end, max(chunk_rot_end, default = 0))
@@ -907,15 +947,20 @@ def build_chunk_stream_and_meta(
                 tok_role[b, zs : zs + z_len] = ROLE_NOISY
 
         if max_p_len > 0:
-            p_base, p_cur = clean_seq_len + noisy_len, 0
+            p_base = clean_seq_len + noisy_len
+            p_cur = 0
             row_mat = chunk_plan.chunk_attns[b]
 
             for cid, token_key, k_len, _ in chunk_plan.p_chunks[b]:
-                ps, pe = p_base + p_cur, p_base + p_cur + k_len
-                tok_chunk_id[b, ps:pe], tok_role[b, ps:pe] = cid, ROLE_BIDIR
+                ps = p_base + p_cur
+                pe = ps + k_len
+                tok_chunk_id[b, ps:pe] = cid
+                tok_role[b, ps:pe] = ROLE_BIDIR
 
                 pw = model.get_learned_token_info(token_key).pos_width
-                p_rotary[b, p_cur : p_cur + k_len], chunk_rot_end[cid] = resolve_p_rotary(cid, k_len, pw, row_mat[cid], chunk_rot_end)
+                p_rot_span, rot_end = resolve_p_rotary(cid, k_len, pw, row_mat[cid], chunk_rot_end)
+                p_rotary[b, p_cur : p_cur + k_len] = p_rot_span
+                chunk_rot_end[cid] = rot_end
 
                 sample_token_locs.append((cid, ps, pe, token_key))
                 p_cur += k_len

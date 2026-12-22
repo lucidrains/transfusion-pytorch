@@ -132,8 +132,13 @@ def can_use_mps_transfusion(
 ) -> bool:
     if not is_mps_transfusion_available() or dropout_p > 0. or exists(attn_bias):
         return False
-    if any(t.device.type != 'mps' for t in (q, k, v)) or q.dtype not in DTYPE_TO_MSL or not (k.dtype == q.dtype == v.dtype):
+
+    if any(t.device.type != 'mps' for t in (q, k, v)):
         return False
+
+    if q.dtype not in DTYPE_TO_MSL or not (k.dtype == q.dtype == v.dtype):
+        return False
+
     return valid_attn_shapes(q, k, v)
 
 # tile selection (<= 16 KB threadgroup sram)
@@ -183,7 +188,7 @@ def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
         return (
             'for (uint idx = tid; idx < ROWS * PADDED; idx += TG) {\n'
             '        uint r = idx / PADDED, c = idx - r * PADDED, gr = base_row + r;\n'
-            '        dst[r * STRIDE + c] = (gr < max_rows && c < EXACT) ? src[gr * EXACT + c] : T(0.0f);\n'
+            '        dst[r * STRIDE + c] = (gr < max_rows && c < EXACT) ? src[(ulong)gr * EXACT + c] : T(0.0f);\n'
             '    }'
         )
     if elem_bytes == 2 and divisible_by(dim_pad, 8):
@@ -192,7 +197,7 @@ def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
             '    const bool full = (base_row + ROWS <= max_rows);\n'
             '    for (uint idx = tid; idx < ROWS * VPR; idx += TG) {\n'
             '        uint r = idx / VPR, c = (idx - r * VPR) * 8u, gr = base_row + r;\n'
-            '        *(threadgroup uint4*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const uint4*)(src + gr * EXACT + c) : uint4(0);\n'
+            '        *(threadgroup uint4*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const uint4*)(src + (ulong)gr * EXACT + c) : uint4(0);\n'
             '    }'
         )
     return (
@@ -201,7 +206,7 @@ def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
         '    const bool full = (base_row + ROWS <= max_rows);\n'
         '    for (uint idx = tid; idx < ROWS * VPR; idx += TG) {\n'
         '        uint r = idx / VPR, c = (idx - r * VPR) * 4u, gr = base_row + r;\n'
-        '        *(threadgroup vec<T, 4>*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const vec<T, 4>*)(src + gr * EXACT + c) : zero4;\n'
+        '        *(threadgroup vec<T, 4>*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const vec<T, 4>*)(src + (ulong)gr * EXACT + c) : zero4;\n'
         '    }'
     )
 
@@ -452,8 +457,24 @@ inline float eval_prob_and_sec2(float raw, float lse, float scale_log2e, float s
 
 // unified transfusion mask metadata & pair evaluation (exact parity with Triton / FlexAttention)
 
-struct QMeta {{ int re; int bi; bool ex; int ci; int ro; ulong lo; ulong hi; }};
-struct KMeta {{ int bi; bool ex; int ci; int ro; ulong tlo; ulong thi; }};
+struct QMeta {{
+    int re;
+    int bi;
+    bool ex;
+    int ci;
+    int ro;
+    ulong lo;
+    ulong hi;
+}};
+
+struct KMeta {{
+    int bi;
+    bool ex;
+    int ci;
+    int ro;
+    ulong tlo;
+    ulong thi;
+}};
 
 inline QMeta load_q_meta(
     bool valid, uint gq, uint q_offset, ulong b_q, ulong b_k, ulong b_c,
@@ -1319,10 +1340,17 @@ def compile_mps_kernels(spec: MPSAttnSpec) -> MPSAttnKernels:
     _, elem_bytes = DTYPE_TO_MSL[spec.dtype]
     dim_qk_pad = round_up_multiple(spec.dim_qk, 8)
     dim_v_pad = round_up_multiple(spec.dim_v, 8)
-    fwd, dq, split_dkv, dkv = select_mps_tiles(dim_qk_pad, dim_v_pad, elem_bytes)
 
+    fwd, dq, split_dkv, dkv = select_mps_tiles(dim_qk_pad, dim_v_pad, elem_bytes)
     src = build_mps_metal_source(spec, dim_qk_pad, dim_v_pad, fwd, dq, split_dkv, dkv)
-    return MPSAttnKernels(lib = torch.mps.compile_shader(src), split_dkv = split_dkv, fwd = fwd, dq = dq, dkv = dkv)
+
+    return MPSAttnKernels(
+        lib = torch.mps.compile_shader(src),
+        split_dkv = split_dkv,
+        fwd = fwd,
+        dq = dq,
+        dkv = dkv
+    )
 
 def get_mps_block_table(
     plan: TransfusionAttnPlan,
@@ -1386,6 +1414,7 @@ def launch_mps_forward(
     _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
     device = q.device
 
+    plan.validate(batch, heads, q_len, k_len)
     mask_strides = plan.dense_mask_strides(batch, heads, q_len, k_len)
     spec = MPSAttnSpec.from_plan(q, v, plan, softclamp_value)
     kernels = compile_mps_kernels(spec)
@@ -1395,7 +1424,12 @@ def launch_mps_forward(
 
     num_m = ceil_div(q_len, kernels.fwd.block_outer)
     num_n = ceil_div(k_len, kernels.fwd.block_inner)
-    kv_tbl = get_mps_block_table(plan, kernels.lib, 'kv', batch, q_len, k_len, kernels.fwd.block_outer, kernels.fwd.block_inner, device)
+    kv_tbl = get_mps_block_table(
+        plan, kernels.lib, 'kv',
+        batch, q_len, k_len,
+        kernels.fwd.block_outer, kernels.fwd.block_inner,
+        device
+    )
     scale_log2e, _, scale_inv_cap, cap_log2e = softclamp_scalars(float(scale), float(softclamp_value))
 
     kernels.lib.flash_fwd(
@@ -1420,7 +1454,11 @@ class MPSTransfusionAttention(torch.autograd.Function):
         ctx.plan = plan
         ctx.spec = spec
         ctx.params = (float(scale), float(softclamp_value), mask_strides)
-        return (out, lse) if return_lse else out
+        if return_lse:
+            ctx.mark_non_differentiable(lse)
+            return out, lse
+
+        return out
 
     @staticmethod
     def backward(ctx, *grad_outputs):
@@ -1453,9 +1491,16 @@ class MPSTransfusionAttention(torch.autograd.Function):
         struct_bufs = plan.struct_ptrs(device)
 
         if need_q:
-            num_m, num_n = ceil_div(q_len, kernels.dq.block_outer), ceil_div(k_len, kernels.dq.block_inner)
-            kv_tbl = get_mps_block_table(plan, kernels.lib, 'kv', batch, q_len, k_len, kernels.dq.block_outer, kernels.dq.block_inner, device)
+            num_m = ceil_div(q_len, kernels.dq.block_outer)
+            num_n = ceil_div(k_len, kernels.dq.block_inner)
+            kv_tbl = get_mps_block_table(
+                plan, kernels.lib, 'kv',
+                batch, q_len, k_len,
+                kernels.dq.block_outer, kernels.dq.block_inner,
+                device
+            )
             dq_buf = torch.empty_like(q)
+
             kernels.lib.flash_bwd_dq(
                 q, k, v, grad_out, lse, delta_vec, dq_buf,
                 *struct_bufs,
@@ -1467,18 +1512,27 @@ class MPSTransfusionAttention(torch.autograd.Function):
             grad_q = dq_buf
 
         if need_k or need_v:
-            num_m, num_n = ceil_div(q_len, kernels.dkv.block_inner), ceil_div(k_len, kernels.dkv.block_outer)
-            q_tbl = get_mps_block_table(plan, kernels.lib, 'q', batch, q_len, k_len, kernels.dkv.block_inner, kernels.dkv.block_outer, device)
+            num_m = ceil_div(q_len, kernels.dkv.block_inner)
+            num_n = ceil_div(k_len, kernels.dkv.block_outer)
+            q_tbl = get_mps_block_table(
+                plan, kernels.lib, 'q',
+                batch, q_len, k_len,
+                kernels.dkv.block_inner, kernels.dkv.block_outer,
+                device
+            )
             kv_launch = tile_launch(num_n, kv_heads, batch, kernels.dkv)
             aux_kv = (num_m, num_n, plan.q_offset, 0)
             t_masks = plan.chunk_bitmask_ptrs(device, transposed = True)
 
             if not kernels.split_dkv:
-                dk_buf, dv_buf = torch.empty_like(k), torch.empty_like(v)
+                dk_buf = torch.empty_like(k)
+                dv_buf = torch.empty_like(v)
+
                 kernels.lib.flash_bwd_dkv(
                     q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf,
                     *struct_bufs, *t_masks, *q_tbl,
-                    dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                    dims_cfg, mask_cfg, aux_kv, f_cfg,
+                    **kv_launch
                 )
                 grad_k = dk_buf if need_k else None
                 grad_v = dv_buf if need_v else None
@@ -1488,15 +1542,18 @@ class MPSTransfusionAttention(torch.autograd.Function):
                     kernels.lib.flash_bwd_dv(
                         q, k, grad_out, lse, dv_buf,
                         *struct_bufs, *t_masks, *q_tbl,
-                        dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                        dims_cfg, mask_cfg, aux_kv, f_cfg,
+                        **kv_launch
                     )
                     grad_v = dv_buf
+
                 if need_k:
                     dk_buf = torch.empty_like(k)
                     kernels.lib.flash_bwd_dk(
                         q, k, v, grad_out, lse, delta_vec, dk_buf,
                         *struct_bufs, *t_masks, *q_tbl,
-                        dims_cfg, mask_cfg, aux_kv, f_cfg, **kv_launch
+                        dims_cfg, mask_cfg, aux_kv, f_cfg,
+                        **kv_launch
                     )
                     grad_k = dk_buf
 

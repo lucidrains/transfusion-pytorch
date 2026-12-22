@@ -4262,3 +4262,174 @@ def test_model_output_clean_latent_space_parity():
     sampled_no_cache = model.sample_one(prompt, cache_kv = False, **sample_kwargs)[0].tensor
     sampled_cached = model.sample_one(prompt, cache_kv = True, **sample_kwargs)[0].tensor
     assert torch.allclose(sampled_no_cache, sampled_cached, atol = 1e-5)
+
+
+def test_self_flow_edge_cases_and_uniform_chunk_layout():
+    import transfusion_pytorch.attn_rules as ar
+
+    # 1. SelfMaskedRepTraining syncs uninitialized WelfordNormalizer whose buffer shape changes on first step
+    m_norm = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(img = Modality(dim_latent = 8, default_shape = (2, 2), normalize_latent = WelfordNormalizer(dim = -1))),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    )
+    sf_norm = SelfMaskedRepTraining(m_norm)
+    loss, _ = sf_norm([[randint(0, 12, (4,)), ('img', randn(2, 2, 8))] for _ in range(2)])
+    loss.backward()
+    assert torch.isfinite(loss)
+
+    # 2. text-only batch under dual-timestep Self-Flow yields zero rep loss (never aligns text tokens)
+    m_txt = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    )
+    sf_txt = SelfMaskedRepTraining(m_txt)
+    _, (_, rep_loss) = sf_txt([[randint(0, 12, (5,))], [randint(0, 12, (4,))]])
+    assert rep_loss.item() == 0.0
+
+    # 3. UNet (per_token=False) with dual_prob=0 and align_masked_only=True yields zero rep loss
+    m_unet = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 4,
+        channel_first_latent = True,
+        modality_default_shape = (4, 4),
+        pre_post_transformer_enc_dec = (
+            nn.Conv2d(4, 16, 3, 2, 1),
+            nn.ConvTranspose2d(16, 4, 3, 2, 1, output_padding = 1),
+        ),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    )
+    sf_unet = SelfMaskedRepTraining(m_unet, dual_timestep_prob = 0.0, align_masked_only = True)
+    _, (_, unet_rep) = sf_unet([[randint(0, 8, (4,)), (0, randn(4, 4, 4))] for _ in range(2)])
+    assert unet_rep.item() == 0.0
+
+    # 4. block_causal=False + Self-Flow keeps withheld context prompt clean (t = 1.0) across strategies
+    for strat in ('auto', 'flat', 'naive'):
+        m_ctx = Transfusion(
+            num_text_tokens = 12,
+            dim_latent = 8,
+            modality_default_shape = (2, 2),
+            block_causal = False,
+            prob_uncond = 0.,
+            modality_processing = strat,
+            transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+        )
+        sf_ctx = SelfMaskedRepTraining(m_ctx)
+        seen_times = []
+        h = m_ctx.transformer.register_forward_pre_hook(lambda mod, a, kw: seen_times.append(kw['times'].detach().clone()), with_kwargs = True)
+        try:
+            sf_ctx([[randint(0, 12, (3,)), (0, randn(2, 2, 8), 0.), (0, randn(2, 2, 8))]])
+        finally:
+            h.remove()
+
+        t = seen_times[0][0]
+        nz = (t > 0).nonzero(as_tuple = False).squeeze(-1)
+        first_img_t = t[nz[:4]]
+        assert torch.allclose(first_img_t, torch.ones_like(first_img_t))
+
+    # 5. uniform compiled MoT batch hits O(1) uniform chunk layout fast path
+    called = []
+    orig_uniform = ar.is_uniform_chunk_layout
+
+    def spy_uniform(*a, **kw):
+        res = orig_uniform(*a, **kw)
+        called.append(res)
+        return res
+
+    ar.is_uniform_chunk_layout = spy_uniform
+    try:
+        m_mot = Transfusion(
+            num_text_tokens = 8,
+            modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2), expert = True)),
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+        )
+        m_mot([[randint(0, 8, (4,)), ('img', randn(2, 2, 4))] for _ in range(4)])
+    finally:
+        ar.is_uniform_chunk_layout = orig_uniform
+
+    assert called and called[0] is True
+
+
+def test_attn_plan_validation_dense_broadcast_and_backend_fallback():
+    from transfusion_pytorch.triton_transfusion_attention import TransfusionAttnPlan, normalize_attn_bias
+
+    # 1. from_dense broadcasts 2D, (1, Q, K), and (1, H, Q, K) masks cleanly with (B, K) key_mask
+    km = randint(0, 2, (3, 12)).bool()
+    am2 = randint(0, 2, (10, 12)).bool()
+    p2 = TransfusionAttnPlan.from_dense(attn_mask = am2, key_mask = km)
+    assert torch.equal(p2.dense_mask.bool(), am2[None, :, :] & km[:, None, :])
+
+    am3 = randint(0, 2, (1, 10, 12)).bool()
+    p3 = TransfusionAttnPlan.from_dense(attn_mask = am3, key_mask = km)
+    assert torch.equal(p3.dense_mask.bool(), am3 & km[:, None, :])
+
+    am4 = randint(0, 2, (1, 2, 10, 12)).bool()
+    p4 = TransfusionAttnPlan.from_dense(attn_mask = am4, key_mask = km)
+    assert torch.equal(p4.dense_mask.bool(), am4 & km[:, None, None, :])
+
+    # 2. plan.validate & normalize_attn_bias reject mismatched shapes before launching GPU kernels
+    with pytest.raises(AssertionError):
+        TransfusionAttnPlan.from_row_end(torch.ones(2, 99, dtype = torch.int32)).validate(2, 4, 16, 16)
+
+    with pytest.raises(AssertionError):
+        TransfusionAttnPlan.from_dense(key_mask = torch.ones(2, 99, dtype = torch.bool)).validate(2, 4, 16, 16)
+
+    with pytest.raises(AssertionError):
+        normalize_attn_bias(randn(99, 16), 1, 2, 16, 16, torch.device('cpu'))
+
+    if not is_mps_transfusion_available():
+        return
+
+    dev = torch.device('mps')
+
+    # 3. MPS backend gracefully falls back when Self-Flow enables asymmetric dropout or dim_head > 256
+    m_mps = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 32, depth = 2, dim_head = 16, heads = 2, attn_backend = 'mps'),
+    ).to(dev)
+    sf_mps = SelfMaskedRepTraining(m_mps, use_asymmetric_dropout = True, student_dropout_rate = 0.1, teacher_dropout_rate = 0.0).to(dev)
+    loss_sf, _ = sf_mps([[randint(0, 12, (4,), device = dev), (0, randn(2, 2, 8, device = dev))] for _ in range(2)])
+    loss_sf.backward()
+    assert torch.isfinite(loss_sf)
+
+    m_big = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 32, depth = 1, dim_head = 264, heads = 1, attn_backend = 'mps'),
+    ).to(dev)
+    loss_big = m_big([[randint(0, 12, (4,), device = dev), (0, randn(2, 2, 8, device = dev))]])
+    loss_big.backward()
+    assert torch.isfinite(loss_big)
+
+    # 4. MPS return_lse marks lse non-differentiable, and handles C=64/128 bit boundaries + N_q > N_k causal
+    q = (randn(2, 2, 40, 32, device = dev) * 0.5).requires_grad_()
+    k = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
+    v = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
+    out, lse = mps_transfusion_attention(q, k, v, causal = True, return_lse = True)
+    assert not lse.requires_grad
+
+    i = torch.arange(40, device = dev)[:, None]
+    j = torch.arange(16, device = dev)[None, :]
+    cm = (j <= i + (16 - 40))[None, None]
+    ref = _ref_attention(q.detach(), k.detach(), v.detach(), mask = cm)
+    assert torch.allclose(out, ref, atol = 1e-3, rtol = 1e-3)
+
+    for num_chunks in (64, 128):
+        qc = (randn(2, 2, 48, 32, device = dev) * 0.5).requires_grad_()
+        kc = (randn(2, 2, 48, 32, device = dev) * 0.5).requires_grad_()
+        vc = (randn(2, 2, 48, 32, device = dev) * 0.5).requires_grad_()
+        tok_cid = randint(0, num_chunks, (2, 48), device = dev, dtype = torch.int32)
+        tok_cid[:, 0] = num_chunks - 1
+        tok_role = torch.full((2, 48), ROLE_BIDIR, device = dev, dtype = torch.int32)
+        c_attn = randint(0, 2, (2, num_chunks, num_chunks), device = dev).bool()
+        c_attn[:, :, num_chunks - 1] = True
+        c_attn[:, num_chunks - 1, :] = True
+        ref_m = build_chunk_dense_attn_mask(tok_cid, tok_role, c_attn)[:, None]
+        out_c = mps_transfusion_attention(qc, kc, vc, tok_chunk_id = tok_cid, tok_role = tok_role, chunk_attn = c_attn)
+        ref_c = _ref_attention(qc.detach(), kc.detach(), vc.detach(), mask = ref_m)
+        assert torch.allclose(out_c, ref_c, atol = 1e-3, rtol = 1e-3)
