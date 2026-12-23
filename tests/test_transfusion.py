@@ -17,6 +17,8 @@ cuda_available = cuda.is_available()
 
 from transfusion_pytorch.transfusion import (
     Transfusion,
+    Transformer,
+    AttentionResidual,
     Modality,
     LogitNormal,
     logit_normal_time_dist,
@@ -31,13 +33,17 @@ from transfusion_pytorch.transfusion import (
     print_modality_sample,
     SelfMaskedRepTraining
 )
+from transfusion_pytorch.welford_normalizer import welford_combine
 from transfusion_pytorch.attn_rules import (
     ROLE_PAD,
     ROLE_CAUSAL,
     ROLE_BIDIR,
     ROLE_SUFFIX_FRAME,
     ROLE_NOISY,
+    ChunkMeta,
+    ChunkAttnSpec,
     chunk_attn_mask_mod,
+    build_sample_chunk_attn,
     build_chunk_dense_attn_mask,
 )
 from transfusion_pytorch.modality_processing import (
@@ -4433,3 +4439,333 @@ def test_attn_plan_validation_dense_broadcast_and_backend_fallback():
         out_c = mps_transfusion_attention(qc, kc, vc, tok_chunk_id = tok_cid, tok_role = tok_role, chunk_attn = c_attn)
         ref_c = _ref_attention(qc.detach(), kc.detach(), vc.detach(), mask = ref_m)
         assert torch.allclose(out_c, ref_c, atol = 1e-3, rtol = 1e-3)
+
+
+def test_welford_combine_zero_counts_and_state_dict_reshape():
+    torch.manual_seed(0)
+
+    count, mean, m2 = welford_combine(tensor(0.), tensor([0.]), tensor([0.]), tensor(0.), tensor([0.]), tensor([0.]))
+    assert torch.isfinite(mean).all() and torch.isfinite(m2).all() and count.item() == 0.
+
+    norm = WelfordNormalizer(dim = -1)
+    norm.update(randn(4, 3, 6))
+    saved_mean = norm.mean.clone()
+
+    norm.freeze()
+    norm.normalize(randn(2, 6))
+    assert exists(norm._frozen_stats_cache)
+
+    norm.unfreeze()
+    assert not exists(norm._frozen_stats_cache)
+
+    loaded = WelfordNormalizer(data_shape = (3, 6), dim = -1)
+    loaded.load_state_dict(norm.state_dict())
+    assert torch.allclose(loaded.mean, saved_mean)
+
+    count_before = loaded.count.item()
+    loaded.update(randn(2, 6))
+    assert loaded.count.item() == count_before + 2.
+    assert loaded.mean.shape == (1, 6)
+
+def test_self_masked_rep_training_teacher_params_encoder_and_dropout():
+    torch.manual_seed(0)
+
+    encoder_calls = [0]
+
+    class CountingEncoder(nn.Module):
+        def forward(self, x):
+            encoder_calls[0] += 1
+            return x
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(
+            img = Modality(dim_latent = 8, default_shape = (2, 2), encoder = CountingEncoder()),
+            cls = Modality(num_learned_tokens = 2)
+        ),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, dropout = 0.15),
+    )
+    trainer = SelfMaskedRepTraining(
+        model,
+        use_asymmetric_dropout = True,
+        student_dropout_rate = 0.25,
+        teacher_dropout_rate = 0.05
+    )
+
+    assert all(not name.startswith('teacher') for name, _ in trainer.named_parameters())
+
+    batch = [[randint(0, 12, (4,)), ('img', randn(2, 2, 8)), 'cls'] for _ in range(2)]
+    loss, _ = trainer(batch, return_breakdown = True, return_learned_tokens = True)
+    loss.backward()
+
+    assert torch.isfinite(loss)
+    assert encoder_calls[0] == 1, f'expected frozen encoder to run once across student+teacher, got {encoder_calls[0]}'
+    assert all(module.p == 0.15 for module in model.modules() if isinstance(module, nn.Dropout))
+
+def test_attention_residual_fast_matches_stacked_reference():
+    torch.manual_seed(0)
+
+    attn_res = AttentionResidual(dim = 16)
+    hiddens = [randn(2, 6, 16, requires_grad = True) for _ in range(4)]
+    out_fast = attn_res(hiddens)
+    out_fast.sum().backward()
+    grads_fast = [h.grad.clone() for h in hiddens]
+
+    ref = deepcopy(attn_res)
+    ref_hiddens = [h.detach().clone().requires_grad_(True) for h in hiddens]
+    stacked = torch.stack(ref_hiddens, dim = 2)
+    keys = ref.norm_keys(stacked)
+    sim = torch.einsum('b n l d, d -> b n l', keys, ref.pseudo_queries) * ref.scale
+    out_ref = torch.einsum('b n l, b n l d -> b n d', sim.softmax(dim = -1), stacked)
+    out_ref.sum().backward()
+
+    assert torch.allclose(out_fast, out_ref, atol = 1e-5)
+    for grad_fast, ref_h in zip(grads_fast, ref_hiddens):
+        assert torch.allclose(grad_fast, ref_h.grad, atol = 1e-5)
+
+def test_transformer_causal_mask_with_kv_cache_blocks_future_leakage():
+    torch.manual_seed(0)
+
+    transformer = Transformer(dim = 16, depth = 2, heads = 2, dim_head = 8).eval()
+    prefix = randn(1, 4, 16)
+    _, kv_cache = transformer(prefix, causal_mask = True, return_kv_cache = True)
+
+    suffix_a = randn(1, 3, 16)
+    suffix_b = suffix_a.clone()
+    suffix_b[:, 1:] = randn(1, 2, 16)
+
+    out_a = transformer(suffix_a, causal_mask = True, cache = kv_cache, decode_length = 3)
+    out_b = transformer(suffix_b, causal_mask = True, cache = kv_cache, decode_length = 3)
+    assert torch.allclose(out_a[:, 0], out_b[:, 0], atol = 1e-5)
+
+def test_modality_integer_expert_zero_creates_separate_expert():
+    model = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2), expert = 0)),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+    assert model.num_experts == 2
+
+def test_chunk_attn_rules_attended_by_and_cross_attn_none():
+    model = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(
+            img = Modality(dim_latent = 4, default_shape = (2, 2)),
+            cls = Modality(num_learned_tokens = 1)
+        ),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+
+    metas = [
+        ChunkMeta(attn_mod_id = 0, kind = 'text', user_chunk_idx = 0),
+        ChunkMeta(attn_mod_id = model.attn_mod_key_to_id['cls'], kind = 'learned', spec = ChunkAttnSpec(attended_by = 'img'), user_chunk_idx = 1),
+        ChunkMeta(attn_mod_id = 0, kind = 'text', spec = ChunkAttnSpec(attend_to = 'all'), user_chunk_idx = 2),
+        ChunkMeta(attn_mod_id = model.attn_mod_key_to_id['img'], kind = 'continuous', spec = ChunkAttnSpec(cross_attn = 'none'), user_chunk_idx = 3),
+    ]
+    matrix = build_sample_chunk_attn(metas, model._effective_attn_rules_cpu(), model.attn_mod_key_to_id, model._attn_cross_levels)
+
+    assert not matrix[2, 1].item() # text attend_to='all' must not override cls attended_by='img'
+    assert not matrix[3, 0].item() and not matrix[3, 2].item() # cross_attn='none' blocks cross-chunk
+
+def test_forward_text_and_discrete_accept_bare_kv_cache():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(tok = Modality(num_tokens = 6, default_shape = (3,), num_dim = 1)),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).eval()
+
+    _, (text_kv, _) = model.forward_text(randint(0, 8, (1, 4)), return_loss = False, return_kv_cache = True)
+    text_logits = model.forward_text(randint(0, 8, (1, 1)), return_loss = False, cache = text_kv)
+    assert text_logits.shape[:2] == (1, 1)
+
+    _, (discrete_kv, _) = model.forward_discrete(randint(0, 6, (1, 3)), modality_type = 'tok', return_loss = False, return_kv_cache = True)
+    discrete_logits = model.forward_discrete(randint(0, 6, (1, 1)), modality_type = 'tok', return_loss = False, cache = discrete_kv)
+    assert discrete_logits.shape[:2] == (1, 1)
+
+def test_standard_mot_compiled_matches_naive():
+    torch.manual_seed(0)
+
+    model_compiled = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2), expert = True)),
+        block_causal = True,
+        prob_uncond = 0.,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    ).eval()
+    model_naive = deepcopy(model_compiled)
+    model_naive.modality_processing = 'naive'
+
+    batch = [[randint(0, 12, (4,)), ('img', randn(2, 2, 4))] for _ in range(2)]
+    times = tensor([[0.3], [0.7]])
+
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        assert torch.allclose(model_compiled(batch, times = times), model_naive(batch, times = times), atol = 1e-5)
+
+@pytest.mark.parametrize('method', ('euler', 'midpoint', 'rk4', 'dopri5'))
+def test_single_step_ode_sampling(method):
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 4,
+        modality_default_shape = (2, 2),
+        odeint_kwargs = dict(method = method),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).eval()
+
+    generated = model.generate_modality_only(batch_size = 2, modality_steps = 1)
+    assert generated.shape == (2, 2, 2, 4) and torch.isfinite(generated).all()
+
+    sampled = model.sample_many(
+        [randint(0, 8, (2,)), randint(0, 8, (3,))],
+        max_length = 4,
+        force_modality_at_start = 0,
+        modality_steps = 1,
+        text_temperature = 0.
+    )
+    assert len(sampled) == 2
+
+def test_cfg_uncond_prompt_with_different_length_and_prefill():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 4,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).eval()
+
+    cond_prompt = randint(0, 8, (5,))
+    uncond_prompt = randint(0, 8, (2,))
+
+    ctx = model.prefill(cond_prompt, uncond_prompt = uncond_prompt, cache_uncond = True)
+    assert ctx.uncond_seq_len != ctx.seq_len
+    sampled = model.sample_many(
+        [None],
+        prefilled = [ctx],
+        max_length = 4,
+        force_modality_at_start = 0,
+        modality_steps = 2,
+        cfg_scale = 2.0,
+        text_temperature = 0.
+    )
+    assert len(sampled) == 1
+
+    ctx_without_uncond = model.prefill(cond_prompt, cache_uncond = False)
+    sampled_attached = model.sample_many(
+        [None],
+        prefilled = [ctx_without_uncond],
+        uncond_prompts = [uncond_prompt],
+        max_length = 4,
+        force_modality_at_start = 0,
+        modality_steps = 2,
+        cfg_scale = 2.0,
+        text_temperature = 0.
+    )
+    assert len(sampled_attached) == 1
+
+def test_downsampling_projection_sampling_parity():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 8,
+        dim_latent = 4,
+        channel_first_latent = True,
+        modality_default_shape = (4, 4),
+        pre_post_transformer_enc_dec = (
+            nn.Conv2d(4, 16, 3, 2, 1),
+            nn.ConvTranspose2d(16, 4, 3, 2, 1, output_padding = 1),
+        ),
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).eval()
+
+    prompt = randint(0, 8, (2,))
+    init_noise = randn(16, 4)
+
+    one = model.sample_one(prompt, max_length = 4, force_modality_at_start = 0, modality_steps = 2, init_modality_noise = init_noise, text_temperature = 0.)
+    many = model.sample_many([prompt], max_length = 4, force_modality_at_start = 0, modality_steps = 2, init_modality_noise = init_noise, text_temperature = 0.)[0]
+
+    mod_one = next(item[1] for item in one if isinstance(item, tuple))
+    mod_many = next(item[1] for item in many if isinstance(item, tuple))
+    assert mod_one.shape == (4, 4, 4) and mod_many.shape == (4, 4, 4)
+    assert torch.allclose(mod_one, mod_many, atol = 1e-4)
+
+def test_batched_ar_session_matches_sample_one():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 4,
+        modality_default_shape = (2, 2),
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    ).eval()
+
+    # force pure text generation by zeroing special-token logit weights
+    with torch.no_grad():
+        model.to_text_logits.weight[12:].zero_()
+
+    prompt_a = randint(0, 12, (3,))
+    prompt_b = randint(0, 12, (5,))
+
+    ref_a = model.sample_one(prompt_a, max_length = 12, text_temperature = 0., cache_kv = False)
+    ref_b = model.sample_one(prompt_b, max_length = 12, text_temperature = 0., cache_kv = False)
+
+    # poison torch.empty with NaN to ensure uneven prompt padding gaps are zeroed before attention
+    orig_empty = torch.empty
+
+    def nan_empty(*args, **kwargs):
+        out = orig_empty(*args, **kwargs)
+        return out.fill_(float('nan')) if out.is_floating_point() else out
+
+    with patch('torch.empty', side_effect = nan_empty):
+        batched = model.sample_many([prompt_a, prompt_b], max_length = 12, text_temperature = 0.)
+
+    assert torch.equal(ref_a[0], batched[0][0])
+    assert torch.equal(ref_b[0], batched[1][0])
+
+def test_sample_many_custom_attn_rules_self_matches_sample_one():
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 8,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2))),
+        attn_rules = {('img', 'img'): 'self'},
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).eval()
+
+    prompt = [randint(0, 8, (2,)), ('img', randn(2, 2, 4))]
+    init_noise = randn(4, 4)
+
+    one = model.sample_one(prompt, max_length = 4, force_modality_at_start = 'img', modality_steps = 2, init_modality_noise = init_noise, text_temperature = 0., cache_kv = False)
+    many = model.sample_many([prompt], max_length = 4, force_modality_at_start = 'img', modality_steps = 2, init_modality_noise = init_noise, text_temperature = 0.)[0]
+
+    gen_one = [item[1] for item in one if isinstance(item, tuple)][-1]
+    gen_many = [item[1] for item in many if isinstance(item, tuple)][-1]
+    assert torch.allclose(gen_one, gen_many, atol = 1e-4)
+
+@pytest.mark.skipif(not is_mps_transfusion_available(), reason = 'requires mps transfusion attention')
+def test_mps_strided_view_forward_and_backward_parity():
+    torch.manual_seed(0)
+
+    device = torch.device('mps')
+    q_base = randn(2, 32, 4, 32, device = device, requires_grad = True)
+    k_base = randn(2, 32, 4, 32, device = device, requires_grad = True)
+    v_base = randn(2, 32, 4, 32, device = device, requires_grad = True)
+
+    out_strided = mps_transfusion_attention(q_base.transpose(1, 2), k_base.transpose(1, 2), v_base.transpose(1, 2), causal = True)
+    out_strided.sum().backward()
+
+    q_ref = q_base.detach().transpose(1, 2).contiguous().requires_grad_(True)
+    k_ref = k_base.detach().transpose(1, 2).contiguous().requires_grad_(True)
+    v_ref = v_base.detach().transpose(1, 2).contiguous().requires_grad_(True)
+    causal_mask = torch.ones((32, 32), device = device, dtype = torch.bool).tril()[None, None]
+    out_ref = _ref_attention(q_ref, k_ref, v_ref, mask = causal_mask)
+    out_ref.sum().backward()
+
+    assert torch.allclose(out_strided, out_ref, atol = 1e-3, rtol = 1e-3)
+    assert torch.allclose(q_base.grad.transpose(1, 2), q_ref.grad, atol = 2e-3, rtol = 2e-3)
+    assert torch.allclose(k_base.grad.transpose(1, 2), k_ref.grad, atol = 2e-3, rtol = 2e-3)
+    assert torch.allclose(v_base.grad.transpose(1, 2), v_ref.grad, atol = 2e-3, rtol = 2e-3)
+

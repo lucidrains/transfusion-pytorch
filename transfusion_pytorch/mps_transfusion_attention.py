@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import lru_cache
+import threading
+from typing import NamedTuple
 
 import torch
 from torch import Tensor
@@ -77,9 +79,10 @@ class MPSAttnSpec:
     dense_key_only: bool
     dense_causal: bool
     has_softclamp: bool
+    strided: bool = False
 
     @classmethod
-    def from_plan(cls, q: Tensor, v: Tensor, plan: TransfusionAttnPlan, softclamp_value: float) -> MPSAttnSpec:
+    def from_plan(cls, q: Tensor, v: Tensor, plan: TransfusionAttnPlan, softclamp_value: float, strided: bool = False) -> MPSAttnSpec:
         return cls(
             dtype = q.dtype,
             dim_qk = q.shape[-1],
@@ -89,7 +92,8 @@ class MPSAttnSpec:
             chunk_bits = plan.chunk_bits,
             dense_key_only = plan.dense_is_key_only,
             dense_causal = plan.dense_causal,
-            has_softclamp = softclamp_value > 0.
+            has_softclamp = softclamp_value > 0.,
+            strided = strided
         )
 
 @dataclass(frozen = True)
@@ -102,6 +106,9 @@ class MPSAttnKernels:
 
 # helpers & capability checks
 
+_COMPILE_LOCK = threading.Lock()
+_MPS_BF16_MMA_SUPPORTED: bool | None = None
+
 def msl_bool(flag: bool) -> str:
     return 'true' if flag else 'false'
 
@@ -110,7 +117,19 @@ def round_up_multiple(val: int, mult: int) -> int:
 
 def ensure_aligned(t: Tensor) -> Tensor:
     t = t.contiguous()
-    return t if (t.data_ptr() % 16) == 0 else t.clone()
+    return t if divisible_by(t.data_ptr(), 16) else t.clone()
+
+def ensure_mps_strided(t: Tensor, vec_elems: int) -> tuple[Tensor, tuple[int, int, int]]:
+    # allow zero-copy non-contiguous views (e.g. (b, n, h, d).transpose(1, 2)) when last dim is contiguous
+    # and base pointer + strides preserve vector load alignment
+
+    if t.stride(-1) == 1 and divisible_by(t.data_ptr(), 16):
+        strides = (t.stride(0), t.stride(1), t.stride(2))
+        if vec_elems <= 1 or all(divisible_by(s, vec_elems) for s in strides):
+            return t, strides
+
+    t = ensure_aligned(t)
+    return t, (t.stride(0), t.stride(1), t.stride(2))
 
 def is_mps_transfusion_available() -> bool:
     return (
@@ -118,6 +137,30 @@ def is_mps_transfusion_available() -> bool:
         and torch.backends.mps.is_available()
         and hasattr(torch.mps, 'compile_shader')
     )
+
+def _supports_mps_bfloat16_mma() -> bool:
+    global _MPS_BF16_MMA_SUPPORTED
+    if exists(_MPS_BF16_MMA_SUPPORTED):
+        return _MPS_BF16_MMA_SUPPORTED
+    with _COMPILE_LOCK:
+        if exists(_MPS_BF16_MMA_SUPPORTED):
+            return _MPS_BF16_MMA_SUPPORTED
+        try:
+            torch.mps.compile_shader(
+                '#include <metal_stdlib>\n'
+                '#include <metal_simdgroup_matrix>\n'
+                'using namespace metal;\n'
+                'kernel void _bf16_probe(device bfloat* p [[buffer(0)]]) {\n'
+                '    simdgroup_matrix<bfloat, 8, 8> a = make_filled_simdgroup_matrix<bfloat, 8, 8>(bfloat(0.0f));\n'
+                '    simdgroup_matrix<float, 8, 8> c = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);\n'
+                '    simdgroup_multiply_accumulate(c, a, a, c);\n'
+                '    if (c.thread_elements()[0] < -1.0f) p[0] = bfloat(0.0f);\n'
+                '}\n'
+            )
+            _MPS_BF16_MMA_SUPPORTED = True
+        except Exception:
+            _MPS_BF16_MMA_SUPPORTED = False
+    return _MPS_BF16_MMA_SUPPORTED
 
 def assert_mps_transfusion_available():
     assert is_mps_transfusion_available(), 'MPS with torch.mps.compile_shader is required for mps_transfusion_attention'
@@ -130,13 +173,16 @@ def can_use_mps_transfusion(
     dropout_p: float = 0.,
     attn_bias: Tensor | None = None
 ) -> bool:
-    if not is_mps_transfusion_available() or dropout_p > 0. or exists(attn_bias):
+    if not is_mps_transfusion_available() or dropout_p != 0. or exists(attn_bias):
         return False
 
     if any(t.device.type != 'mps' for t in (q, k, v)):
         return False
 
     if q.dtype not in DTYPE_TO_MSL or not (k.dtype == q.dtype == v.dtype):
+        return False
+
+    if q.dtype == torch.bfloat16 and not _supports_mps_bfloat16_mma():
         return False
 
     return valid_attn_shapes(q, k, v)
@@ -183,12 +229,13 @@ def tile_defs_msl(prefix: str, tile: TileSpec) -> str:
         f'constant constexpr bool {prefix}_ALIAS = {msl_bool(tile.alias_sram)};'
     )
 
-def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
+def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int, strided: bool) -> str:
+    row_mul = 'row_stride' if strided else 'EXACT'
     if dim_exact != dim_pad or not divisible_by(dim_pad, 4):
         return (
             'for (uint idx = tid; idx < ROWS * PADDED; idx += TG) {\n'
             '        uint r = idx / PADDED, c = idx - r * PADDED, gr = base_row + r;\n'
-            '        dst[r * STRIDE + c] = (gr < max_rows && c < EXACT) ? src[(ulong)gr * EXACT + c] : T(0.0f);\n'
+            f'        dst[r * STRIDE + c] = (gr < max_rows && c < EXACT) ? src[(ulong)gr * {row_mul} + c] : T(0.0f);\n'
             '    }'
         )
     if elem_bytes == 2 and divisible_by(dim_pad, 8):
@@ -197,7 +244,7 @@ def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
             '    const bool full = (base_row + ROWS <= max_rows);\n'
             '    for (uint idx = tid; idx < ROWS * VPR; idx += TG) {\n'
             '        uint r = idx / VPR, c = (idx - r * VPR) * 8u, gr = base_row + r;\n'
-            '        *(threadgroup uint4*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const uint4*)(src + (ulong)gr * EXACT + c) : uint4(0);\n'
+            f'        *(threadgroup uint4*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const uint4*)(src + (ulong)gr * {row_mul} + c) : uint4(0);\n'
             '    }'
         )
     return (
@@ -206,9 +253,14 @@ def load_tile_body_msl(dim_exact: int, dim_pad: int, elem_bytes: int) -> str:
         '    const bool full = (base_row + ROWS <= max_rows);\n'
         '    for (uint idx = tid; idx < ROWS * VPR; idx += TG) {\n'
         '        uint r = idx / VPR, c = (idx - r * VPR) * 4u, gr = base_row + r;\n'
-        '        *(threadgroup vec<T, 4>*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const vec<T, 4>*)(src + (ulong)gr * EXACT + c) : zero4;\n'
+        f'        *(threadgroup vec<T, 4>*)(dst + r * STRIDE + c) = (full || gr < max_rows) ? *(device const vec<T, 4>*)(src + (ulong)gr * {row_mul} + c) : zero4;\n'
         '    }'
     )
+
+def vec_align_elems(dim_exact: int, dim_pad: int, elem_bytes: int) -> int:
+    if dim_exact != dim_pad or not divisible_by(dim_pad, 4):
+        return 1
+    return 8 if (elem_bytes == 2 and divisible_by(dim_pad, 8)) else 4
 
 # metal shader generation
 
@@ -225,8 +277,8 @@ def build_mps_metal_source(
     bank_pad = 8 if elem_bytes == 2 else 4
     qk_stride = dim_qk_pad + bank_pad
     v_stride = dim_v_pad + bank_pad
-    qk_load_body = load_tile_body_msl(spec.dim_qk, dim_qk_pad, elem_bytes)
-    v_load_body = load_tile_body_msl(spec.dim_v, dim_v_pad, elem_bytes)
+    qk_load_body = load_tile_body_msl(spec.dim_qk, dim_qk_pad, elem_bytes, spec.strided)
+    v_load_body = load_tile_body_msl(spec.dim_v, dim_v_pad, elem_bytes, spec.strided)
 
     extra_defs = '\n'.join((
         f'#define SPLIT_DKV {int(split_dkv)}',
@@ -307,7 +359,7 @@ template <uint ROWS, uint TG, bool IS_V> struct TileLoad;
 
 template <uint ROWS, uint TG>
 struct TileLoad<ROWS, TG, false> {{
-    static inline void run(device const T* src, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
+    static inline void run(device const T* src, ulong row_stride, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
         constexpr uint EXACT = D_QK, PADDED = D_QK_PAD, STRIDE = D_QK_STRIDE;
         {qk_load_body}
     }}
@@ -315,15 +367,15 @@ struct TileLoad<ROWS, TG, false> {{
 
 template <uint ROWS, uint TG>
 struct TileLoad<ROWS, TG, true> {{
-    static inline void run(device const T* src, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
+    static inline void run(device const T* src, ulong row_stride, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
         constexpr uint EXACT = D_V, PADDED = D_V_PAD, STRIDE = D_V_STRIDE;
         {v_load_body}
     }}
 }};
 
 template <uint ROWS, uint TG, bool IS_V>
-inline void load_tile(device const T* src, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
-    TileLoad<ROWS, TG, IS_V>::run(src, dst, base_row, max_rows, tid);
+inline void load_tile(device const T* src, ulong row_stride, threadgroup T* dst, uint base_row, uint max_rows, uint tid) {{
+    TileLoad<ROWS, TG, IS_V>::run(src, row_stride, dst, base_row, max_rows, tid);
 }}
 
 template <uint BI, bool IS_V = false>
@@ -342,14 +394,14 @@ inline void load_sg_slice(
 
 template <uint BO, uint BI, uint TG, bool IS_V>
 inline void load_sg_frags(
-    device const T* src,
+    device const T* src, ulong row_stride,
     threadgroup T* smem,
     thread simdgroup_matrix<T, 8, 8> frags[Dim<IS_V>::TILES],
     uint base_row, uint max_rows, uint sg, uint tid
 ) {{
     const uint sg_row = sg * 8u;
     for (uint off = 0; off < BO; off += BI) {{
-        load_tile<BI, TG, IS_V>(src, smem, base_row + off, max_rows, tid);
+        load_tile<BI, TG, IS_V>(src, row_stride, smem, base_row + off, max_rows, tid);
         SYNC();
         load_sg_slice<BI, IS_V>(smem, frags, sg_row, off);
         SYNC();
@@ -572,34 +624,37 @@ inline bool eval_structured_pair(
     const bool q_noisy = (qm.ro == ROLE_NOISY_C), k_noisy = (km.ro == ROLE_NOISY_C);
     const bool same = (qm.ci == km.ci);
 
-    if (q_noisy) {{
-        if (k_noisy) return same;
-        if (same) return (km.ro == ROLE_CAUSAL_C);
-    }} else {{
-        if (k_noisy) return false;
-        if (same) return ((qm.ro == ROLE_BIDIR_C) && (km.ro == ROLE_BIDIR_C)) || (k_pos <= q_g);
-    }}
-
     const uint qi_s = (uint)max(qm.ci, 0), kj_s = (uint)max(km.ci, 0);
     const ulong slo = k_stationary ? km.tlo : qm.lo;
     const ulong shi = k_stationary ? km.thi : qm.hi;
+    bool cross;
     if (CHUNK_BITS == 64u) {{
         uint other = k_stationary ? qi_s : kj_s;
-        return ((slo >> (ulong)other) & 1ul) != 0ul;
-    }}
-    if (CHUNK_BITS == 128u) {{
+        cross = ((slo >> (ulong)other) & 1ul) != 0ul;
+    }} else if (CHUNK_BITS == 128u) {{
         uint other = k_stationary ? qi_s : kj_s;
-        return (other < 64u) ? (((slo >> (ulong)other) & 1ul) != 0ul) : (((shi >> (ulong)(other - 64u)) & 1ul) != 0ul);
+        cross = (other < 64u) ? (((slo >> (ulong)other) & 1ul) != 0ul) : (((shi >> (ulong)(other - 64u)) & 1ul) != 0ul);
+    }} else {{
+        ulong ca_off = (ulong)b * ((ulong)chunk_stride * chunk_stride) + (ulong)qi_s * chunk_stride + kj_s;
+        cross = chunk_attn[ca_off] != 0;
     }}
-    ulong ca_off = (ulong)b * ((ulong)chunk_stride * chunk_stride) + (ulong)qi_s * chunk_stride + kj_s;
-    return chunk_attn[ca_off] != 0;
+
+    if (q_noisy) {{
+        if (k_noisy) return same && cross;
+        if (same) return (km.ro == ROLE_CAUSAL_C) && cross;
+        return cross;
+    }}
+    if (k_noisy) return false;
+    if (same) return cross && (((qm.ro == ROLE_BIDIR_C) && (km.ro == ROLE_BIDIR_C)) || (k_pos <= q_g));
+    return cross;
 }}
 
 // launch config & iteration helpers
 
 struct LaunchCfg {{
     uint N_q, N_k, H_q, H_kv;
-    uint mask_sb, mask_sh, mask_sq, chunk_stride;
+    ulong mask_sb, mask_sh, mask_sq;
+    uint chunk_stride;
     uint num_m, num_n, q_offset;
     int causal_offset;
 }};
@@ -608,7 +663,7 @@ inline LaunchCfg unpack_cfg(ulong4 dims, ulong4 mask_cfg, ulong4 aux_cfg) {{
     uint N_q = (uint)dims.x, N_k = (uint)dims.y;
     return {{
         N_q, N_k, (uint)dims.z, (uint)dims.w,
-        (uint)mask_cfg.x, (uint)mask_cfg.y, (uint)mask_cfg.z, (uint)mask_cfg.w,
+        mask_cfg.x, mask_cfg.y, mask_cfg.z, (uint)mask_cfg.w,
         (uint)aux_cfg.x, (uint)aux_cfg.y, (uint)aux_cfg.z,
         (int)N_k - (int)N_q
     }};
@@ -700,7 +755,7 @@ inline uint tbl_iter_start(
         : (base_direct + iter * bi);
 }}
 
-// block-sparse table builder kernels (1 simdgroup = 32 lanes per outer block)
+// block-sparse table builder kernels (1 simdgroup = 32 lanes per outer block, O(1) tile fast-path + smem cache)
 
 template <bool K_OUTER>
 inline void build_block_table_impl(
@@ -710,6 +765,9 @@ inline void build_block_table_impl(
     device const ulong* mask_lo, device const ulong* mask_hi,
     device int* full_idx, device int* full_cnt_out,
     device int* part_idx, device int* part_cnt_out,
+    threadgroup int* out_a, threadgroup int* out_b, threadgroup uchar* out_ex,
+    threadgroup ulong* out_lo, threadgroup ulong* out_hi,
+    threadgroup int* in_a, threadgroup int* in_b, threadgroup uchar* in_ex,
     ulong4 dims, ulong4 extra, uint3 tg, uint lane
 ) {{
     const uint N_q = (uint)dims.x, N_k = (uint)dims.y, BM = (uint)dims.z, BN = (uint)dims.w;
@@ -722,32 +780,175 @@ inline void build_block_table_impl(
     if (out_start >= outer_len) return;
 
     const uint out_end = min(out_start + B_OUT, outer_len);
+    const uint out_cnt = out_end - out_start;
     const bool out_full_in = (out_start + B_OUT <= outer_len);
     const ulong b_q = (ulong)b * N_q, b_k = (ulong)b * N_k, b_c = (ulong)b * chunk_stride;
     const ulong base = ((ulong)b * num_out + outer_blk) * num_in;
+
+    int o_a_min = 2147483647, o_a_max = -2147483648;
+    int o_b_min = 2147483647, o_b_max = -2147483648;
+    bool o_ex_any = false;
+
+    for (uint i = lane; i < out_cnt; i += 32u) {{
+        uint g = out_start + i;
+        if (!K_OUTER) {{
+            QMeta qm = load_q_meta(true, g, q_offset, b_q, b_k, b_c, row_end, noisy_blk, excl, chunk_id, role, mask_lo, mask_hi, true);
+            int a_v = (MASK_MODE == MODE_CHUNK) ? qm.ci : qm.re;
+            int b_v = (MASK_MODE == MODE_CHUNK) ? qm.ro : qm.bi;
+            out_a[i] = a_v; out_b[i] = b_v; out_ex[i] = qm.ex ? 1 : 0;
+            out_lo[i] = qm.lo; out_hi[i] = qm.hi;
+            o_a_min = min(o_a_min, a_v); o_a_max = max(o_a_max, a_v);
+            o_b_min = min(o_b_min, b_v); o_b_max = max(o_b_max, b_v);
+            o_ex_any = o_ex_any || qm.ex;
+        }} else {{
+            KMeta km = load_k_meta(true, g, b_k, b_c, noisy_blk, excl, chunk_id, role, mask_lo, mask_hi, true);
+            int a_v = (MASK_MODE == MODE_CHUNK) ? km.ci : km.bi;
+            int b_v = (MASK_MODE == MODE_CHUNK) ? km.ro : 0;
+            out_a[i] = a_v; out_b[i] = b_v; out_ex[i] = km.ex ? 1 : 0;
+            out_lo[i] = km.tlo; out_hi[i] = km.thi;
+            o_a_min = min(o_a_min, a_v); o_a_max = max(o_a_max, a_v);
+            o_b_min = min(o_b_min, b_v); o_b_max = max(o_b_max, b_v);
+            o_ex_any = o_ex_any || km.ex;
+        }}
+    }}
+    SG_SYNC();
+    o_a_min = simd_min(o_a_min); o_a_max = simd_max(o_a_max);
+    o_b_min = simd_min(o_b_min); o_b_max = simd_max(o_b_max);
+    o_ex_any = simd_any(o_ex_any);
+    const bool o_uniform = (o_a_min == o_a_max) && (o_b_min == o_b_max);
+
     uint full_cnt = 0u, part_cnt = 0u;
 
     for (uint in_blk = 0u; in_blk < num_in; ++in_blk) {{
         const uint in_start = in_blk * B_IN, in_end = min(in_start + B_IN, inner_len);
+        const uint in_cnt = in_end - in_start;
         const uint q_start = K_OUTER ? in_start : out_start, q_end = K_OUTER ? in_end : out_end;
-        const uint k_start = K_OUTER ? out_start : in_start, k_len_b = (K_OUTER ? out_end : in_end) - k_start;
-        const uint total = (q_end - q_start) * k_len_b;
-        bool local_any = false, local_all = out_full_in && (in_start + B_IN <= inner_len);
+        const uint k_start = K_OUTER ? out_start : in_start, k_end = K_OUTER ? out_end : in_end;
+        const bool tile_full_in = out_full_in && (in_start + B_IN <= inner_len);
 
-        for (uint idx = lane; idx < total; idx += 32u) {{
-            uint qr_i = idx / k_len_b, kr_i = idx - qr_i * k_len_b;
-            uint gq = q_start + qr_i, gk = k_start + kr_i;
-            QMeta qm = load_q_meta(true, gq, q_offset, b_q, b_k, b_c, row_end, noisy_blk, excl, chunk_id, role, mask_lo, mask_hi, !K_OUTER);
-            KMeta km = load_k_meta(true, gk, b_k, b_c, noisy_blk, excl, chunk_id, role, mask_lo, mask_hi, K_OUTER);
-            bool ok = eval_structured_pair(gq, gk, q_offset, qm, km, K_OUTER, chunk_attn, b, chunk_stride);
-            local_any = local_any || ok;
-            local_all = local_all && ok;
+        int i_a_min = 2147483647, i_a_max = -2147483648;
+        int i_b_min = 2147483647, i_b_max = -2147483648;
+        bool i_ex_any = false;
+
+        if (lane < in_cnt) {{
+            uint g = in_start + lane;
+            if (!K_OUTER) {{
+                int a_v = (MASK_MODE == MODE_CHUNK) ? chunk_id[b_k + g] : ((MASK_MODE == MODE_BLOCK_CAUSAL) ? noisy_blk[b_k + g] : 0);
+                int b_v = (MASK_MODE == MODE_CHUNK) ? role[b_k + g] : 0;
+                uchar ex_v = HAS_RE_EXCL ? excl[b_k + g] : 0;
+                in_a[lane] = a_v; in_b[lane] = b_v; in_ex[lane] = ex_v;
+                i_a_min = a_v; i_a_max = a_v; i_b_min = b_v; i_b_max = b_v; i_ex_any = (ex_v != 0);
+            }} else {{
+                int a_v = (MASK_MODE == MODE_CHUNK) ? chunk_id[b_k + g + q_offset] : row_end[b_q + g];
+                int b_v = (MASK_MODE == MODE_CHUNK) ? role[b_k + g + q_offset] : ((MASK_MODE == MODE_BLOCK_CAUSAL) ? noisy_blk[b_k + g + q_offset] : -1);
+                uchar ex_v = HAS_RE_EXCL ? excl[b_k + g + q_offset] : 0;
+                in_a[lane] = a_v; in_b[lane] = b_v; in_ex[lane] = ex_v;
+                i_a_min = a_v; i_a_max = a_v; i_b_min = b_v; i_b_max = b_v; i_ex_any = (ex_v != 0);
+            }}
+        }}
+        SG_SYNC();
+        i_a_min = simd_min(i_a_min); i_a_max = simd_max(i_a_max);
+        i_b_min = simd_min(i_b_min); i_b_max = simd_max(i_b_max);
+        i_ex_any = simd_any(i_ex_any);
+
+        // O(1) fast-path classification (state: 0=empty, 1=partial, 2=full, 3=need_exact)
+        int state = 3;
+        const bool no_self_overlap = (k_start >= q_end + q_offset) || (k_end <= q_start + q_offset);
+
+        if (MASK_MODE == MODE_ROW_END) {{
+            int r_min = K_OUTER ? i_a_min : o_a_min;
+            int r_max = K_OUTER ? i_a_max : o_a_max;
+            bool q_has_ex = K_OUTER ? i_ex_any : o_ex_any;
+            bool k_has_ex = K_OUTER ? o_ex_any : i_ex_any;
+            if (((int)k_start >= r_max) && (!q_has_ex || no_self_overlap)) {{
+                state = 0;
+            }} else if (tile_full_in && ((int)k_end <= r_min) && !q_has_ex && !k_has_ex) {{
+                state = 2;
+            }}
+        }} else if (MASK_MODE == MODE_BLOCK_CAUSAL) {{
+            int r_min  = K_OUTER ? i_a_min : o_a_min;
+            int r_max  = K_OUTER ? i_a_max : o_a_max;
+            int qb_min = K_OUTER ? i_b_min : o_b_min;
+            int qb_max = K_OUTER ? i_b_max : o_b_max;
+            int kb_min = K_OUTER ? o_a_min : i_a_min;
+            int kb_max = K_OUTER ? o_a_max : i_a_max;
+            bool q_has_ex = K_OUTER ? i_ex_any : o_ex_any;
+            bool k_has_ex = K_OUTER ? o_ex_any : i_ex_any;
+            bool no_noisy_match = (qb_max < 0) || (kb_max < 0) || (kb_max < qb_min) || (kb_min > qb_max);
+            bool no_pad_self = (qb_min > BC_PAD_C) || no_self_overlap;
+            bool no_ex_self = !q_has_ex || no_self_overlap;
+            bool same_noisy_blk = (qb_min >= 0) && (qb_min == qb_max) && (kb_min == qb_min) && (kb_max == qb_min);
+            if (((int)k_start >= r_max) && no_noisy_match && no_pad_self && no_ex_self) {{
+                state = 0;
+            }} else if (tile_full_in && !q_has_ex && !k_has_ex && (qb_min > BC_PAD_C) && (((int)k_end <= r_min) || same_noisy_blk)) {{
+                state = 2;
+            }}
+        }} else {{
+            // MODE_CHUNK uniform fast-path
+            if (o_uniform && (i_a_min == i_a_max) && (i_b_min == i_b_max)) {{
+                int qc0 = K_OUTER ? i_a_min : o_a_min;
+                int qr0 = K_OUTER ? i_b_min : o_b_min;
+                int kc0 = K_OUTER ? o_a_min : i_a_min;
+                int kr0 = K_OUTER ? o_b_min : i_b_min;
+                if (qr0 == ROLE_PAD_C) {{
+                    state = no_self_overlap ? 0 : 1;
+                }} else if (kr0 == ROLE_PAD_C) {{
+                    state = 0;
+                }} else {{
+                    uint qi_s = (uint)max(qc0, 0), kj_s = (uint)max(kc0, 0);
+                    ulong ca_off = (ulong)b * ((ulong)chunk_stride * chunk_stride) + (ulong)qi_s * chunk_stride + kj_s;
+                    bool cross = (chunk_attn[ca_off] != 0);
+                    if (qc0 != kc0) {{
+                        state = (kr0 == ROLE_NOISY_C || !cross) ? 0 : (tile_full_in ? 2 : 1);
+                    }} else if (!cross) {{
+                        state = 0;
+                    }} else if (qr0 == ROLE_NOISY_C) {{
+                        bool ok = (kr0 == ROLE_NOISY_C) || (kr0 == ROLE_CAUSAL_C);
+                        state = ok ? (tile_full_in ? 2 : 1) : 0;
+                    }} else if (kr0 == ROLE_NOISY_C) {{
+                        state = 0;
+                    }} else if (qr0 == ROLE_BIDIR_C && kr0 == ROLE_BIDIR_C) {{
+                        state = tile_full_in ? 2 : 1;
+                    }} else if (k_start > (q_end - 1u + q_offset)) {{
+                        state = 0;
+                    }} else if (tile_full_in && (k_end - 1u <= q_start + q_offset)) {{
+                        state = 2;
+                    }} else {{
+                        state = 1;
+                    }}
+                }}
+            }}
         }}
 
-        bool any_v = simd_any(local_any), all_v = simd_all(local_all);
+        if (state == 3) {{
+            const uint k_len_b = k_end - k_start;
+            const uint total = (q_end - q_start) * k_len_b;
+            bool local_any = false, local_all = tile_full_in;
+
+            for (uint idx = lane; idx < total; idx += 32u) {{
+                uint qr_i = idx / k_len_b, kr_i = idx - qr_i * k_len_b;
+                uint gq = q_start + qr_i, gk = k_start + kr_i;
+                QMeta qm;
+                KMeta km;
+                if (!K_OUTER) {{
+                    qm = {{ (MASK_MODE == MODE_CHUNK) ? 0 : out_a[qr_i], (MASK_MODE == MODE_BLOCK_CAUSAL) ? out_b[qr_i] : -1, out_ex[qr_i] != 0, (MASK_MODE == MODE_CHUNK) ? out_a[qr_i] : 0, (MASK_MODE == MODE_CHUNK) ? out_b[qr_i] : 0, out_lo[qr_i], out_hi[qr_i] }};
+                    km = {{ (MASK_MODE == MODE_BLOCK_CAUSAL) ? in_a[kr_i] : -1, in_ex[kr_i] != 0, (MASK_MODE == MODE_CHUNK) ? in_a[kr_i] : 0, (MASK_MODE == MODE_CHUNK) ? in_b[kr_i] : 0, 0ul, 0ul }};
+                }} else {{
+                    qm = {{ (MASK_MODE == MODE_CHUNK) ? 0 : in_a[qr_i], (MASK_MODE == MODE_BLOCK_CAUSAL) ? in_b[qr_i] : -1, in_ex[qr_i] != 0, (MASK_MODE == MODE_CHUNK) ? in_a[qr_i] : 0, (MASK_MODE == MODE_CHUNK) ? in_b[qr_i] : 0, 0ul, 0ul }};
+                    km = {{ (MASK_MODE == MODE_BLOCK_CAUSAL) ? out_a[kr_i] : -1, out_ex[kr_i] != 0, (MASK_MODE == MODE_CHUNK) ? out_a[kr_i] : 0, (MASK_MODE == MODE_CHUNK) ? out_b[kr_i] : 0, out_lo[kr_i], out_hi[kr_i] }};
+                }}
+                bool ok = eval_structured_pair(gq, gk, q_offset, qm, km, K_OUTER, chunk_attn, b, chunk_stride);
+                local_any = local_any || ok;
+                local_all = local_all && ok;
+            }}
+
+            bool any_v = simd_any(local_any), all_v = simd_all(local_all);
+            state = all_v ? 2 : (any_v ? 1 : 0);
+        }}
+
         if (lane == 0u) {{
-            if (all_v)      full_idx[base + full_cnt++] = (int)in_blk;
-            else if (any_v) part_idx[base + part_cnt++] = (int)in_blk;
+            if (state == 2)      full_idx[base + full_cnt++] = (int)in_blk;
+            else if (state == 1) part_idx[base + part_cnt++] = (int)in_blk;
         }}
     }}
 
@@ -768,9 +969,20 @@ kernel void build_kv_block_table(
     constant ulong4& dims [[buffer(12)]], constant ulong4& extra [[buffer(13)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    threadgroup int out_a[64];
+    threadgroup int out_b[64];
+    threadgroup uchar out_ex[64];
+    threadgroup ulong out_lo[64];
+    threadgroup ulong out_hi[64];
+    threadgroup int in_a[32];
+    threadgroup int in_b[32];
+    threadgroup uchar in_ex[32];
+
     build_block_table_impl<false>(
         row_end, noisy_blk, excl, chunk_id, role, chunk_attn, chunk_mask_lo, chunk_mask_hi,
-        kv_full_idx, kv_full_cnt, kv_part_idx, kv_part_cnt, dims, extra, tg, lane
+        kv_full_idx, kv_full_cnt, kv_part_idx, kv_part_cnt,
+        out_a, out_b, out_ex, out_lo, out_hi, in_a, in_b, in_ex,
+        dims, extra, tg, lane
     );
 }}
 
@@ -784,13 +996,24 @@ kernel void build_q_block_table(
     constant ulong4& dims [[buffer(12)]], constant ulong4& extra [[buffer(13)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {{
+    threadgroup int out_a[64];
+    threadgroup int out_b[64];
+    threadgroup uchar out_ex[64];
+    threadgroup ulong out_lo[64];
+    threadgroup ulong out_hi[64];
+    threadgroup int in_a[32];
+    threadgroup int in_b[32];
+    threadgroup uchar in_ex[32];
+
     build_block_table_impl<true>(
         row_end, noisy_blk, excl, chunk_id, role, chunk_attn, chunk_mask_t_lo, chunk_mask_t_hi,
-        q_full_idx, q_full_cnt, q_part_idx, q_part_cnt, dims, extra, tg, lane
+        q_full_idx, q_full_cnt, q_part_idx, q_part_cnt,
+        out_a, out_b, out_ex, out_lo, out_hi, in_a, in_b, in_ex,
+        dims, extra, tg, lane
     );
 }}
 
-// forward kernel: FA4 conditional rescaling (tau = 8 in log2), block-sparse full/partial split
+// forward kernel: FA4 conditional rescaling (tau = 8 in log2), block-sparse full/partial split, strided qkv
 
 kernel void flash_fwd(
     device const T* Q [[buffer(0)]], device const T* K [[buffer(1)]], device const T* V [[buffer(2)]],
@@ -804,6 +1027,8 @@ kernel void flash_fwd(
     device const int* kv_part_idx [[buffer(16)]], device const int* kv_part_cnt [[buffer(17)]],
     constant ulong4& dims [[buffer(18)]], constant ulong4& mask_cfg [[buffer(19)]],
     constant ulong4& aux_cfg [[buffer(20)]], constant float4& f_cfg [[buffer(21)]],
+    constant ulong4& q_strides [[buffer(22)]], constant ulong4& k_strides [[buffer(23)]],
+    constant ulong4& v_strides [[buffer(24)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -814,13 +1039,31 @@ kernel void flash_fwd(
     if (q_start >= cfg.N_q) return;
 
     const uint head_q = tg.y, b = tg.z, head_kv = head_q / (cfg.H_q / cfg.H_kv);
-    const ulong q_off = (ulong)(b * cfg.H_q + head_q) * cfg.N_q, kv_off = (ulong)(b * cfg.H_kv + head_kv) * cfg.N_k;
-
-    device const T* Q_ptr = Q + q_off * D_QK;
-    device const T* K_ptr = K + kv_off * D_QK;
-    device const T* V_ptr = V + kv_off * D_V;
+    const ulong q_off = (ulong)(b * cfg.H_q + head_q) * cfg.N_q;
     device T* O_ptr = O + q_off * D_V;
     device float* L_ptr = L + q_off;
+
+    const uint2 coord = sg_lane_coord(lane);
+    const uint q_row = q_start + sg * 8u + coord.x;
+    const bool q_in = (q_row < cfg.N_q);
+
+    simdgroup_matrix<float, 8, 8> o_frag[DK_V];
+    zero_acc<DK_V>(o_frag);
+
+    const ulong tbl_row = ((ulong)b * cfg.num_m + q_blk) * cfg.num_n;
+    const uint n_full = USE_BLOCK_TBL ? (uint)kv_full_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
+    const uint n_part = USE_BLOCK_TBL ? (uint)kv_part_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
+    const uint n_iters = q_outer_iters(q_start, FWD_BO, FWD_BI, cfg, n_full, n_part);
+
+    if (n_iters == 0u) {{
+        if (coord.y == 0u && q_in) L_ptr[q_row] = INFINITY;
+        store_sg_tile<true>(o_frag, O_ptr, q_start + sg * 8u, cfg.N_q, coord, 0.0f);
+        return;
+    }}
+
+    device const T* Q_ptr = Q + (ulong)b * q_strides.x + (ulong)head_q * q_strides.y;
+    device const T* K_ptr = K + (ulong)b * k_strides.x + (ulong)head_kv * k_strides.y;
+    device const T* V_ptr = V + (ulong)b * v_strides.x + (ulong)head_kv * v_strides.y;
 
     alignas(16) threadgroup T smem_a[FWD_BI * (FWD_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
     alignas(16) threadgroup T smem_b[FWD_ALIAS ? 1 : FWD_BI * D_V_STRIDE];
@@ -831,32 +1074,20 @@ kernel void flash_fwd(
     threadgroup union {{ T probs[8 * FWD_SS]; float diag[64]; }} sg_scratch[FWD_NSG];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK];
-    load_sg_frags<FWD_BO, FWD_BI, FWD_TG, false>(Q_ptr, smem_a, q_frag, q_start, cfg.N_q, sg, tid);
+    load_sg_frags<FWD_BO, FWD_BI, FWD_TG, false>(Q_ptr, q_strides.z, smem_a, q_frag, q_start, cfg.N_q, sg, tid);
 
-    simdgroup_matrix<float, 8, 8> o_frag[DK_V];
-    zero_acc<DK_V>(o_frag);
-
-    const uint2 coord = sg_lane_coord(lane);
-    const uint q_row = q_start + sg * 8u + coord.x;
-    const bool q_in = (q_row < cfg.N_q);
     float run_max = -INFINITY, run_sum = 0.0f;
-
     threadgroup T* p_row = sg_scratch[sg].probs + coord.x * FWD_SS + coord.y;
 
     const ulong b_q = (ulong)b * cfg.N_q, b_k = (ulong)b * cfg.N_k, b_c = (ulong)b * cfg.chunk_stride;
     const QMeta qm = load_q_meta(q_in, q_row, cfg.q_offset, b_q, b_k, b_c, row_end, noisy_blk, excl, chunk_id, role, chunk_mask_lo, chunk_mask_hi, true);
 
-    const ulong tbl_row = ((ulong)b * cfg.num_m + q_blk) * cfg.num_n;
-    const uint n_full = USE_BLOCK_TBL ? (uint)kv_full_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
-    const uint n_part = USE_BLOCK_TBL ? (uint)kv_part_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
-    const uint n_iters = q_outer_iters(q_start, FWD_BO, FWD_BI, cfg, n_full, n_part);
-
     for (uint iter = 0u; iter < n_iters; ++iter) {{
         const bool is_tbl_full = USE_BLOCK_TBL && (iter < n_full);
         const uint k_start = tbl_iter_start(iter, n_full, 0u, FWD_BI, tbl_row, kv_full_idx, kv_part_idx);
 
-        load_tile<FWD_BI, FWD_TG, false>(K_ptr, smem_a, k_start, cfg.N_k, tid);
-        if (!FWD_ALIAS) load_tile<FWD_BI, FWD_TG, true>(V_ptr, smem_v, k_start, cfg.N_k, tid);
+        load_tile<FWD_BI, FWD_TG, false>(K_ptr, k_strides.z, smem_a, k_start, cfg.N_k, tid);
+        if (!FWD_ALIAS) load_tile<FWD_BI, FWD_TG, true>(V_ptr, v_strides.z, smem_v, k_start, cfg.N_k, tid);
         if (USE_BLOCK_TBL && !is_tbl_full && tid < FWD_BI)
             load_k_meta_smem(tid, k_start, cfg.N_k, b_k, noisy_blk, excl, chunk_id, role, smem_k_a, smem_k_b, smem_k_ex);
         SYNC();
@@ -866,7 +1097,7 @@ kernel void flash_fwd(
 
         if (FWD_ALIAS) {{
             SYNC();
-            load_tile<FWD_BI, FWD_TG, true>(V_ptr, smem_v, k_start, cfg.N_k, tid);
+            load_tile<FWD_BI, FWD_TG, true>(V_ptr, v_strides.z, smem_v, k_start, cfg.N_k, tid);
         }}
 
         const bool interior = is_interior_tile(is_tbl_full, q_start + FWD_BO, k_start + FWD_BI, q_start, cfg);
@@ -951,13 +1182,16 @@ kernel void flash_fwd(
 kernel void flash_bwd_delta(
     device const T* O [[buffer(0)]], device const T* dO [[buffer(1)]], device float* D_out [[buffer(2)]],
     constant uint& N_q [[buffer(3)]], constant uint& H_q [[buffer(4)]],
+    constant ulong4& do_strides [[buffer(5)]],
     uint3 tg [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]]
 ) {{
     if (tg.x >= N_q) return;
     const ulong row_idx = (ulong)(tg.z * H_q + tg.y) * N_q + tg.x;
+    device const T* o_row = O + row_idx * D_V;
+    device const T* do_row = dO + (ulong)tg.z * do_strides.x + (ulong)tg.y * do_strides.y + (ulong)tg.x * do_strides.z;
     float sum = 0.0f;
     for (uint d = lane; d < D_V; d += 32u)
-        sum += float(O[row_idx * D_V + d]) * float(dO[row_idx * D_V + d]);
+        sum += float(o_row[d]) * float(do_row[d]);
     sum = simd_sum(sum);
     if (lane == 0u) D_out[row_idx] = sum;
 }}
@@ -976,6 +1210,8 @@ kernel void flash_bwd_dq(
     device const int* kv_part_idx [[buffer(18)]], device const int* kv_part_cnt [[buffer(19)]],
     constant ulong4& dims [[buffer(20)]], constant ulong4& mask_cfg [[buffer(21)]],
     constant ulong4& aux_cfg [[buffer(22)]], constant float4& f_cfg [[buffer(23)]],
+    constant ulong4& q_strides [[buffer(24)]], constant ulong4& k_strides [[buffer(25)]],
+    constant ulong4& v_strides [[buffer(26)]], constant ulong4& do_strides [[buffer(27)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -986,12 +1222,7 @@ kernel void flash_bwd_dq(
     if (q_start >= cfg.N_q) return;
 
     const uint head_q = tg.y, b = tg.z, head_kv = head_q / (cfg.H_q / cfg.H_kv);
-    const ulong q_off = (ulong)(b * cfg.H_q + head_q) * cfg.N_q, kv_off = (ulong)(b * cfg.H_kv + head_kv) * cfg.N_k;
-
-    device const T* Q_ptr = Q + q_off * D_QK;
-    device const T* dO_ptr = dO + q_off * D_V;
-    device const T* K_ptr = K + kv_off * D_QK;
-    device const T* V_ptr = V + kv_off * D_V;
+    const ulong q_off = (ulong)(b * cfg.H_q + head_q) * cfg.N_q;
     device T* dQ_ptr = dQ + q_off * D_QK;
 
     simdgroup_matrix<float, 8, 8> dq_acc[DK_QK];
@@ -1001,10 +1232,16 @@ kernel void flash_bwd_dq(
     const ulong tbl_row = ((ulong)b * cfg.num_m + q_blk) * cfg.num_n;
     const uint n_full = USE_BLOCK_TBL ? (uint)kv_full_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
     const uint n_part = USE_BLOCK_TBL ? (uint)kv_part_cnt[(ulong)b * cfg.num_m + q_blk] : 0u;
-    if (USE_BLOCK_TBL && (n_full + n_part) == 0u) {{
+    const uint n_iters = q_outer_iters(q_start, DQ_BO, DQ_BI, cfg, n_full, n_part);
+    if (n_iters == 0u) {{
         store_sg_tile<false>(dq_acc, dQ_ptr, q_start + sg * 8u, cfg.N_q, coord, scale);
         return;
     }}
+
+    device const T* Q_ptr  = Q  + (ulong)b * q_strides.x  + (ulong)head_q  * q_strides.y;
+    device const T* dO_ptr = dO + (ulong)b * do_strides.x + (ulong)head_q  * do_strides.y;
+    device const T* K_ptr  = K  + (ulong)b * k_strides.x  + (ulong)head_kv * k_strides.y;
+    device const T* V_ptr  = V  + (ulong)b * v_strides.x  + (ulong)head_kv * v_strides.y;
 
     alignas(16) threadgroup T smem_a[DQ_BI * (DQ_ALIAS ? D_MAX_STRIDE : D_QK_STRIDE)];
     alignas(16) threadgroup T smem_b[DQ_ALIAS ? 1 : DQ_BI * D_V_STRIDE];
@@ -1015,8 +1252,8 @@ kernel void flash_bwd_dq(
     threadgroup T smem_p[DQ_NSG * 8 * DQ_SS];
 
     simdgroup_matrix<T, 8, 8> q_frag[DK_QK], do_frag[DK_V];
-    load_sg_frags<DQ_BO, DQ_BI, DQ_TG, false>(Q_ptr, smem_a, q_frag, q_start, cfg.N_q, sg, tid);
-    load_sg_frags<DQ_BO, DQ_BI, DQ_TG, true>(dO_ptr, smem_v, do_frag, q_start, cfg.N_q, sg, tid);
+    load_sg_frags<DQ_BO, DQ_BI, DQ_TG, false>(Q_ptr, q_strides.z, smem_a, q_frag, q_start, cfg.N_q, sg, tid);
+    load_sg_frags<DQ_BO, DQ_BI, DQ_TG, true>(dO_ptr, do_strides.z, smem_v, do_frag, q_start, cfg.N_q, sg, tid);
 
     const uint q_row = q_start + sg * 8u + coord.x;
     const bool q_in = (q_row < cfg.N_q);
@@ -1028,14 +1265,13 @@ kernel void flash_bwd_dq(
 
     const ulong b_q = (ulong)b * cfg.N_q, b_k = (ulong)b * cfg.N_k, b_c = (ulong)b * cfg.chunk_stride;
     const QMeta qm = load_q_meta(q_in, q_row, cfg.q_offset, b_q, b_k, b_c, row_end, noisy_blk, excl, chunk_id, role, chunk_mask_lo, chunk_mask_hi, true);
-    const uint n_iters = q_outer_iters(q_start, DQ_BO, DQ_BI, cfg, n_full, n_part);
 
     for (uint iter = 0u; iter < n_iters; ++iter) {{
         const bool is_tbl_full = USE_BLOCK_TBL && (iter < n_full);
         const uint k_start = tbl_iter_start(iter, n_full, 0u, DQ_BI, tbl_row, kv_full_idx, kv_part_idx);
 
-        load_tile<DQ_BI, DQ_TG, true>(V_ptr, smem_v, k_start, cfg.N_k, tid);
-        if (!DQ_ALIAS) load_tile<DQ_BI, DQ_TG, false>(K_ptr, smem_a, k_start, cfg.N_k, tid);
+        load_tile<DQ_BI, DQ_TG, true>(V_ptr, v_strides.z, smem_v, k_start, cfg.N_k, tid);
+        if (!DQ_ALIAS) load_tile<DQ_BI, DQ_TG, false>(K_ptr, k_strides.z, smem_a, k_start, cfg.N_k, tid);
         if (USE_BLOCK_TBL && !is_tbl_full && tid < DQ_BI)
             load_k_meta_smem(tid, k_start, cfg.N_k, b_k, noisy_blk, excl, chunk_id, role, smem_k_a, smem_k_b, smem_k_ex);
         SYNC();
@@ -1045,26 +1281,37 @@ kernel void flash_bwd_dq(
 
         if (DQ_ALIAS) {{
             SYNC();
-            load_tile<DQ_BI, DQ_TG, false>(K_ptr, smem_a, k_start, cfg.N_k, tid);
+            load_tile<DQ_BI, DQ_TG, false>(K_ptr, k_strides.z, smem_a, k_start, cfg.N_k, tid);
             SYNC();
         }}
 
         mma_nt<DQ_BT, false>(q_frag, smem_a, s_frag);
         const bool interior = is_interior_tile(is_tbl_full, q_start + DQ_BO, k_start + DQ_BI, q_start, cfg);
 
-        #pragma unroll
-        for (uint t = 0; t < DQ_BT; ++t) {{
+        if (interior && !HAS_SOFTCLAMP) {{
             #pragma unroll
-            for (uint e = 0; e < 2u; ++e) {{
-                uint c = t * 8u + coord.y + e;
-                bool ok = eval_pair_q_outer(interior, q_in, q_row, k_start + c, c, cfg, qm, smem_k_a, smem_k_b, smem_k_ex, chunk_attn, dense_mask, b, head_q);
-                if (!ok) {{
-                    p_row[t * 8u + e] = T(0.0f);
-                    continue;
+            for (uint t = 0; t < DQ_BT; ++t) {{
+                #pragma unroll
+                for (uint e = 0; e < 2u; ++e) {{
+                    float prob = fast::exp2(fma(s_frag[t].thread_elements()[e], scale_log2e, -lse_i));
+                    p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - delta_i));
                 }}
-                float sec2;
-                float prob = eval_prob_and_sec2(s_frag[t].thread_elements()[e], lse_i, scale_log2e, scale_inv_cap, cap_log2e, sec2);
-                p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - delta_i) * sec2);
+            }}
+        }} else {{
+            #pragma unroll
+            for (uint t = 0; t < DQ_BT; ++t) {{
+                #pragma unroll
+                for (uint e = 0; e < 2u; ++e) {{
+                    uint c = t * 8u + coord.y + e;
+                    bool ok = eval_pair_q_outer(interior, q_in, q_row, k_start + c, c, cfg, qm, smem_k_a, smem_k_b, smem_k_ex, chunk_attn, dense_mask, b, head_q);
+                    if (!ok) {{
+                        p_row[t * 8u + e] = T(0.0f);
+                        continue;
+                    }}
+                    float sec2;
+                    float prob = eval_prob_and_sec2(s_frag[t].thread_elements()[e], lse_i, scale_log2e, scale_inv_cap, cap_log2e, sec2);
+                    p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - delta_i) * sec2);
+                }}
             }}
         }}
 
@@ -1093,6 +1340,7 @@ inline void bwd_dkv_impl(
     threadgroup int* smem_q_a, threadgroup int* smem_q_b, threadgroup uchar* smem_q_ex,
     threadgroup T* smem_p,
     ulong4 dims, ulong4 mask_cfg, ulong4 aux_cfg, float4 f_cfg,
+    ulong4 q_strides, ulong4 k_strides, ulong4 v_strides, ulong4 do_strides,
     uint3 tg, uint tid, uint sg, uint lane
 ) {{
     const LaunchCfg cfg = unpack_cfg(dims, mask_cfg, aux_cfg);
@@ -1113,16 +1361,21 @@ inline void bwd_dkv_impl(
     const ulong tbl_col = ((ulong)b * cfg.num_n + k_blk) * cfg.num_m;
     const uint m_full = USE_BLOCK_TBL ? (uint)q_full_cnt[(ulong)b * cfg.num_n + k_blk] : 0u;
     const uint m_part = USE_BLOCK_TBL ? (uint)q_part_cnt[(ulong)b * cfg.num_n + k_blk] : 0u;
-    if (USE_BLOCK_TBL && (m_full + m_part) == 0u) {{
+    const uint q_lo_direct = k_outer_q_lo(k_start, DKV_BI, cfg.causal_offset);
+    const uint n_iters = USE_BLOCK_TBL ? (m_full + m_part) : ((q_lo_direct < cfg.N_q) ? ((cfg.N_q - q_lo_direct + DKV_BI - 1u) / DKV_BI) : 0u);
+    if (n_iters == 0u) {{
         if (DO_DV) store_sg_tile<true>(dv_acc, dV + kv_off * D_V, k_start + sg * 8u, cfg.N_k, coord, 1.0f);
         if (DO_DK) store_sg_tile<false>(dk_acc, dK + kv_off * D_QK, k_start + sg * 8u, cfg.N_k, coord, scale);
         return;
     }}
 
+    device const T* K_ptr = K + (ulong)b * k_strides.x + (ulong)head_kv * k_strides.y;
+    device const T* V_ptr = V + (ulong)b * v_strides.x + (ulong)head_kv * v_strides.y;
+
     simdgroup_matrix<T, 8, 8> k_frag[DK_QK];
     simdgroup_matrix<T, 8, 8> v_frag[DO_DK ? DK_V : 1];
-    load_sg_frags<DKV_BO, DKV_BI, DKV_TG, false>(K + kv_off * D_QK, smem_a, k_frag, k_start, cfg.N_k, sg, tid);
-    if (DO_DK) load_sg_frags<DKV_BO, DKV_BI, DKV_TG, true>(V + kv_off * D_V, smem_do, v_frag, k_start, cfg.N_k, sg, tid);
+    load_sg_frags<DKV_BO, DKV_BI, DKV_TG, false>(K_ptr, k_strides.z, smem_a, k_frag, k_start, cfg.N_k, sg, tid);
+    if (DO_DK) load_sg_frags<DKV_BO, DKV_BI, DKV_TG, true>(V_ptr, v_strides.z, smem_do, v_frag, k_start, cfg.N_k, sg, tid);
 
     const uint k_row = k_start + sg * 8u + coord.x;
     const bool k_in = (k_row < cfg.N_k);
@@ -1132,14 +1385,11 @@ inline void bwd_dkv_impl(
     const ulong b_q = (ulong)b * cfg.N_q, b_k = (ulong)b * cfg.N_k, b_c = (ulong)b * cfg.chunk_stride;
     const KMeta km = load_k_meta(k_in, k_row, b_k, b_c, noisy_blk, excl, chunk_id, role, chunk_mask_t_lo, chunk_mask_t_hi, true);
 
-    const uint q_lo_direct = k_outer_q_lo(k_start, DKV_BI, cfg.causal_offset);
-    const uint n_iters = USE_BLOCK_TBL ? (m_full + m_part) : ((q_lo_direct < cfg.N_q) ? ((cfg.N_q - q_lo_direct + DKV_BI - 1u) / DKV_BI) : 0u);
-
     for (uint g = 0u; g < group_size; ++g) {{
         const uint head_q = head_kv * group_size + g;
         const ulong q_off = (ulong)(b * cfg.H_q + head_q) * cfg.N_q;
-        device const T* Q_ptr = Q + q_off * D_QK;
-        device const T* dO_ptr = dO + q_off * D_V;
+        device const T* Q_ptr  = Q  + (ulong)b * q_strides.x  + (ulong)head_q * q_strides.y;
+        device const T* dO_ptr = dO + (ulong)b * do_strides.x + (ulong)head_q * do_strides.y;
 
         for (uint iter = 0u; iter < n_iters; ++iter) {{
             const bool is_tbl_full = USE_BLOCK_TBL && (iter < m_full);
@@ -1158,10 +1408,10 @@ inline void bwd_dkv_impl(
             const bool dv_only_alias = DO_DV && !DO_DK && DKV_ALIAS;
 
             if (dk_only_alias) {{
-                load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, q_start, cfg.N_q, tid);
+                load_tile<DKV_BI, DKV_TG, true>(dO_ptr, do_strides.z, smem_do, q_start, cfg.N_q, tid);
             }} else {{
-                load_tile<DKV_BI, DKV_TG, false>(Q_ptr, smem_a, q_start, cfg.N_q, tid);
-                if (!dv_only_alias) load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, q_start, cfg.N_q, tid);
+                load_tile<DKV_BI, DKV_TG, false>(Q_ptr, q_strides.z, smem_a, q_start, cfg.N_q, tid);
+                if (!dv_only_alias) load_tile<DKV_BI, DKV_TG, true>(dO_ptr, do_strides.z, smem_do, q_start, cfg.N_q, tid);
             }}
             SYNC();
 
@@ -1171,7 +1421,7 @@ inline void bwd_dkv_impl(
             if (dk_only_alias) {{
                 mma_nt<DKV_BT, true>(v_frag, smem_do, dp_frag);
                 SYNC();
-                load_tile<DKV_BI, DKV_TG, false>(Q_ptr, smem_a, q_start, cfg.N_q, tid);
+                load_tile<DKV_BI, DKV_TG, false>(Q_ptr, q_strides.z, smem_a, q_start, cfg.N_q, tid);
                 SYNC();
                 mma_nt<DKV_BT, false>(k_frag, smem_a, s_frag);
             }} else {{
@@ -1179,31 +1429,48 @@ inline void bwd_dkv_impl(
                 if (DO_DK) mma_nt<DKV_BT, true>(v_frag, smem_do, dp_frag);
                 if (dv_only_alias) {{
                     SYNC();
-                    load_tile<DKV_BI, DKV_TG, true>(dO_ptr, smem_do, q_start, cfg.N_q, tid);
+                    load_tile<DKV_BI, DKV_TG, true>(dO_ptr, do_strides.z, smem_do, q_start, cfg.N_q, tid);
                 }}
             }}
 
             const bool interior = is_interior_tile(is_tbl_full, q_start + DKV_BI, k_start + DKV_BO, q_start, cfg);
             float prob_sec2[(DO_DK && DO_DV) ? (DKV_BT * 2) : 1];
 
-            #pragma unroll
-            for (uint t = 0; t < DKV_BT; ++t) {{
+            if (interior && !HAS_SOFTCLAMP) {{
                 #pragma unroll
-                for (uint e = 0; e < 2u; ++e) {{
-                    uint c = t * 8u + coord.y + e;
-                    bool ok = eval_pair_k_outer(interior, k_in, q_start + c, k_row, c, cfg, km, smem_q_a, smem_q_b, smem_q_ex, chunk_attn, dense_mask, b, head_q);
-                    if (!ok) {{
-                        p_row[t * 8u + e] = T(0.0f);
-                        if (DO_DK && DO_DV) prob_sec2[t * 2u + e] = 0.0f;
-                        continue;
+                for (uint t = 0; t < DKV_BT; ++t) {{
+                    #pragma unroll
+                    for (uint e = 0; e < 2u; ++e) {{
+                        uint c = t * 8u + coord.y + e;
+                        float prob = fast::exp2(fma(s_frag[t].thread_elements()[e], scale_log2e, -smem_lse[c]));
+                        if (DO_DV) {{
+                            p_row[t * 8u + e] = T(prob);
+                            if (DO_DK) prob_sec2[t * 2u + e] = prob;
+                        }} else {{
+                            p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - smem_delta[c]));
+                        }}
                     }}
-                    float sec2;
-                    float prob = eval_prob_and_sec2(s_frag[t].thread_elements()[e], smem_lse[c], scale_log2e, scale_inv_cap, cap_log2e, sec2);
-                    if (DO_DV) {{
-                        p_row[t * 8u + e] = T(prob);
-                        if (DO_DK) prob_sec2[t * 2u + e] = prob * sec2;
-                    }} else {{
-                        p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - smem_delta[c]) * sec2);
+                }}
+            }} else {{
+                #pragma unroll
+                for (uint t = 0; t < DKV_BT; ++t) {{
+                    #pragma unroll
+                    for (uint e = 0; e < 2u; ++e) {{
+                        uint c = t * 8u + coord.y + e;
+                        bool ok = eval_pair_k_outer(interior, k_in, q_start + c, k_row, c, cfg, km, smem_q_a, smem_q_b, smem_q_ex, chunk_attn, dense_mask, b, head_q);
+                        if (!ok) {{
+                            p_row[t * 8u + e] = T(0.0f);
+                            if (DO_DK && DO_DV) prob_sec2[t * 2u + e] = 0.0f;
+                            continue;
+                        }}
+                        float sec2;
+                        float prob = eval_prob_and_sec2(s_frag[t].thread_elements()[e], smem_lse[c], scale_log2e, scale_inv_cap, cap_log2e, sec2);
+                        if (DO_DV) {{
+                            p_row[t * 8u + e] = T(prob);
+                            if (DO_DK) prob_sec2[t * 2u + e] = prob * sec2;
+                        }} else {{
+                            p_row[t * 8u + e] = T(prob * (dp_frag[t].thread_elements()[e] - smem_delta[c]) * sec2);
+                        }}
                     }}
                 }}
             }}
@@ -1245,6 +1512,8 @@ kernel void flash_bwd_dkv(
     device const int* q_part_idx [[buffer(19)]], device const int* q_part_cnt [[buffer(20)]],
     constant ulong4& dims [[buffer(21)]], constant ulong4& mask_cfg [[buffer(22)]],
     constant ulong4& aux_cfg [[buffer(23)]], constant float4& f_cfg [[buffer(24)]],
+    constant ulong4& q_strides [[buffer(25)]], constant ulong4& k_strides [[buffer(26)]],
+    constant ulong4& v_strides [[buffer(27)]], constant ulong4& do_strides [[buffer(28)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1261,7 +1530,7 @@ kernel void flash_bwd_dkv(
         row_end, noisy_blk, excl, chunk_id, role, chunk_attn, chunk_mask_t_lo, chunk_mask_t_hi,
         q_full_idx, q_full_cnt, q_part_idx, q_part_cnt,
         smem_q, smem_do, smem_lse, smem_delta, smem_q_a, smem_q_b, smem_q_ex, smem_p,
-        dims, mask_cfg, aux_cfg, f_cfg, tg, tid, sg, lane
+        dims, mask_cfg, aux_cfg, f_cfg, q_strides, k_strides, v_strides, do_strides, tg, tid, sg, lane
     );
 }}
 
@@ -1278,6 +1547,8 @@ kernel void flash_bwd_dv(
     device const int* q_part_idx [[buffer(16)]], device const int* q_part_cnt [[buffer(17)]],
     constant ulong4& dims [[buffer(18)]], constant ulong4& mask_cfg [[buffer(19)]],
     constant ulong4& aux_cfg [[buffer(20)]], constant float4& f_cfg [[buffer(21)]],
+    constant ulong4& q_strides [[buffer(22)]], constant ulong4& k_strides [[buffer(23)]],
+    constant ulong4& do_strides [[buffer(24)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1294,7 +1565,7 @@ kernel void flash_bwd_dv(
         row_end, noisy_blk, excl, chunk_id, role, chunk_attn, chunk_mask_t_lo, chunk_mask_t_hi,
         q_full_idx, q_full_cnt, q_part_idx, q_part_cnt,
         smem_a, DKV_ALIAS ? smem_a : smem_b, smem_lse, smem_delta, smem_q_a, smem_q_b, smem_q_ex, smem_p,
-        dims, mask_cfg, aux_cfg, f_cfg, tg, tid, sg, lane
+        dims, mask_cfg, aux_cfg, f_cfg, q_strides, k_strides, q_strides, do_strides, tg, tid, sg, lane
     );
 }}
 
@@ -1310,6 +1581,8 @@ kernel void flash_bwd_dk(
     device const int* q_part_idx [[buffer(18)]], device const int* q_part_cnt [[buffer(19)]],
     constant ulong4& dims [[buffer(20)]], constant ulong4& mask_cfg [[buffer(21)]],
     constant ulong4& aux_cfg [[buffer(22)]], constant float4& f_cfg [[buffer(23)]],
+    constant ulong4& q_strides [[buffer(24)]], constant ulong4& k_strides [[buffer(25)]],
+    constant ulong4& v_strides [[buffer(26)]], constant ulong4& do_strides [[buffer(27)]],
     uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
 ) {{
@@ -1326,7 +1599,7 @@ kernel void flash_bwd_dk(
         row_end, noisy_blk, excl, chunk_id, role, chunk_attn, chunk_mask_t_lo, chunk_mask_t_hi,
         q_full_idx, q_full_cnt, q_part_idx, q_part_cnt,
         smem_a, DKV_ALIAS ? smem_a : smem_b, smem_lse, smem_delta, smem_q_a, smem_q_b, smem_q_ex, smem_p,
-        dims, mask_cfg, aux_cfg, f_cfg, tg, tid, sg, lane
+        dims, mask_cfg, aux_cfg, f_cfg, q_strides, k_strides, v_strides, do_strides, tg, tid, sg, lane
     );
 }}
 
@@ -1336,7 +1609,7 @@ kernel void flash_bwd_dk(
 # compilation cache & per-plan MPS block-table cache
 
 @lru_cache(maxsize = 128)
-def compile_mps_kernels(spec: MPSAttnSpec) -> MPSAttnKernels:
+def _compile_mps_kernels_unlocked(spec: MPSAttnSpec) -> MPSAttnKernels:
     _, elem_bytes = DTYPE_TO_MSL[spec.dtype]
     dim_qk_pad = round_up_multiple(spec.dim_qk, 8)
     dim_v_pad = round_up_multiple(spec.dim_v, 8)
@@ -1351,6 +1624,10 @@ def compile_mps_kernels(spec: MPSAttnSpec) -> MPSAttnKernels:
         dq = dq,
         dkv = dkv
     )
+
+def compile_mps_kernels(spec: MPSAttnSpec) -> MPSAttnKernels:
+    with _COMPILE_LOCK:
+        return _compile_mps_kernels_unlocked(spec)
 
 def get_mps_block_table(
     plan: TransfusionAttnPlan,
@@ -1401,6 +1678,18 @@ def get_mps_block_table(
 def tile_launch(num_blocks: int, heads: int, batch: int, tile: TileSpec) -> dict:
     return dict(threads = (num_blocks * tile.threads, heads, batch), group_size = (tile.threads, 1, 1))
 
+class _MPSForwardResult(NamedTuple):
+    q: Tensor
+    k: Tensor
+    v: Tensor
+    out: Tensor
+    lse: Tensor
+    spec: MPSAttnSpec
+    mask_strides: tuple[int, int, int]
+    q_strides: tuple[int, int, int, int]
+    k_strides: tuple[int, int, int, int]
+    v_strides: tuple[int, int, int, int]
+
 def launch_mps_forward(
     q: Tensor,
     k: Tensor,
@@ -1408,15 +1697,27 @@ def launch_mps_forward(
     plan: TransfusionAttnPlan,
     scale: float,
     softclamp_value: float
-) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, MPSAttnSpec, tuple[int, int, int]]:
-    q, k, v = (ensure_aligned(t) for t in (q, k, v))
+) -> _MPSForwardResult:
+    _, elem_bytes = DTYPE_TO_MSL[q.dtype]
+    qk_vec = vec_align_elems(q.shape[-1], round_up_multiple(q.shape[-1], 8), elem_bytes)
+    v_vec = vec_align_elems(v.shape[-1], round_up_multiple(v.shape[-1], 8), elem_bytes)
+
+    q, q_s = ensure_mps_strided(q, qk_vec)
+    k, k_s = ensure_mps_strided(k, qk_vec)
+    v, v_s = ensure_mps_strided(v, v_vec)
+
+    q_strides = (*q_s, 0)
+    k_strides = (*k_s, 0)
+    v_strides = (*v_s, 0)
+
     batch, heads, q_len, _ = shape(q, 'b h n d')
     _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
     device = q.device
 
     plan.validate(batch, heads, q_len, k_len)
     mask_strides = plan.dense_mask_strides(batch, heads, q_len, k_len)
-    spec = MPSAttnSpec.from_plan(q, v, plan, softclamp_value)
+    is_strided = any(not t.is_contiguous() for t in (q, k, v))
+    spec = MPSAttnSpec.from_plan(q, v, plan, softclamp_value, strided = is_strided)
     kernels = compile_mps_kernels(spec)
 
     out = torch.empty((batch, heads, q_len, dim_v), dtype = q.dtype, device = device)
@@ -1441,32 +1742,44 @@ def launch_mps_forward(
         (*mask_strides, plan.chunk_stride),
         (num_m, num_n, plan.q_offset, 0),
         (scale_log2e, scale_inv_cap, cap_log2e, 0.0),
+        q_strides, k_strides, v_strides,
         **tile_launch(num_m, heads, batch, kernels.fwd)
     )
 
-    return q, k, v, out, lse, spec, mask_strides
+    return _MPSForwardResult(q, k, v, out, lse, spec, mask_strides, q_strides, k_strides, v_strides)
 
 class MPSTransfusionAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, plan: TransfusionAttnPlan, scale: float, softclamp_value: float, return_lse: bool):
-        q, k, v, out, lse, spec, mask_strides = launch_mps_forward(q, k, v, plan, scale, softclamp_value)
-        ctx.save_for_backward(q, k, v, out, lse)
+        fwd = launch_mps_forward(q, k, v, plan, scale, softclamp_value)
+        ctx.save_for_backward(fwd.q, fwd.k, fwd.v, fwd.out, fwd.lse)
         ctx.plan = plan
-        ctx.spec = spec
-        ctx.params = (float(scale), float(softclamp_value), mask_strides)
+        ctx.spec = fwd.spec
+        ctx.params = (float(scale), float(softclamp_value), fwd.mask_strides, fwd.q_strides, fwd.k_strides, fwd.v_strides)
         if return_lse:
-            ctx.mark_non_differentiable(lse)
-            return out, lse
+            ctx.mark_non_differentiable(fwd.lse)
+            return fwd.out, fwd.lse
 
-        return out
+        return fwd.out
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        grad_out = ensure_aligned(grad_outputs[0].to(ctx.saved_tensors[0].dtype))
         q, k, v, out, lse = ctx.saved_tensors
         plan: TransfusionAttnPlan = ctx.plan
         spec: MPSAttnSpec = ctx.spec
-        scale, softclamp_value, mask_strides = ctx.params
+        scale, softclamp_value, mask_strides, q_strides, k_strides, v_strides = ctx.params
+
+        _, elem_bytes = DTYPE_TO_MSL[q.dtype]
+        v_vec = vec_align_elems(v.shape[-1], round_up_multiple(v.shape[-1], 8), elem_bytes)
+        go_cast = grad_outputs[0].to(q.dtype)
+
+        if spec.strided:
+            grad_out, do_s = ensure_mps_strided(go_cast, v_vec)
+        else:
+            grad_out = ensure_aligned(go_cast)
+            do_s = (grad_out.stride(0), grad_out.stride(1), grad_out.stride(2))
+
+        do_strides = (*do_s, 0)
 
         batch, heads, q_len, _ = shape(q, 'b h n d')
         _, kv_heads, k_len, _ = shape(v, 'b hkv n d')
@@ -1474,15 +1787,18 @@ class MPSTransfusionAttention(torch.autograd.Function):
 
         kernels = compile_mps_kernels(spec)
 
-        delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = device)
-        kernels.lib.flash_bwd_delta(
-            out, grad_out, delta_vec, q_len, heads,
-            threads = (q_len * 32, heads, batch),
-            group_size = (32, 1, 1)
-        )
-
         need_q, need_k, need_v = ctx.needs_input_grad[:3]
         grad_q = grad_k = grad_v = None
+
+        if need_q or need_k or not kernels.split_dkv:
+            delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = device)
+            kernels.lib.flash_bwd_delta(
+                out, grad_out, delta_vec, q_len, heads, do_strides,
+                threads = (q_len * 32, heads, batch),
+                group_size = (32, 1, 1)
+            )
+        else:
+            delta_vec = dummy_buffers(device)[3]
 
         dims_cfg = (q_len, k_len, heads, kv_heads)
         mask_cfg = (*mask_strides, plan.chunk_stride)
@@ -1499,7 +1815,7 @@ class MPSTransfusionAttention(torch.autograd.Function):
                 kernels.dq.block_outer, kernels.dq.block_inner,
                 device
             )
-            dq_buf = torch.empty_like(q)
+            dq_buf = torch.empty((batch, heads, q_len, q.shape[-1]), dtype = q.dtype, device = device)
 
             kernels.lib.flash_bwd_dq(
                 q, k, v, grad_out, lse, delta_vec, dq_buf,
@@ -1507,6 +1823,7 @@ class MPSTransfusionAttention(torch.autograd.Function):
                 *plan.chunk_bitmask_ptrs(device),
                 *kv_tbl,
                 dims_cfg, mask_cfg, (num_m, num_n, plan.q_offset, 0), f_cfg,
+                q_strides, k_strides, v_strides, do_strides,
                 **tile_launch(num_m, heads, batch, kernels.dq)
             )
             grad_q = dq_buf
@@ -1525,34 +1842,37 @@ class MPSTransfusionAttention(torch.autograd.Function):
             t_masks = plan.chunk_bitmask_ptrs(device, transposed = True)
 
             if not kernels.split_dkv:
-                dk_buf = torch.empty_like(k)
-                dv_buf = torch.empty_like(v)
+                dk_buf = torch.empty((batch, kv_heads, k_len, k.shape[-1]), dtype = k.dtype, device = device)
+                dv_buf = torch.empty((batch, kv_heads, k_len, v.shape[-1]), dtype = v.dtype, device = device)
 
                 kernels.lib.flash_bwd_dkv(
                     q, k, v, grad_out, lse, delta_vec, dk_buf, dv_buf,
                     *struct_bufs, *t_masks, *q_tbl,
                     dims_cfg, mask_cfg, aux_kv, f_cfg,
+                    q_strides, k_strides, v_strides, do_strides,
                     **kv_launch
                 )
                 grad_k = dk_buf if need_k else None
                 grad_v = dv_buf if need_v else None
             else:
                 if need_v:
-                    dv_buf = torch.empty_like(v)
+                    dv_buf = torch.empty((batch, kv_heads, k_len, v.shape[-1]), dtype = v.dtype, device = device)
                     kernels.lib.flash_bwd_dv(
                         q, k, grad_out, lse, dv_buf,
                         *struct_bufs, *t_masks, *q_tbl,
                         dims_cfg, mask_cfg, aux_kv, f_cfg,
+                        q_strides, k_strides, do_strides,
                         **kv_launch
                     )
                     grad_v = dv_buf
 
                 if need_k:
-                    dk_buf = torch.empty_like(k)
+                    dk_buf = torch.empty((batch, kv_heads, k_len, k.shape[-1]), dtype = k.dtype, device = device)
                     kernels.lib.flash_bwd_dk(
                         q, k, v, grad_out, lse, delta_vec, dk_buf,
                         *struct_bufs, *t_masks, *q_tbl,
                         dims_cfg, mask_cfg, aux_kv, f_cfg,
+                        q_strides, k_strides, v_strides, do_strides,
                         **kv_launch
                     )
                     grad_k = dk_buf
@@ -1590,15 +1910,16 @@ def mps_transfusion_attention(
         f'got q={tuple(q.shape)}, k={tuple(k.shape)}, v={tuple(v.shape)}, dtype={q.dtype}, device={q.device}'
     )
 
-    _, _, q_len, dim_qk = shape(q, 'b h n d')
+    batch, _, q_len, dim_qk = shape(q, 'b h n d')
     _, _, k_len, _ = shape(v, 'b hkv n d')
     device = q.device
 
-    if q_len == 0 or k_len == 0:
+    if batch == 0 or q_len == 0 or k_len == 0:
         return empty_attn_out(q, v, q, k, v, return_lse = return_lse)
 
     resolved_plan = resolve_attn_plan(
         k_len,
+        q_len = q_len,
         plan = plan,
         causal = causal,
         row_end = row_end,
@@ -1617,11 +1938,12 @@ def mps_transfusion_attention(
     )
 
     attn_scale = float(default(scale, dim_qk ** -0.5))
+    assert attn_scale >= 0., f'attention scale must be non-negative, got {attn_scale}'
     softclamp = float(default(softclamp_value, 0.))
 
     if not needs_autograd(q, k, v):
-        _, _, _, out, lse, _, _ = launch_mps_forward(q, k, v, resolved_plan, attn_scale, softclamp)
-        return (out, lse) if return_lse else out
+        fwd = launch_mps_forward(q, k, v, resolved_plan, attn_scale, softclamp)
+        return (fwd.out, fwd.lse) if return_lse else fwd.out
 
     return MPSTransfusionAttention.apply(
         q, k, v, resolved_plan, attn_scale, softclamp, return_lse

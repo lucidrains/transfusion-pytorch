@@ -1,6 +1,6 @@
 [project]
 name = "transfusion-pytorch"
-version = "0.22.4"
+version = "0.22.5"
 description = "Transfusion in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -31,6 +31,7 @@ dependencies = [
     'ema-pytorch',
     'jaxtyping',
     'loguru',
+    'nimporter-plus>=0.0.10',
     'rotary_embedding_torch>=0.8.4',
     'torchdiffeq',
     'torch-einops-utils>=0.2.10',
@@ -77,6 +78,11 @@ pythonpath = [
 
 [tool.hatch.metadata]
 allow-direct-references = true
+
+[tool.hatch.build]
+artifacts = [
+    "transfusion_pytorch/nim/*.nim",
+]
 
 [tool.hatch.build.targets.wheel]
 packages = ["transfusion_pytorch"]

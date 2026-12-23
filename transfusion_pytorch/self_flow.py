@@ -12,14 +12,13 @@ In Transfusion's 0 -> 1 (noise -> data) convention:
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
-from torch import Tensor, cat
+from torch import Tensor, tensor, cat
 
-from einops import rearrange, repeat
-from torch_einops_utils.shape import exists, default
+from torch_einops_utils.shape import exists, default, divisible_by
 
 # helpers
 
@@ -53,7 +52,9 @@ class DualTimestepContext:
     align_mask: Tensor | None = None
     masked_align_mask: Tensor | None = None
     text_drop_sample: Tensor | None = None
+    cached_encoded: list[Any] = field(default_factory = list)
     _group_cursor: int = 0
+    _enc_cursor: int = 0
 
     @property
     def is_student(self) -> bool:
@@ -75,6 +76,7 @@ class DualTimestepContext:
     def switch_to_teacher(self) -> DualTimestepContext:
         self.role = 'teacher'
         self._group_cursor = 0
+        self._enc_cursor = 0
         return self
 
     def next_teacher_group(self) -> tuple[Tensor, Tensor]:
@@ -82,12 +84,25 @@ class DualTimestepContext:
         self._group_cursor += 1
         return self.group_noises[idx], self.group_clean_times[idx]
 
+    def store_encoded(self, encoded: Any):
+        self.cached_encoded.append(encoded)
+
+    def next_cached_encoded(self) -> Any:
+        if self._enc_cursor >= len(self.cached_encoded):
+            return None
+
+        idx = self._enc_cursor
+        self._enc_cursor += 1
+        return self.cached_encoded[idx]
+
     def reset_for_recompile(self):
         if self.is_student:
             self.group_noises.clear()
             self.group_clean_times.clear()
+            self.cached_encoded.clear()
         else:
             self._group_cursor = 0
+            self._enc_cursor = 0
 
     def select_align_mask(self, align_masked_only: bool) -> Tensor | None:
         return self.masked_align_mask if align_masked_only else self.align_mask
@@ -176,12 +191,24 @@ def _expand_per_record(
     repeat_idx: Tensor | None = None
 ) -> Tensor:
     if isinstance(lengths, int):
-        return repeat(vec, 'g -> (g n)', n = lengths)
+        if lengths == 0:
+            return vec.new_empty(0)
+        return vec.unsqueeze(-1).expand(-1, lengths).reshape(-1)
 
     if exists(repeat_idx):
         return vec.index_select(0, repeat_idx)
 
-    return cat([vec[i].expand(ln) for i, ln in enumerate(lengths)], dim = 0)
+    if len(lengths) == 0:
+        return vec.new_empty(0)
+
+    first = lengths[0]
+    if all(ln == first for ln in lengths):
+        if first == 0:
+            return vec.new_empty(0)
+        return vec.unsqueeze(-1).expand(-1, first).reshape(-1)
+
+    parts = [vec[i].expand(ln) for i, ln in enumerate(lengths) if ln > 0]
+    return cat(parts, dim = 0) if parts else vec.new_empty(0)
 
 def _reshape_token_scale(
     tok_t: Tensor,
@@ -260,41 +287,81 @@ def sample_dual_token_times(
     if not per_token:
         return torch.where(use_dual, t_noisy, t1), use_dual, t_teacher
 
-    if isinstance(lengths, int):
-        ln = lengths
+    if not isinstance(lengths, int) and len(lengths) == 0:
+        return t1.new_empty(0), torch.empty(0, device = device, dtype = torch.bool), t_teacher
 
-        if ln <= 1:
+    uniform_ln = lengths if isinstance(lengths, int) else (lengths[0] if all(ln == lengths[0] for ln in lengths) else None)
+
+    if exists(uniform_ln):
+        if uniform_ln == 0:
+            return t1.new_empty(0), torch.empty(0, device = device, dtype = torch.bool), t_teacher
+
+        if uniform_ln == 1:
             return torch.where(use_dual, t_noisy, t1), use_dual, t_teacher
 
-        k = max(1, min(ln - 1, round(ln * mask_ratio)))
-        mask = torch.rand((g, ln), device = device).argsort(dim = -1) < k
+        k = max(1, min(uniform_ln - 1, round(uniform_ln * mask_ratio)))
+        mask = torch.rand((g, uniform_ln), device = device).argsort(dim = -1) < k
 
-        t1_col, t2_col, use_col, clean_col = (
-            rearrange(t, 'g -> g 1') for t in (t1, t2, use_dual, t_clean)
-        )
+        t1_col, t2_col, use_col, clean_col = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean))
 
-        tok_t = torch.where(use_col, torch.where(mask, t2_col, t1_col), t1_col.expand(g, ln))
+        tok_t = torch.where(use_col, torch.where(mask, t2_col, t1_col), t1_col.expand(g, uniform_ln))
         tok_m = use_col & (tok_t < clean_col)
 
-        return rearrange(tok_t, 'g n -> (g n)'), rearrange(tok_m, 'g n -> (g n)'), t_teacher
+        return tok_t.reshape(-1), tok_m.reshape(-1), t_teacher
 
-    t_parts = []
-    m_parts = []
+    total_len = sum(lengths)
+    if total_len == 0:
+        return t1.new_empty(0), torch.empty(0, device = device, dtype = torch.bool), t_teacher
+
+    max_ln = max(lengths)
+
+    # vectorized zero-sync path when padded grid is reasonably compact
+
+    if g * max_ln <= 4 * total_len:
+        rand = torch.rand((g, max_ln), device = device)
+        lens_t = tensor(lengths, device = device, dtype = torch.long)
+        col = torch.arange(max_ln, device = device)
+        rand = rand.masked_fill(col.unsqueeze(0) >= lens_t.unsqueeze(1), 2.0)
+
+        k_t = tensor(
+            [max(1, min(ln - 1, round(ln * mask_ratio))) if ln > 1 else 0 for ln in lengths],
+            device = device,
+            dtype = torch.long
+        ).unsqueeze(1)
+        mask = rand.argsort(dim = -1) < k_t
+
+        t1_col, t2_col, use_col, clean_col, noisy_col = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean, t_noisy))
+        is_single = (lens_t == 1).unsqueeze(1)
+
+        tok_t_multi = torch.where(use_col, torch.where(mask, t2_col, t1_col), t1_col.expand(g, max_ln))
+        tok_t_single = torch.where(use_col, noisy_col, t1_col).expand(g, max_ln)
+        tok_t_grid = torch.where(is_single, tok_t_single, tok_t_multi)
+
+        tok_m_grid = torch.where(is_single, use_col.expand(g, max_ln), use_col & (tok_t_grid < clean_col))
+
+        flat_valid = tensor(
+            [i * max_ln + j for i, ln in enumerate(lengths) for j in range(ln)],
+            device = device,
+            dtype = torch.long
+        )
+        return tok_t_grid.reshape(-1).index_select(0, flat_valid), tok_m_grid.reshape(-1).index_select(0, flat_valid), t_teacher
+
+    # fallback for skewed lengths without host sync
+
+    t_parts, m_parts = [], []
 
     for i, ln in enumerate(lengths):
-        if ln <= 1:
-            ti = t_noisy[i] if use_dual[i] else t1[i]
-            t_parts.append(ti.reshape(1))
+        if ln == 0:
+            continue
+        if ln == 1:
+            t_parts.append(torch.where(use_dual[i], t_noisy[i], t1[i]).reshape(1))
             m_parts.append(use_dual[i : i + 1])
-        elif use_dual[i]:
+        else:
             k = max(1, min(ln - 1, round(ln * mask_ratio)))
             mask = torch.rand(ln, device = device).argsort() < k
-            ti = torch.where(mask, t2[i], t1[i])
+            ti = torch.where(use_dual[i], torch.where(mask, t2[i], t1[i]), t1[i].expand(ln))
             t_parts.append(ti)
-            m_parts.append(ti < t_clean[i])
-        else:
-            t_parts.append(t1[i].expand(ln))
-            m_parts.append(torch.zeros(ln, device = device, dtype = torch.bool))
+            m_parts.append(use_dual[i] & (ti < t_clean[i]))
 
     return cat(t_parts, dim = 0), cat(m_parts, dim = 0), t_teacher
 
@@ -396,14 +463,23 @@ def noise_modality_dual(
 def reconcile_projected_dual(
     nm: NoisedModality,
     packed_len: int,
-    is_active: bool
+    is_active: bool,
+    *,
+    enc_lengths: tuple[int, ...] | list[int] | None = None,
+    proj_lengths: tuple[int, ...] | list[int] | None = None
 ) -> DualTokenMeta | None:
     if not exists(nm.dual) or nm.dual.times.shape[0] == packed_len:
         return nm.dual
 
     num_recs = nm.times.shape[0]
-    proj_len_each = packed_len // num_recs
     device = nm.times.device
+
+    if exists(proj_lengths):
+        p_lens = proj_lengths
+    else:
+        assert num_recs > 0 and divisible_by(packed_len, num_recs), \
+            f'cannot evenly distribute packed_len={packed_len} across {num_recs} records without proj_lengths'
+        p_lens = (packed_len // num_recs,) * num_recs
 
     def project_mask(mask: Tensor | None, *, keep_none_when_inactive: bool) -> Tensor | None:
         if not is_active:
@@ -414,10 +490,20 @@ def reconcile_projected_dual(
         if not exists(mask):
             return None
 
-        per_rec = rearrange(mask, '(g n) -> g n', g = num_recs).any(dim = -1)
-        return repeat(per_rec, 'g -> (g n)', n = proj_len_each)
+        if exists(enc_lengths):
+            parts = []
+            offset = 0
+            for e_ln, p_ln in zip(enc_lengths, p_lens):
+                rec_any = mask[offset : offset + e_ln].any() if e_ln > 0 else mask.new_zeros((), dtype = torch.bool)
+                offset += e_ln
+                if p_ln > 0:
+                    parts.append(rec_any.expand(p_ln))
+            return cat(parts, dim = 0) if parts else torch.empty(0, device = device, dtype = torch.bool)
 
-    tok_t = repeat(nm.times, 'g -> (g n)', n = proj_len_each)
+        per_rec = mask.reshape(num_recs, -1).any(dim = -1)
+        return _expand_per_record(per_rec, p_lens)
+
+    tok_t = _expand_per_record(nm.times, p_lens)
     tok_a = project_mask(nm.dual.align, keep_none_when_inactive = True)
     tok_m = project_mask(nm.dual.masked, keep_none_when_inactive = False)
 

@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.distributed as dist
-from einops import rearrange
 from torch import Tensor
 from torch.nn import Module
 
@@ -16,10 +17,11 @@ def default(v, d):
 
 def welford_combine(count, mean, m2, other_count, other_mean, other_m2):
     new_count = count + other_count
+    safe_count = new_count.clamp_min(1.)
     delta = other_mean - mean
 
-    new_mean = mean + delta * (other_count / new_count)
-    new_m2 = m2 + other_m2 + delta.square() * (count * other_count / new_count)
+    new_mean = mean + delta * (other_count / safe_count)
+    new_m2 = m2 + other_m2 + delta.square() * (count * other_count / safe_count)
 
     return new_count, new_mean, new_m2
 
@@ -52,6 +54,7 @@ class WelfordNormalizer(Module):
         self.min_std = min_std
         self.stats_dtype = dtype
         self.frozen = False
+        self._frozen_stats_cache = None
 
         # identity until the first update
 
@@ -85,6 +88,7 @@ class WelfordNormalizer(Module):
         self.mean = self.mean.new_zeros(self._stats_shape(shape))
         self.m2 = torch.zeros_like(self.mean)
         self.count = self.mean.new_zeros(())
+        self._frozen_stats_cache = None
         return self
 
     @torch.no_grad()
@@ -92,38 +96,33 @@ class WelfordNormalizer(Module):
         self.mean.zero_()
         self.m2.zero_()
         self.count.zero_()
+        self._frozen_stats_cache = None
         return self
 
     # freeze helpers
 
     def freeze(self):
         self.frozen = True
+        self._frozen_stats_cache = None
         return self
 
     def unfreeze(self):
         self.frozen = False
+        self._frozen_stats_cache = None
         return self
 
     # welford update
 
     @torch.no_grad()
-    def update(self, data: Tensor):
-        if self.frozen or data.numel() == 0:
-            return self
-
-        # half precision stats are not worth the trouble
-
-        if data.dtype in (torch.float16, torch.bfloat16):
-            data = data.float()
-
-        if self.mean.shape != self._stats_shape(data.shape):
-            self._init_stats(data.shape)
-
-        reduce_dims = tuple(i for i in range(data.ndim) if i != self._resolve_dim(data.ndim))
-
-        batch_mean = data.mean(dim = reduce_dims, keepdim = True)
-        batch_m2 = (data - batch_mean).square().sum(dim = reduce_dims, keepdim = True)
-        batch_count = data.new_tensor(data.numel() / batch_mean.numel())
+    def _merge_batch_moments(self, batch_count: Tensor, batch_mean: Tensor, batch_m2: Tensor, target_shape: tuple[int, ...], device, dtype):
+        if self.mean.shape != target_shape:
+            if self.mean.numel() == math.prod(target_shape):
+                self.mean = self.mean.reshape(target_shape)
+                self.m2 = self.m2.reshape(target_shape)
+            else:
+                self.mean = self.mean.new_zeros(target_shape)
+                self.m2 = torch.zeros_like(self.mean)
+                self.count = self.mean.new_zeros(())
 
         # combine local batch moments across ranks
 
@@ -137,14 +136,14 @@ class WelfordNormalizer(Module):
             gathered = [torch.empty_like(local_stats) for _ in range(dist.get_world_size())]
             dist.all_gather(gathered, local_stats)
 
-            total_count = data.new_tensor(0.)
+            total_count = batch_count.new_zeros(())
             total_mean = torch.zeros_like(batch_mean)
             total_m2 = torch.zeros_like(batch_m2)
 
             for stats in gathered:
-                other_count = stats[0].to(data.device)
-                other_mean = stats[1:1 + num_stats].reshape_as(batch_mean).to(data.device)
-                other_m2 = stats[1 + num_stats:].reshape_as(batch_m2).to(data.device)
+                other_count = stats[0].to(device = device, dtype = dtype)
+                other_mean = stats[1:1 + num_stats].reshape_as(batch_mean).to(device = device, dtype = dtype)
+                other_m2 = stats[1 + num_stats:].reshape_as(batch_m2).to(device = device, dtype = dtype)
 
                 total_count, total_mean, total_m2 = welford_combine(
                     total_count, total_mean, total_m2,
@@ -155,16 +154,62 @@ class WelfordNormalizer(Module):
 
         # merge into running stats
 
-        count = self.count.to(data.device, data.dtype)
-        mean = self.mean.to(data.device, data.dtype)
-        m2 = self.m2.to(data.device, data.dtype)
+        count = self.count.to(device = device, dtype = dtype)
+        mean = self.mean.to(device = device, dtype = dtype)
+        m2 = self.m2.to(device = device, dtype = dtype)
 
         count, mean, m2 = welford_combine(count, mean, m2, batch_count, batch_mean, batch_m2)
 
         self.count = count.to(self.stats_dtype)
         self.mean = mean.to(self.stats_dtype)
         self.m2 = m2.to(self.stats_dtype)
+        self._frozen_stats_cache = None
         return self
+
+    @torch.no_grad()
+    def update(self, data: Tensor, *, channel_dim: int | None = None, stats_shape: tuple[int, ...] | None = None):
+        if self.frozen:
+            return self
+
+        distributed = is_distributed()
+        if data.numel() == 0 and not distributed:
+            return self
+
+        # half precision stats are not worth the trouble
+
+        if data.dtype in (torch.float16, torch.bfloat16):
+            data = data.float()
+
+        if exists(channel_dim):
+            resolved_dim = channel_dim % data.ndim if exists(self.dim) else None
+            target_shape = default(
+                stats_shape,
+                (1, data.shape[resolved_dim]) if exists(resolved_dim) else (1, 1)
+            )
+        else:
+            resolved_dim = self._resolve_dim(data.ndim)
+            target_shape = default(stats_shape, self._stats_shape(data.shape))
+
+        if data.numel() == 0:
+            batch_mean = torch.zeros(target_shape, device = data.device, dtype = data.dtype)
+            batch_m2 = torch.zeros_like(batch_mean)
+            batch_count = torch.zeros((), device = data.device, dtype = data.dtype)
+        else:
+            reduce_dims = tuple(i for i in range(data.ndim) if i != resolved_dim)
+            if reduce_dims:
+                batch_var, batch_mean = torch.var_mean(data, dim = reduce_dims, correction = 0, keepdim = True)
+                n_per_stat = data.numel() // batch_mean.numel()
+                batch_m2 = batch_var * n_per_stat
+            else:
+                batch_mean = data
+                batch_m2 = torch.zeros_like(data)
+                n_per_stat = 1
+
+            batch_mean = batch_mean.reshape(target_shape)
+            batch_m2 = batch_m2.reshape(target_shape)
+            batch_count = torch.full((), float(n_per_stat), device = data.device, dtype = data.dtype)
+
+        return self._merge_batch_moments(batch_count, batch_mean, batch_m2, target_shape, data.device, data.dtype)
 
     # normalization
 
@@ -177,6 +222,12 @@ class WelfordNormalizer(Module):
         return (self.var + self.eps).sqrt().clamp_min(self.min_std)
 
     def _stats(self, device, dtype):
+        if self.frozen:
+            cache_key = (device, dtype, id(self.mean), self.mean._version, id(self.m2), self.m2._version, id(self.count), self.count._version)
+            cached = self._frozen_stats_cache
+            if exists(cached) and cached[0] == cache_key:
+                return cached[1], cached[2]
+
         mean = self.mean.to(device = device, dtype = dtype)
         m2 = self.m2.to(device = device, dtype = dtype)
         count = self.count.to(device = device, dtype = dtype)
@@ -187,6 +238,9 @@ class WelfordNormalizer(Module):
         # identity until the first update
 
         std = torch.where(count > 0, std / self.scale, torch.ones_like(std))
+
+        if self.frozen:
+            self._frozen_stats_cache = (cache_key, mean, std)
 
         return mean, std
 
@@ -218,16 +272,12 @@ def apply_latent_normalizer(
     if not exists(normalizer):
         return x
 
+    c_dim = (1 if (batched and channel_first) else (0 if channel_first else -1)) % x.ndim
+
     if update and not normalizer.frozen:
-        flat = (
-            rearrange(x, 'b c ... -> (b ...) c') if (batched and channel_first) else
-            rearrange(x, 'c ... -> (...) c') if channel_first else
-            rearrange(x, '... c -> (...) c')
-        )
-        normalizer.update(flat)
+        normalizer.update(x, channel_dim = c_dim)
 
     mean, std = normalizer._stats(x.device, x.dtype)
-    c_dim = (1 if (batched and channel_first) else (0 if channel_first else -1)) % x.ndim
     assert mean.numel() in (1, x.shape[c_dim]), \
         f'normalizer stat size {mean.numel()} does not match latent channel dim {x.shape[c_dim]}'
     view_shape = tuple(mean.numel() if i == c_dim else 1 for i in range(x.ndim))

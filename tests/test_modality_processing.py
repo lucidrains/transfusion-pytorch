@@ -1,12 +1,17 @@
+import array
 import math
+import os
 import time
+from copy import deepcopy
+from unittest.mock import patch
 
 import pytest
 
 import torch
 from torch import nn, randint, randn, tensor
 
-from transfusion_pytorch.transfusion import Transfusion
+from transfusion_pytorch import nim as nim_mod
+from transfusion_pytorch.transfusion import Transfusion, Modality, WelfordNormalizer, build_expert_route
 from transfusion_pytorch.modality_processing import (
     PROCESSING_STRATEGIES,
     ROUTING_CANDIDATES,
@@ -17,7 +22,12 @@ from transfusion_pytorch.modality_processing import (
     StrategyRouter,
     ROUTER,
     process_modality_batch_auto,
-    weighted_token_loss
+    weighted_token_loss,
+    _flat_axial_indices_cpu,
+    _repeat_index_tensor,
+    _build_sequence_masks,
+    _DeviceArena,
+    run_compiled_forward_prep
 )
 
 def build_model(**overrides):
@@ -1270,3 +1280,224 @@ def test_recon_loss_zero_at_exact_flow_and_self_flow_flat_parity():
             block_causal = True
         )
         assert out.noisy_tokens is not None
+
+
+def test_nim_spans_and_repeat_indices_parity():
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+        nim_ops = nim_mod.get_nim_fast_ops()
+    assert nim_ops is not None, 'expected nim fast_ops to compile and load via nimporter_plus'
+
+    starts = array.array('q', [3, 10, 20])
+    lengths = array.array('q', [4, 0, 5])
+    out_spans = torch.empty((9,), dtype = torch.int64)
+    nim_ops.fill_spans_indices(starts, lengths, nim_mod.tensor_buffer(out_spans))
+    assert out_spans.tolist() == [3, 4, 5, 6, 20, 21, 22, 23, 24]
+
+    repeat_lengths = (100, 0, 180, 64)
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+        nim_indices = _repeat_index_tensor(repeat_lengths)
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '0'}):
+        py_indices = _repeat_index_tensor(repeat_lengths)
+
+    assert torch.equal(nim_indices, py_indices)
+
+@pytest.mark.parametrize('shapes', (
+    ((4, 5), (3, 6), (4, 4)),
+    ((2, 3, 2), (3, 2, 2)),
+    ((1, 100), (2, 2)),
+))
+def test_nim_flat_axial_indices_parity(shapes):
+    total = sum(math.prod(shape) for shape in shapes)
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+        nim_dims, nim_indices = _flat_axial_indices_cpu(shapes, total)
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '0'}):
+        py_dims, py_indices = _flat_axial_indices_cpu(shapes, total)
+
+    assert nim_dims == py_dims
+    if isinstance(nim_indices, tuple):
+        assert all(torch.equal(a, b) for a, b in zip(nim_indices, py_indices))
+    else:
+        assert torch.equal(nim_indices, py_indices)
+
+@pytest.mark.parametrize('block_causal', (False, True))
+def test_nim_sequence_masks_parity(block_causal):
+    modality_positions = [
+        ((0, 2, 4), (0, 8, 3)),
+        ((0, 1, 5),),
+        (),
+    ]
+    withheld = {(0, 0)} if block_causal else None
+    arena_nim, arena_py = _DeviceArena(), _DeviceArena()
+
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+        masks_nim = _build_sequence_masks(
+            3, 14, 2, 1, modality_positions, arena_nim,
+            block_causal = block_causal, withheld_set = withheld, total_mod_count = 3
+        )
+    with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '0'}):
+        masks_py = _build_sequence_masks(
+            3, 14, 2, 1, modality_positions, arena_py,
+            block_causal = block_causal, withheld_set = withheld, total_mod_count = 3
+        )
+
+    arena_nim.commit(torch.device('cpu'))
+    arena_py.commit(torch.device('cpu'))
+
+    for val_nim, val_py in zip(masks_nim, masks_py):
+        if hasattr(val_nim, 'tensor'):
+            assert torch.equal(val_nim.tensor, val_py.tensor)
+        elif isinstance(val_nim, torch.Tensor):
+            assert torch.equal(val_nim, val_py)
+        else:
+            assert val_nim == val_py
+
+@pytest.mark.parametrize('expert_ids', (
+    tensor([[2, 0, 1, 2, 0, 1], [1, 2, 0, 0, 2, 1]]),
+    tensor([[0, 0, 1, 1, 2, 2], [0, 0, 1, 1, 2, 2]]),
+    tensor([[1, 1, 1, 1], [1, 1, 1, 1]]),
+))
+def test_nim_counting_sort_experts_parity(expert_ids):
+    with torch.inference_mode():
+        with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+            route_nim = build_expert_route(expert_ids, 3)
+        with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '0'}):
+            route_py = build_expert_route(expert_ids, 3)
+
+    assert route_nim.single == route_py.single
+    assert route_nim.active == route_py.active
+    assert route_nim.sizes == route_py.sizes
+    assert route_nim.is_sorted == route_py.is_sorted
+    if route_nim.order is not None:
+        assert torch.equal(route_nim.order, route_py.order)
+        assert torch.equal(route_nim.inv_order, route_py.inv_order)
+
+def test_nim_compiled_forward_prep_parity():
+    model_nim = build_model(modality_processing = 'auto', block_causal = True)
+    model_py = deepcopy(model_nim)
+    batch = make_batch(num_images = 2)
+    times = tensor([[0.25, 0.75], [0.4, 0.8]])
+    prep_kwargs = dict(
+        strategy = 'auto', prepend_sos_eos = True, return_loss = True, return_embed = False,
+        need_axial_pos_emb = False, run_encoders = True, prob_uncond = 0.,
+        need_velocity_matching = False, velocity_consistency_delta_time = 1e-5, block_causal = True
+    )
+
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
+            prep_nim = run_compiled_forward_prep(batch, times, None, model_nim, model_nim.device, **prep_kwargs)
+        with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '0'}):
+            prep_py = run_compiled_forward_prep(batch, times, None, model_py, model_py.device, **prep_kwargs)
+
+    assert torch.allclose(prep_nim.tokens, prep_py.tokens)
+    assert torch.equal(prep_nim.plan.rotary_positions, prep_py.plan.rotary_positions)
+
+@pytest.mark.parametrize('strategy', ('auto', 'grouped', 'naive'))
+def test_per_token_weights_with_downsampling_projection(strategy):
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 4,
+        channel_first_latent = True,
+        modality_default_shape = (4, 4),
+        pre_post_transformer_enc_dec = (
+            nn.Conv2d(4, 16, 3, 2, 1),
+            nn.ConvTranspose2d(16, 4, 3, 2, 1, output_padding = 1),
+        ),
+        modality_processing = strategy,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+
+    per_token_weights = torch.ones(16)
+    loss = model([[randint(0, 12, (4,)), (0, randn(4, 4, 4), per_token_weights)]])
+    loss.backward()
+    assert torch.isfinite(loss)
+
+def test_empty_text_loss_selection_stays_differentiable():
+    torch.manual_seed(0)
+
+    model = build_model(modality_processing = 'auto')
+    prep = run_compiled_forward_prep(
+        [[randint(0, 12, (4,))]], None, None, model, model.device,
+        strategy = 'auto', prepend_sos_eos = True, return_loss = True, return_embed = False,
+        need_axial_pos_emb = False, run_encoders = True, prob_uncond = 0.,
+        need_velocity_matching = False, velocity_consistency_delta_time = 1e-5
+    )
+
+    embed = randn(1, prep.plan.seq_len, model.dim, requires_grad = True)
+    loss = prep.plan.text_loss(embed, prep._replace(text_loss_sel = None), model)
+    assert loss.requires_grad and loss.item() == 0.
+    loss.backward()
+
+def test_dynamic_encoder_shape_recompile_does_not_double_update_normalizer():
+    torch.manual_seed(0)
+
+    class ToggleShapeEncoder(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.step = 0
+
+        def forward(self, x):
+            self.step += 1
+            return x[:, :, :2] if self.step == 1 else x[:, :, :3]
+
+    normalizer = WelfordNormalizer(dim = -1)
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(x = Modality(dim_latent = 4, default_shape = (2, 2), encoder = ToggleShapeEncoder(), normalize_latent = normalizer)),
+        modality_processing = 'auto',
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+
+    model([[randint(0, 12, (3,)), ('x', randn(2, 4, 4))]])
+    count_after_first = normalizer.count.item()
+    model([[randint(0, 12, (3,)), ('x', randn(2, 4, 4))]])
+
+    # step 2 outputs shape (2, 3, 4) -> 6 tokens; must only be counted once despite recompile
+    assert normalizer.count.item() == count_after_first + 6.
+
+@pytest.mark.parametrize('strategy', ('auto', 'flat'))
+def test_custom_noise_dist_fallback_from_flat(strategy):
+    torch.manual_seed(0)
+
+    def custom_noise(shape, device, dtype):
+        return torch.zeros(shape, device = device, dtype = dtype)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2), noise_dist = custom_noise)),
+        modality_processing = strategy,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    )
+
+    loss = model([
+        [randint(0, 12, (3,)), ('img', randn(2, 2, 4))],
+        [randint(0, 12, (3,)), ('img', randn(2, 3, 4))],
+    ])
+    assert torch.isfinite(loss)
+
+def test_excluded_spans_respected_without_loss():
+    torch.manual_seed(0)
+
+    model = build_model(modality_processing = 'auto').eval()
+    text = randint(0, 8, (4,))
+    img_a = randn(2, 2, 16)
+    img_b = img_a * 5.0 + 3.0
+
+    out_a = model([[(0, img_a, False), text]], return_loss = False, return_embed = True)[0]
+    out_b = model([[(0, img_b, False), text]], return_loss = False, return_embed = True)[0]
+    assert torch.allclose(out_a[:, -4:], out_b[:, -4:], atol = 1e-5)
+
+def test_block_causal_multi_modality_uniform_direct_matches_naive():
+    torch.manual_seed(0)
+
+    model_compiled = build_model(modality_processing = 'auto', block_causal = True).eval()
+    model_naive = deepcopy(model_compiled)
+    model_naive.modality_processing = 'naive'
+
+    batch = [[randint(0, 8, (3,)), (0, randn(2, 2, 16)), (0, randn(2, 2, 16))] for _ in range(2)]
+    times = tensor([[0.2, 0.7], [0.3, 0.8]])
+
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        assert torch.allclose(model_compiled(batch, times = times), model_naive(batch, times = times), atol = 1e-5)
+

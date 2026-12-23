@@ -7,8 +7,7 @@ from functools import lru_cache
 import torch
 from torch import Tensor, is_tensor
 
-import einx
-from einops import rearrange, repeat, reduce
+from einops import rearrange
 from torch_einops_utils.shape import shape, exists, default, divisible_by
 
 from .attn_rules import ROLE_PAD, ROLE_CAUSAL, ROLE_BIDIR, ROLE_NOISY
@@ -102,7 +101,7 @@ def empty_attn_out(q: Tensor, v: Tensor, *grad_inputs: Tensor | None, return_lse
     batch, heads, q_len, _ = shape(q, 'b h n d')
     out = torch.zeros((batch, heads, q_len, v.shape[-1]), dtype = q.dtype, device = q.device)
     if needs_autograd(*grad_inputs):
-        zero = sum(t.sum() * 0. for t in grad_inputs if exists(t) and t.requires_grad)
+        zero = sum(t.reshape(-1)[:0].sum() for t in grad_inputs if exists(t) and t.requires_grad)
         out = out + zero.to(out.dtype)
     if return_lse:
         return out, torch.full((batch, heads, q_len), float('inf'), dtype = torch.float32, device = q.device)
@@ -170,8 +169,8 @@ def pack_chunk_bitmasks(chunk_attn: Tensor) -> tuple[int, Tensor | None, Tensor 
 
     def pack_slice(s: int, e: int) -> tuple[Tensor, Tensor]:
         bits = torch.ones(1, device = device, dtype = torch.int64) << torch.arange(e - s, device = device, dtype = torch.int64)
-        fwd = reduce(einx.multiply('b i j, j -> b i j', ca[:, :, s:e], bits), 'b i j -> b i', 'sum').contiguous()
-        bwd = reduce(einx.multiply('b i j, i -> b i j', ca[:, s:e, :], bits), 'b i j -> b j', 'sum').contiguous()
+        fwd = (ca[:, :, s:e] * bits.view(1, 1, -1)).sum(dim = -1).contiguous()
+        bwd = (ca[:, s:e, :] * bits.view(1, -1, 1)).sum(dim = -2).contiguous()
         return fwd, bwd
 
     mask_lo, mask_t_lo = pack_slice(0, min(c_dim, 64))
@@ -277,39 +276,38 @@ class TransfusionAttnPlan:
         cls,
         seq_len: int,
         modality_positions: Tensor,
-        excluded_spans: Tensor | None = None
+        excluded_spans: Tensor | None = None,
+        q_offset: int = 0,
+        q_len: int | None = None
     ) -> TransfusionAttnPlan:
         device = modality_positions.device
         batch = modality_positions.shape[0]
         seq = torch.arange(seq_len, device = device, dtype = torch.int32)
-        row_end = repeat(seq + 1, 'n -> b n', b = batch).clone()
+        row_end = (seq + 1).unsqueeze(0).expand(batch, seq_len).clone()
 
         if modality_positions.numel() > 0:
             _, offsets, lengths = modality_positions.to(dtype = torch.int32).unbind(dim = -1)
             ends = offsets + lengths
-            in_mod = (
-                einx.greater_equal('n, b m -> b m n', seq, offsets) &
-                einx.less('n, b m -> b m n', seq, ends) &
-                rearrange(lengths > 0, 'b m -> b m 1')
-            )
-            mod_ends = reduce(einx.where('b m n, b m, -> b m n', in_mod, ends, 0), 'b m n -> b n', 'max')
+            seq_v = seq.view(1, 1, seq_len)
+            in_mod = (seq_v >= offsets.unsqueeze(-1)) & (seq_v < ends.unsqueeze(-1)) & (lengths > 0).unsqueeze(-1)
+            mod_ends = torch.where(in_mod, ends.unsqueeze(-1), 0).amax(dim = 1)
             row_end = torch.maximum(row_end, mod_ends)
+
+        if exists(q_len) and (q_offset != 0 or q_len != seq_len):
+            row_end = row_end[:, q_offset : q_offset + q_len]
 
         is_excluded = None
         if exists(excluded_spans) and excluded_spans.numel() > 0:
             starts, ends = excluded_spans.to(dtype = torch.int32).unbind(dim = -1)
-            is_ex = reduce(
-                einx.greater_equal('n, b e -> b e n', seq, starts) &
-                einx.less('n, b e -> b e n', seq, ends),
-                'b e n -> b n', 'any'
-            )
-            if is_ex.any():
-                is_excluded = is_ex.to(dtype = torch.uint8).contiguous()
+            seq_v = seq.view(1, 1, seq_len)
+            is_ex = ((seq_v >= starts.unsqueeze(-1)) & (seq_v < ends.unsqueeze(-1))).any(dim = 1)
+            is_excluded = is_ex.to(dtype = torch.uint8).contiguous()
 
         return cls(
             mode = MASK_ROW_END,
             row_end = row_end.contiguous(),
-            is_excluded = is_excluded
+            is_excluded = is_excluded,
+            q_offset = int(q_offset)
         )
 
     @classmethod
@@ -390,11 +388,20 @@ class TransfusionAttnPlan:
             dense_causal = causal
         )
 
-    def to(self, device: torch.device) -> TransfusionAttnPlan:
+    def to(self, device: torch.device | str) -> TransfusionAttnPlan:
+        target = torch.device(device)
+        if not exists(target.index):
+            if target.type == 'cuda' and torch.cuda.is_available():
+                target = torch.device('cuda', torch.cuda.current_device())
+            elif target.type == 'mps':
+                target = torch.device('mps', 0)
+            elif target.type == 'xpu' and hasattr(torch, 'xpu') and torch.xpu.is_available():
+                target = torch.device('xpu', torch.xpu.current_device())
+
         moved = {
-            f.name: t.to(device)
+            f.name: t.to(target)
             for f in fields(self)
-            if is_tensor(t := getattr(self, f.name)) and t.device != device
+            if is_tensor(t := getattr(self, f.name)) and t.device != target
         }
         return replace(self, _tables = {}, _mps_tables = {}, **moved) if moved else self
 
@@ -569,10 +576,10 @@ def normalize_attn_bias(
         b = rearrange(b, 'i j -> 1 1 i j')
     elif b.ndim == 3:
         assert b.shape[1:] == (q_len, k_len)
-        if b.shape[0] in (heads, 1):
-            b = rearrange(b, 'h i j -> 1 h i j')
-        elif b.shape[0] == batch:
+        if b.shape[0] in (1, batch):
             b = rearrange(b, 'b i j -> b 1 i j')
+        elif b.shape[0] == heads:
+            b = rearrange(b, 'h i j -> 1 h i j')
         else:
             raise AssertionError(f'cannot broadcast 3D attn_bias {tuple(attn_bias.shape)} to ({batch}, {heads}, {q_len}, {k_len})')
     elif b.ndim == 4:
@@ -695,8 +702,12 @@ if HAS_TRITON:
         )
 
     @triton.jit
+    def _head_seed(rng_seed, b, head_q, H_q):
+        return ((rng_seed.to(tl.int64) + (b * H_q + head_q).to(tl.int64) * RNG_HEAD_STRIDE) & 0x7fffffff).to(tl.int32)
+
+    @triton.jit
     def _dropout_keep(head_seed, q_pos, k_pos, N_k, dropout_p):
-        return tl.rand(head_seed, (q_pos * N_k + k_pos).to(tl.int32)) > dropout_p
+        return tl.rand(head_seed, q_pos.to(tl.int64) * N_k + k_pos.to(tl.int64)) > dropout_p
 
     @triton.jit
     def _load_q_struct_meta(
@@ -824,9 +835,9 @@ if HAS_TRITON:
             ca_off = batch_idx.to(tl.int64) * (chunk_stride * chunk_stride) + qi_safe.to(tl.int64) * chunk_stride + kj_safe.to(tl.int64)
             cross = tl.load(ChunkAttn_ptr + ca_off, mask = in_bounds, other = 0) != 0
 
-        intra_clean = ((q_role == ROLE_BIDIR_C) & (k_role == ROLE_BIDIR_C)) | (k_pos <= q_g)
+        intra_clean = (((q_role == ROLE_BIDIR_C) & (k_role == ROLE_BIDIR_C)) | (k_pos <= q_g)) & cross
         clean_allow = (~k_noisy) & tl.where(same, intra_clean, cross)
-        noisy_allow = tl.where(k_noisy, same, tl.where(same, k_role == ROLE_CAUSAL_C, cross))
+        noisy_allow = tl.where(k_noisy, same & cross, tl.where(same, (k_role == ROLE_CAUSAL_C) & cross, cross))
         allow = tl.where(q_noisy, noisy_allow, clean_allow)
         return in_bounds & tl.where(q_pad, q_g == k_pos, allow & (~k_pad))
 
@@ -1013,7 +1024,7 @@ if HAS_TRITON:
             q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK, D_QK_EXACT)
             do = _load_tile(dO_ptr, q_base, offs_m, m_valid, offs_dv, D_V, D_V_EXACT)
             lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
-            delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0)
+            delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0) if DO_DK else tl.zeros([BLOCK_M], dtype = tl.float32)
             valid = in_bounds & (offs_n[:, None] <= offs_m[None, :] + causal_offset) if (MASK_MODE == MODE_CAUSAL) else in_bounds
             dk_acc, dv_acc = _bwd_dkv_step(
                 q, k, v, do, lse, delta, valid, in_bounds, dk_acc, dv_acc,
@@ -1169,7 +1180,11 @@ if HAS_TRITON:
                             cross = tl.load(ChunkAttn_ptr + ca_off) != 0
                             state = tl.where(cross, tl.where(tile_full_in, TILE_FULL_C, TILE_PARTIAL_C), TILE_EMPTY_C)
                     else:
-                        if q_r0 == ROLE_NOISY_C:
+                        ca_off = b.to(tl.int64) * (chunk_stride * chunk_stride) + tl.maximum(q_c0, 0).to(tl.int64) * chunk_stride + tl.maximum(k_c0, 0).to(tl.int64)
+                        self_ok = tl.load(ChunkAttn_ptr + ca_off) != 0
+                        if not self_ok:
+                            state = TILE_EMPTY_C
+                        elif q_r0 == ROLE_NOISY_C:
                             ok = (k_r0 == ROLE_NOISY_C) | (k_r0 == ROLE_CAUSAL_C)
                             state = tl.where(ok, tl.where(tile_full_in, TILE_FULL_C, TILE_PARTIAL_C), TILE_EMPTY_C)
                         elif k_r0 == ROLE_NOISY_C:
@@ -1282,7 +1297,7 @@ if HAS_TRITON:
         head_kv = head_q // (H_q // H_kv)
         q_base = (b * H_q + head_q).to(tl.int64) * N_q
         kv_base = (b * H_kv + head_kv).to(tl.int64) * N_k
-        head_seed = rng_seed + (b * H_q + head_q) * RNG_HEAD_STRIDE
+        head_seed = _head_seed(rng_seed, b, head_q, H_q)
 
         offs_m = q_start + tl.arange(0, BLOCK_M)
         offs_dk = tl.arange(0, D_QK_PAD)
@@ -1390,20 +1405,21 @@ if HAS_TRITON:
                 offs_n = k_start + tl.arange(0, BLOCK_N)
                 n_valid = offs_n < N_k
                 in_bounds = m_valid[:, None] & n_valid[None, :]
-                k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
-                v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
                 valid = _eval_dense_mask(
                     DenseMask_ptr, b, head_q, offs_m[:, None], offs_n[None, :], in_bounds, offs_n, n_valid,
                     N_k, causal_offset, mask_sb, mask_sh, mask_sq, DENSE_CAUSAL, DENSE_KEY_ONLY, False
                 )
-                acc, run_max, run_sum = _fwd_step(
-                    q, k, v, valid, in_bounds, acc, run_max, run_sum,
-                    offs_m, offs_n, b, head_q, N_k,
-                    scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
-                    dropout_p, inv_keep_prob, head_seed,
-                    Bias_ptr, bias_sb, bias_sh, bias_sq,
-                    True, HAS_BIAS, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DOT_PRECISION
-                )
+                if tl.max(valid.to(tl.int32)) != 0:
+                    k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
+                    v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
+                    acc, run_max, run_sum = _fwd_step(
+                        q, k, v, valid, in_bounds, acc, run_max, run_sum,
+                        offs_m, offs_n, b, head_q, N_k,
+                        scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
+                        dropout_p, inv_keep_prob, head_seed,
+                        Bias_ptr, bias_sb, bias_sh, bias_sq,
+                        True, HAS_BIAS, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DOT_PRECISION
+                    )
 
         safe_sum = tl.where(run_sum > 0.0, run_sum, 1.0)
         lse = tl.where(run_sum > 0.0, run_max + tl.log2(safe_sum), float('inf'))
@@ -1470,7 +1486,7 @@ if HAS_TRITON:
         head_kv = head_q // (H_q // H_kv)
         q_base = (b * H_q + head_q).to(tl.int64) * N_q
         kv_base = (b * H_kv + head_kv).to(tl.int64) * N_k
-        head_seed = rng_seed + (b * H_q + head_q) * RNG_HEAD_STRIDE
+        head_seed = _head_seed(rng_seed, b, head_q, H_q)
 
         offs_m = q_start + tl.arange(0, BLOCK_M)
         offs_dk = tl.arange(0, D_QK_PAD)
@@ -1583,20 +1599,21 @@ if HAS_TRITON:
                     offs_n = k_start + tl.arange(0, BLOCK_N)
                     n_valid = offs_n < N_k
                     in_bounds = m_valid[:, None] & n_valid[None, :]
-                    k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
-                    v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
                     valid = _eval_dense_mask(
                         DenseMask_ptr, b, head_q, offs_m[:, None], offs_n[None, :], in_bounds, offs_n, n_valid,
                         N_k, causal_offset, mask_sb, mask_sh, mask_sq, DENSE_CAUSAL, DENSE_KEY_ONLY, False
                     )
-                    dq_acc = _bwd_dq_step(
-                        q, k, v, do, lse, delta, valid, in_bounds, dq_acc,
-                        offs_m, offs_n, b, head_q, N_k,
-                        scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
-                        dropout_p, inv_keep_prob, head_seed,
-                        Bias_ptr, dBias_ptr, bias_sb, bias_sh, bias_sq,
-                        True, HAS_BIAS, HAS_BIAS_GRAD, BIAS_IS_BROADCAST, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DO_DQ, DOT_PRECISION
-                    )
+                    if tl.max(valid.to(tl.int32)) != 0:
+                        k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
+                        v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
+                        dq_acc = _bwd_dq_step(
+                            q, k, v, do, lse, delta, valid, in_bounds, dq_acc,
+                            offs_m, offs_n, b, head_q, N_k,
+                            scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
+                            dropout_p, inv_keep_prob, head_seed,
+                            Bias_ptr, dBias_ptr, bias_sb, bias_sh, bias_sq,
+                            True, HAS_BIAS, HAS_BIAS_GRAD, BIAS_IS_BROADCAST, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DO_DQ, DOT_PRECISION
+                        )
 
         if DO_DQ:
             _store_tile(dQ_ptr, q_base, offs_m, m_valid, offs_dk, (dq_acc * scale).to(dQ_ptr.dtype.element_ty), D_QK, D_QK_EXACT)
@@ -1661,7 +1678,7 @@ if HAS_TRITON:
                 return
 
             k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
-            v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
+            v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT) if DO_DK else tl.zeros([BLOCK_N, D_V_PAD], dtype = V_ptr.dtype.element_ty)
 
             b_q = b.to(tl.int64) * N_q
             b_k = b.to(tl.int64) * N_k
@@ -1695,14 +1712,14 @@ if HAS_TRITON:
             for g in range(group_size):
                 head_q = head_kv * group_size + g
                 q_base = (b * H_q + head_q).to(tl.int64) * N_q
-                head_seed = rng_seed + (b * H_q + head_q) * RNG_HEAD_STRIDE
+                head_seed = _head_seed(rng_seed, b, head_q, H_q)
 
                 for idx in range(0, m_full):
                     offs_m = tl.load(QFullIdx_ptr + col_base + idx) * BLOCK_M + tl.arange(0, BLOCK_M)
                     q = _load_tile_full(Q_ptr, q_base, offs_m, offs_dk, D_QK, D_QK_EXACT)
                     do = _load_tile_full(dO_ptr, q_base, offs_m, offs_dv, D_V, D_V_EXACT)
                     lse = tl.load(L_ptr + q_base + offs_m)
-                    delta = tl.load(D_ptr + q_base + offs_m)
+                    delta = tl.load(D_ptr + q_base + offs_m) if DO_DK else tl.zeros([BLOCK_M], dtype = tl.float32)
                     dk_acc, dv_acc = _bwd_dkv_step(
                         q, k, v, do, lse, delta, n_valid[:, None], n_valid[:, None], dk_acc, dv_acc,
                         offs_m, offs_n, b, head_q, N_k,
@@ -1719,7 +1736,7 @@ if HAS_TRITON:
                     q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK, D_QK_EXACT)
                     do = _load_tile(dO_ptr, q_base, offs_m, m_valid, offs_dv, D_V, D_V_EXACT)
                     lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
-                    delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0)
+                    delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0) if DO_DK else tl.zeros([BLOCK_M], dtype = tl.float32)
                     q_row_end, q_blk_id, q_ex, q_cid, q_role, _, _ = _load_q_struct_meta(
                         RowEnd_ptr, NoisyBlk_ptr, Excl_ptr, ChunkId_ptr, Role_ptr,
                         ChunkMaskTLo_ptr, ChunkMaskTHi_ptr,
@@ -1745,7 +1762,7 @@ if HAS_TRITON:
 
         else:
             k = _load_tile(K_ptr, kv_base, offs_n, n_valid, offs_dk, D_QK, D_QK_EXACT)
-            v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT)
+            v = _load_tile(V_ptr, kv_base, offs_n, n_valid, offs_dv, D_V, D_V_EXACT) if DO_DK else tl.zeros([BLOCK_N, D_V_PAD], dtype = V_ptr.dtype.element_ty)
             causal_offset = N_k - N_q
 
             if (MASK_MODE == MODE_NONE) or (MASK_MODE == MODE_CAUSAL):
@@ -1760,7 +1777,7 @@ if HAS_TRITON:
                 for g in range(group_size):
                     head_q = head_kv * group_size + g
                     q_base = (b * H_q + head_q).to(tl.int64) * N_q
-                    head_seed = rng_seed + (b * H_q + head_q) * RNG_HEAD_STRIDE
+                    head_seed = _head_seed(rng_seed, b, head_q, H_q)
 
                     dk_acc, dv_acc = _bwd_dkv_causal_range(
                         q_lo, q_full_lo, Q_ptr, dO_ptr, L_ptr, D_ptr,
@@ -1778,7 +1795,7 @@ if HAS_TRITON:
                         q = _load_tile_full(Q_ptr, q_base, offs_m, offs_dk, D_QK, D_QK_EXACT)
                         do = _load_tile_full(dO_ptr, q_base, offs_m, offs_dv, D_V, D_V_EXACT)
                         lse = tl.load(L_ptr + q_base + offs_m)
-                        delta = tl.load(D_ptr + q_base + offs_m)
+                        delta = tl.load(D_ptr + q_base + offs_m) if DO_DK else tl.zeros([BLOCK_M], dtype = tl.float32)
                         dk_acc, dv_acc = _bwd_dkv_step(
                             q, k, v, do, lse, delta, n_valid[:, None], n_valid[:, None], dk_acc, dv_acc,
                             offs_m, offs_n, b, head_q, N_k,
@@ -1803,28 +1820,29 @@ if HAS_TRITON:
                 for g in range(group_size):
                     head_q = head_kv * group_size + g
                     q_base = (b * H_q + head_q).to(tl.int64) * N_q
-                    head_seed = rng_seed + (b * H_q + head_q) * RNG_HEAD_STRIDE
+                    head_seed = _head_seed(rng_seed, b, head_q, H_q)
 
                     for q_start in range(q_lo, N_q, BLOCK_M):
                         offs_m = q_start + tl.arange(0, BLOCK_M)
                         m_valid = offs_m < N_q
                         in_bounds = n_valid[:, None] & m_valid[None, :]
-                        q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK, D_QK_EXACT)
-                        do = _load_tile(dO_ptr, q_base, offs_m, m_valid, offs_dv, D_V, D_V_EXACT)
-                        lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
-                        delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0)
                         valid = _eval_dense_mask(
                             DenseMask_ptr, b, head_q, offs_m[None, :], offs_n[:, None], in_bounds, offs_n, n_valid,
                             N_k, causal_offset, mask_sb, mask_sh, mask_sq, DENSE_CAUSAL, DENSE_KEY_ONLY, True
                         )
-                        dk_acc, dv_acc = _bwd_dkv_step(
-                            q, k, v, do, lse, delta, valid, in_bounds, dk_acc, dv_acc,
-                            offs_m, offs_n, b, head_q, N_k,
-                            scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
-                            dropout_p, inv_keep_prob, head_seed,
-                            Bias_ptr, bias_sb, bias_sh, bias_sq,
-                            True, HAS_BIAS, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DO_DK, DO_DV, DOT_PRECISION
-                        )
+                        if tl.max(valid.to(tl.int32)) != 0:
+                            q = _load_tile(Q_ptr, q_base, offs_m, m_valid, offs_dk, D_QK, D_QK_EXACT)
+                            do = _load_tile(dO_ptr, q_base, offs_m, m_valid, offs_dv, D_V, D_V_EXACT)
+                            lse = tl.load(L_ptr + q_base + offs_m, mask = m_valid, other = float('inf'))
+                            delta = tl.load(D_ptr + q_base + offs_m, mask = m_valid, other = 0.0) if DO_DK else tl.zeros([BLOCK_M], dtype = tl.float32)
+                            dk_acc, dv_acc = _bwd_dkv_step(
+                                q, k, v, do, lse, delta, valid, in_bounds, dk_acc, dv_acc,
+                                offs_m, offs_n, b, head_q, N_k,
+                                scale, scale_log2e, inv_cap, scale_inv_cap, cap_log2e,
+                                dropout_p, inv_keep_prob, head_seed,
+                                Bias_ptr, bias_sb, bias_sh, bias_sq,
+                                True, HAS_BIAS, HAS_SOFTCLAMP, HAS_DROPOUT, USE_PTX_TANH, DO_DK, DO_DV, DOT_PRECISION
+                            )
 
         if DO_DV:
             _store_tile(dV_ptr, kv_base, offs_n, n_valid, offs_dv, dv_acc.to(dV_ptr.dtype.element_ty), D_V, D_V_EXACT)
@@ -1957,16 +1975,20 @@ class TritonTransfusionAttention(torch.autograd.Function):
         _, _, _, dummy_f32 = dummy_buffers(device)
         num_m, num_n = ceil_div(q_len, block_m), ceil_div(k_len, block_n)
 
-        delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = device)
-        _transfusion_bwd_delta_kernel[(ceil_div(q_len, 64), heads, batch)](
-            out, grad_out, delta_vec, q_len, heads,
-            D_V = dim_v, D_V_PAD = dim_v_pad, D_V_EXACT = (dim_v == dim_v_pad),
-            BLOCK_M = 64, num_warps = 4
-        )
-
         need_q, need_k, need_v, need_bias_in = ctx.needs_input_grad[:4]
         need_bias = exists(bias_f32) and need_bias_in
         grad_q = grad_k = grad_v = grad_bias = None
+
+        if need_q or need_k or need_bias:
+            delta_vec = torch.empty((batch, heads, q_len), dtype = torch.float32, device = device)
+            _transfusion_bwd_delta_kernel[(ceil_div(q_len, 64), heads, batch)](
+                out, grad_out, delta_vec, q_len, heads,
+                D_V = dim_v, D_V_PAD = dim_v_pad, D_V_EXACT = (dim_v == dim_v_pad),
+                BLOCK_M = 64, num_warps = 4
+            )
+        else:
+            delta_vec = dummy_f32
+
         kv_tbl, q_tbl = plan.table_ptrs(batch, q_len, k_len, block_m, block_n, device, need_bwd = (need_k or need_v))
 
         shared_ptrs = (default(bias_f32, dummy_f32), *plan.struct_ptrs(device))
@@ -2019,6 +2041,7 @@ class TritonTransfusionAttention(torch.autograd.Function):
 def resolve_attn_plan(
     k_len: int,
     *,
+    q_len: int | None = None,
     plan: TransfusionAttnPlan | None,
     causal: bool,
     row_end: Tensor | None,
@@ -2050,7 +2073,9 @@ def resolve_attn_plan(
         return TransfusionAttnPlan.from_row_end(row_end, is_excluded = is_excluded, q_offset = q_offset).to(device)
 
     if exists(modality_positions):
-        return TransfusionAttnPlan.from_modality_positions(k_len, modality_positions, excluded_spans = excluded_spans).to(device)
+        return TransfusionAttnPlan.from_modality_positions(
+            k_len, modality_positions, excluded_spans = excluded_spans, q_offset = q_offset, q_len = q_len
+        ).to(device)
 
     if exists(attn_mask) or exists(key_mask):
         return TransfusionAttnPlan.from_dense(attn_mask = attn_mask, key_mask = key_mask, causal = causal).to(device)
@@ -2092,11 +2117,12 @@ def triton_transfusion_attention(
     _, _, k_len, _ = shape(v, 'b hkv n d')
     device = q.device
 
-    if q_len == 0 or k_len == 0:
+    if batch == 0 or q_len == 0 or k_len == 0:
         return empty_attn_out(q, v, q, k, v, attn_bias, return_lse = return_lse)
 
     resolved_plan = resolve_attn_plan(
         k_len,
+        q_len = q_len,
         plan = plan,
         causal = causal,
         row_end = row_end,
