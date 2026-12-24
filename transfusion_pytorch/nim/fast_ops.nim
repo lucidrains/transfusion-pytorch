@@ -7,66 +7,113 @@
 import nimpy
 import nimpy/raw_buffers
 
+# buffer helpers
+
 type
-  BufView[T] = object
+  Buffer[T] = object
     raw: RawPyBuffer
     data: ptr UncheckedArray[T]
     len: int
     active: bool
 
-proc `=copy`[T](dest: var BufView[T]; src: BufView[T]) {.error.}
-proc `=destroy`[T](v: BufView[T]) =
-  if v.active:
-    var r = v.raw
-    release(r)
+proc `=copy`[T](dest: var Buffer[T]; src: Buffer[T]) {.error.}
 
-proc borrowBuf[T](o: PyObject; flags: cint; minElems = 0): BufView[T] =
-  getBuffer(o, result.raw, flags)
+proc `=destroy`[T](buf: Buffer[T]) =
+  if buf.active:
+    var raw = buf.raw
+    try:
+      release(raw)
+    except Exception:
+      discard
+
+template check(cond: bool; msg: string) =
+  if not cond:
+    raise new_exception(ValueError, msg)
+
+proc `[]`[T](buf: Buffer[T]; idx: int): T {.inline.} =
+  buf.data[idx]
+
+proc `[]`[T](buf: var Buffer[T]; idx: int): var T {.inline.} =
+  buf.data[idx]
+
+proc `[]=`[T](buf: Buffer[T]; idx: int; val: T) {.inline.} =
+  buf.data[idx] = val
+
+proc borrow_buf[T](obj: PyObject; flags: cint; min_len = 0): Buffer[T] =
+  get_buffer(obj, result.raw, flags)
   result.active = true
   result.len = int(result.raw.len) div sizeof(T)
-  if result.len < minElems:
-    raise newException(ValueError, "buffer too small for requested element count")
+  check result.len >= min_len, "buffer too small for requested element count"
   result.data = cast[ptr UncheckedArray[T]](result.raw.buf)
+
+proc borrow_read[T](obj: PyObject; min_len = 0): Buffer[T] {.inline.} =
+  borrow_buf[T](obj, PyBUF_SIMPLE, min_len)
+
+proc borrow_write[T](obj: PyObject; min_len = 0): Buffer[T] {.inline.} =
+  borrow_buf[T](obj, PyBUF_WRITABLE, min_len)
+
+proc borrow_write_if[T](enabled: bool; obj: PyObject; min_len: int): Buffer[T] {.inline.} =
+  if enabled:
+    borrow_write[T](obj, min_len)
+  else:
+    Buffer[T]()
+
+proc fill[T](buf: Buffer[T]; start, count: int; val: T) {.inline.} =
+  for i in 0 ..< count:
+    buf[start + i] = val
+
+proc fill_iota(buf: Buffer[int64]; start, count: int; first: int64) {.inline.} =
+  for i in 0 ..< count:
+    buf[start + i] = first + int64(i)
+
+proc copy_from[T](dst, src: Buffer[T]; dst_start, src_start, count: int) {.inline.} =
+  for i in 0 ..< count:
+    dst[dst_start + i] = src[src_start + i]
+
+proc shape_volume(shapes: Buffer[int64]; base_idx, ndim: int): int {.inline.} =
+  result = 1
+  for axis in 0 ..< ndim:
+    result *= int(shapes[base_idx + axis])
+
+# span and repeat index kernels
 
 proc fill_spans_indices*(
     starts_obj: PyObject;      # int64[num_spans]
     lengths_obj: PyObject;     # int64[num_spans]
     out_obj: PyObject;         # writable int64[sum(lengths)]
 ) {.exportpy.} =
-  let starts = borrowBuf[int64](starts_obj, PyBUF_SIMPLE)
-  let lens = borrowBuf[int64](lengths_obj, PyBUF_SIMPLE, starts.len)
-  let dst = borrowBuf[int64](out_obj, PyBUF_WRITABLE)
+  let starts = borrow_read[int64](starts_obj)
+  let lengths = borrow_read[int64](lengths_obj, starts.len)
+  let dst = borrow_write[int64](out_obj)
+
   var pos = 0
-  let n = starts.len
-  for i in 0 ..< n:
-    let s = starts.data[i]
-    let ln = int(lens.data[i])
-    if ln < 0:
-      raise newException(ValueError, "negative span length in fill_spans_indices")
-    if pos + ln > dst.len:
-      raise newException(ValueError, "out buffer overflow in fill_spans_indices")
-    for k in 0 ..< ln:
-      dst.data[pos + k] = s + int64(k)
-    pos += ln
+
+  for i in 0 ..< starts.len:
+    let span_len = int(lengths[i])
+    check span_len >= 0, "negative span length in fill_spans_indices"
+    check pos + span_len <= dst.len, "out buffer overflow in fill_spans_indices"
+
+    dst.fill_iota(pos, span_len, starts[i])
+    pos += span_len
 
 proc fill_repeat_indices*(
     lengths_obj: PyObject;     # int64[num_groups]
     out_obj: PyObject;         # writable int64[sum(lengths)]
 ) {.exportpy.} =
-  let lens = borrowBuf[int64](lengths_obj, PyBUF_SIMPLE)
-  let dst = borrowBuf[int64](out_obj, PyBUF_WRITABLE)
+  let lengths = borrow_read[int64](lengths_obj)
+  let dst = borrow_write[int64](out_obj)
+
   var pos = 0
-  let n = lens.len
-  for i in 0 ..< n:
-    let ln = int(lens.data[i])
-    if ln < 0:
-      raise newException(ValueError, "negative length in fill_repeat_indices")
-    if pos + ln > dst.len:
-      raise newException(ValueError, "out buffer overflow in fill_repeat_indices")
-    let v = int64(i)
-    for k in 0 ..< ln:
-      dst.data[pos + k] = v
-    pos += ln
+
+  for i in 0 ..< lengths.len:
+    let group_len = int(lengths[i])
+    check group_len >= 0, "negative length in fill_repeat_indices"
+    check pos + group_len <= dst.len, "out buffer overflow in fill_repeat_indices"
+
+    dst.fill(pos, group_len, int64(i))
+    pos += group_len
+
+# axial grid kernels
 
 proc fill_flat_axial_grid*(
     shapes_flat_obj: PyObject; # int64[num_shapes * ndim]
@@ -75,67 +122,80 @@ proc fill_flat_axial_grid*(
     ndim: int;
     out_obj: PyObject;         # writable int64[total_tokens]
 ) {.exportpy.} =
-  let shapes = borrowBuf[int64](shapes_flat_obj, PyBUF_SIMPLE, num_shapes * ndim)
-  let strides = borrowBuf[int64](strides_obj, PyBUF_SIMPLE, ndim)
-  let dst = borrowBuf[int64](out_obj, PyBUF_WRITABLE)
+  let shapes = borrow_read[int64](shapes_flat_obj, num_shapes * ndim)
+  let strides = borrow_read[int64](strides_obj, ndim)
+  let dst = borrow_write[int64](out_obj)
 
   var pos = 0
+
+  # specialized fast paths for 2d and 3d grids
+
   if ndim == 2:
-    let s0 = strides.data[0]
-    let s1 = strides.data[1]
-    for si in 0 ..< num_shapes:
-      let d0 = int(shapes.data[si * 2])
-      let d1 = int(shapes.data[si * 2 + 1])
-      if pos + d0 * d1 > dst.len:
-        raise newException(ValueError, "out buffer overflow in fill_flat_axial_grid")
-      for i0 in 0 ..< d0:
-        let base0 = int64(i0) * s0
-        for i1 in 0 ..< d1:
-          dst.data[pos] = base0 + int64(i1) * s1
+    let stride_0 = strides[0]
+    let stride_1 = strides[1]
+
+    for shape_idx in 0 ..< num_shapes:
+      let dim_0 = int(shapes[shape_idx * 2])
+      let dim_1 = int(shapes[shape_idx * 2 + 1])
+      check pos + dim_0 * dim_1 <= dst.len, "out buffer overflow in fill_flat_axial_grid"
+
+      for i0 in 0 ..< dim_0:
+        let base_0 = int64(i0) * stride_0
+        for i1 in 0 ..< dim_1:
+          dst[pos] = base_0 + int64(i1) * stride_1
           inc pos
+
   elif ndim == 3:
-    let s0 = strides.data[0]
-    let s1 = strides.data[1]
-    let s2 = strides.data[2]
-    for si in 0 ..< num_shapes:
-      let d0 = int(shapes.data[si * 3])
-      let d1 = int(shapes.data[si * 3 + 1])
-      let d2 = int(shapes.data[si * 3 + 2])
-      if pos + d0 * d1 * d2 > dst.len:
-        raise newException(ValueError, "out buffer overflow in fill_flat_axial_grid")
-      for i0 in 0 ..< d0:
-        let b0 = int64(i0) * s0
-        for i1 in 0 ..< d1:
-          let b1 = b0 + int64(i1) * s1
-          for i2 in 0 ..< d2:
-            dst.data[pos] = b1 + int64(i2) * s2
+    let stride_0 = strides[0]
+    let stride_1 = strides[1]
+    let stride_2 = strides[2]
+
+    for shape_idx in 0 ..< num_shapes:
+      let dim_0 = int(shapes[shape_idx * 3])
+      let dim_1 = int(shapes[shape_idx * 3 + 1])
+      let dim_2 = int(shapes[shape_idx * 3 + 2])
+      check pos + dim_0 * dim_1 * dim_2 <= dst.len, "out buffer overflow in fill_flat_axial_grid"
+
+      for i0 in 0 ..< dim_0:
+        let base_0 = int64(i0) * stride_0
+        for i1 in 0 ..< dim_1:
+          let base_1 = base_0 + int64(i1) * stride_1
+          for i2 in 0 ..< dim_2:
+            dst[pos] = base_1 + int64(i2) * stride_2
             inc pos
+
   else:
-    var coords = newSeq[int](ndim)
-    for si in 0 ..< num_shapes:
-      let baseIdx = si * ndim
-      var total = 1
-      for a in 0 ..< ndim:
-        let d = int(shapes.data[baseIdx + a])
-        total *= d
-        coords[a] = 0
+    # general n-dimensional odometer
+
+    var coords = new_seq[int](ndim)
+
+    for shape_idx in 0 ..< num_shapes:
+      let base_idx = shape_idx * ndim
+      let total = shape_volume(shapes, base_idx, ndim)
+
       if total == 0:
         continue
-      if pos + total > dst.len:
-        raise newException(ValueError, "out buffer overflow in fill_flat_axial_grid")
+
+      for c in coords.mitems:
+        c = 0
+
+      check pos + total <= dst.len, "out buffer overflow in fill_flat_axial_grid"
+
       for _ in 0 ..< total:
         var acc: int64 = 0
-        for a in 0 ..< ndim:
-          acc += int64(coords[a]) * strides.data[a]
-        dst.data[pos] = acc
+        for axis in 0 ..< ndim:
+          acc += int64(coords[axis]) * strides[axis]
+
+        dst[pos] = acc
         inc pos
-        var a = ndim - 1
-        while a >= 0:
-          inc coords[a]
-          if coords[a] < int(shapes.data[baseIdx + a]):
+
+        var axis = ndim - 1
+        while axis >= 0:
+          inc coords[axis]
+          if coords[axis] < int(shapes[base_idx + axis]):
             break
-          coords[a] = 0
-          dec a
+          coords[axis] = 0
+          dec axis
 
 proc fill_flat_axial_coords*(
     shapes_flat_obj: PyObject; # int64[num_shapes * ndim]
@@ -144,177 +204,193 @@ proc fill_flat_axial_coords*(
     out_obj: PyObject;         # writable int64[ndim * total_tokens]
     total_tokens: int;
 ) {.exportpy.} =
-  let shapes = borrowBuf[int64](shapes_flat_obj, PyBUF_SIMPLE, num_shapes * ndim)
-  let dst = borrowBuf[int64](out_obj, PyBUF_WRITABLE, ndim * total_tokens)
+  let shapes = borrow_read[int64](shapes_flat_obj, num_shapes * ndim)
+  let dst = borrow_write[int64](out_obj, ndim * total_tokens)
 
   var offset = 0
-  for si in 0 ..< num_shapes:
-    let baseIdx = si * ndim
-    var total = 1
-    for a in 0 ..< ndim:
-      total *= int(shapes.data[baseIdx + a])
+
+  for shape_idx in 0 ..< num_shapes:
+    let base_idx = shape_idx * ndim
+    let total = shape_volume(shapes, base_idx, ndim)
+
     if total == 0:
       continue
-    if offset + total > total_tokens:
-      raise newException(ValueError, "out buffer overflow in fill_flat_axial_coords")
+
+    check offset + total <= total_tokens, "out buffer overflow in fill_flat_axial_coords"
 
     var stride = total
-    for a in 0 ..< ndim:
-      let sz = int(shapes.data[baseIdx + a])
-      stride = stride div sz
-      let reps = total div (sz * stride)
-      var p = a * total_tokens + offset
-      for _ in 0 ..< reps:
-        for v in 0 ..< sz:
-          let val = int64(v)
-          for _ in 0 ..< stride:
-            dst.data[p] = val
-            inc p
+    var repeats = 1
+
+    for axis in 0 ..< ndim:
+      let axis_size = int(shapes[base_idx + axis])
+      stride = stride div axis_size
+      var write_pos = axis * total_tokens + offset
+
+      for _ in 0 ..< repeats:
+        for val in 0 ..< axis_size:
+          dst.fill(write_pos, stride, int64(val))
+          write_pos += stride
+
+      repeats *= axis_size
+
     offset += total
+
+# sequence mask kernel (standard + block-causal + explorative modeling candidates)
 
 proc fill_sequence_masks*(
     batch: int;
     seq_len: int;
     max_modalities: int;
-    mod_row_ptr_obj: PyObject;   # int64[batch + 1]
-    mod_offs_obj: PyObject;      # int64[total_mods]
-    mod_lens_obj: PyObject;      # int64[total_mods]
-    mod_m_idx_obj: PyObject;     # int64[total_mods]
-    mod_withheld_obj: PyObject;  # uint8[total_mods]
+    mod_row_ptr_obj: PyObject;         # int64[batch + 1]
+    mod_offsets_obj: PyObject;         # int64[total_mods]
+    mod_lengths_obj: PyObject;         # int64[total_mods]
+    mod_indices_obj: PyObject;         # int64[total_mods]
+    mod_withheld_obj: PyObject;        # uint8[total_mods]
     block_causal: bool;
-    bc_clean_block: int64;
-    bc_pad_block: int64;
+    clean_block_id: int64;
+    pad_block_id: int64;
     noisy_len: int;
-    out_is_any_obj: PyObject;    # writable uint8[batch * seq_len]
-    out_rot_obj: PyObject;       # writable int64[batch * seq_len]
-    out_row_end_obj: PyObject;   # writable int64[batch * seq_len]
-    out_time_idx_obj: PyObject;  # writable int64[batch * seq_len] (when max_modalities > 1, else empty)
-    out_full_is_any_obj: PyObject;  # writable uint8[batch * (seq_len + noisy_len)] (when bc & noisy_len > 0)
-    out_full_rot_obj: PyObject;     # writable int64[batch * (seq_len + noisy_len)]
-    out_full_row_end_obj: PyObject; # writable int64[batch * (seq_len + noisy_len)]
-    out_full_blk_obj: PyObject;     # writable int64[batch * (seq_len + noisy_len)]
-    out_noisy_time_obj: PyObject;   # writable int64[batch * noisy_len]
+    xm_candidates: int;
+    out_is_any_obj: PyObject;          # writable uint8[batch * seq_len]
+    out_rotary_obj: PyObject;          # writable int64[batch * seq_len]
+    out_row_end_obj: PyObject;         # writable int64[batch * seq_len]
+    out_time_idx_obj: PyObject;        # writable int64[batch * seq_len] (when max_modalities > 1, else empty)
+    out_full_is_any_obj: PyObject;     # writable uint8[batch * (seq_len + noisy_len)] (when block_causal and noisy_len > 0)
+    out_full_rotary_obj: PyObject;     # writable int64[batch * (seq_len + noisy_len)]
+    out_full_row_end_obj: PyObject;    # writable int64[batch * (seq_len + noisy_len)]
+    out_full_block_obj: PyObject;      # writable int64[batch * (seq_len + noisy_len)]
+    out_noisy_time_obj: PyObject;      # writable int64[batch * noisy_len]
 ): int {.exportpy.} =
-  let rowPtr = borrowBuf[int64](mod_row_ptr_obj, PyBUF_SIMPLE, batch + 1)
-  let mOffs = borrowBuf[int64](mod_offs_obj, PyBUF_SIMPLE)
-  let mLens = borrowBuf[int64](mod_lens_obj, PyBUF_SIMPLE)
-  let mIdx = borrowBuf[int64](mod_m_idx_obj, PyBUF_SIMPLE)
-  let mWh = borrowBuf[uint8](mod_withheld_obj, PyBUF_SIMPLE)
+  check xm_candidates >= 1, "xm_candidates must be at least 1"
 
-  let seqCells = batch * seq_len
-  let isAny = borrowBuf[uint8](out_is_any_obj, PyBUF_WRITABLE, seqCells)
-  let rotArr = borrowBuf[int64](out_rot_obj, PyBUF_WRITABLE, seqCells)
-  let rowEnd = borrowBuf[int64](out_row_end_obj, PyBUF_WRITABLE, seqCells)
+  let row_ptr = borrow_read[int64](mod_row_ptr_obj, batch + 1)
+  let mod_offsets = borrow_read[int64](mod_offsets_obj)
+  let mod_lengths = borrow_read[int64](mod_lengths_obj)
+  let mod_indices = borrow_read[int64](mod_indices_obj)
+  let mod_withheld = borrow_read[uint8](mod_withheld_obj)
 
-  let hasTimeIdx = max_modalities > 1 and seqCells > 0
-  let timeIdx =
-    if hasTimeIdx: borrowBuf[int64](out_time_idx_obj, PyBUF_WRITABLE, seqCells)
-    else: BufView[int64]()
+  let seq_cells = batch * seq_len
+  let is_any = borrow_write[uint8](out_is_any_obj, seq_cells)
+  let rotary = borrow_write[int64](out_rotary_obj, seq_cells)
+  let row_end = borrow_write[int64](out_row_end_obj, seq_cells)
 
-  let doBC = block_causal and noisy_len > 0
-  let totalLen = seq_len + noisy_len
-  let totCells = batch * totalLen
-  let noisyCells = batch * noisy_len
-  let fullIsAny = if doBC: borrowBuf[uint8](out_full_is_any_obj, PyBUF_WRITABLE, totCells) else: BufView[uint8]()
-  let fullRot = if doBC: borrowBuf[int64](out_full_rot_obj, PyBUF_WRITABLE, totCells) else: BufView[int64]()
-  let fullRowEnd = if doBC: borrowBuf[int64](out_full_row_end_obj, PyBUF_WRITABLE, totCells) else: BufView[int64]()
-  let fullBlk = if doBC: borrowBuf[int64](out_full_blk_obj, PyBUF_WRITABLE, totCells) else: BufView[int64]()
-  let noisyTime = if doBC: borrowBuf[int64](out_noisy_time_obj, PyBUF_WRITABLE, noisyCells) else: BufView[int64]()
+  let has_time_idx = max_modalities > 1 and seq_cells > 0
+  let time_idx = borrow_write_if[int64](has_time_idx, out_time_idx_obj, seq_cells)
 
-  let zeroTimeSlot = int64(batch * max_modalities)
-  var maxRotPlusOne = 0
+  let use_block_causal = block_causal and noisy_len > 0
+  let total_len = seq_len + noisy_len
+  let total_cells = batch * total_len
+  let noisy_cells = batch * noisy_len
+
+  let full_is_any = borrow_write_if[uint8](use_block_causal, out_full_is_any_obj, total_cells)
+  let full_rotary = borrow_write_if[int64](use_block_causal, out_full_rotary_obj, total_cells)
+  let full_row_end = borrow_write_if[int64](use_block_causal, out_full_row_end_obj, total_cells)
+  let full_block_id = borrow_write_if[int64](use_block_causal, out_full_block_obj, total_cells)
+  let noisy_time = borrow_write_if[int64](use_block_causal, out_noisy_time_obj, noisy_cells)
+
+  let zero_time_slot = int64(batch * max_modalities)
+  var max_rotary_plus_one = 0
 
   for b in 0 ..< batch:
     let row = b * seq_len
-    let bTimeOff = int64(b * max_modalities)
+    let batch_time_offset = int64(b * max_modalities)
 
-    for j in 0 ..< seq_len:
-      isAny.data[row + j] = 0'u8
-      rowEnd.data[row + j] = int64(j + 1)
-    if hasTimeIdx:
-      for j in 0 ..< seq_len:
-        timeIdx.data[row + j] = zeroTimeSlot
+    # default causal row for clean stream
+
+    is_any.fill(row, seq_len, 0'u8)
+    row_end.fill_iota(row, seq_len, 1'i64)
+
+    if has_time_idx:
+      time_idx.fill(row, seq_len, zero_time_slot)
+
+    # pre-initialize noisy tail to padding when block-causal is active
+
+    let full_row = b * total_len
+    let tail_start = full_row + seq_len
+    let noisy_row = b * noisy_len
+    var noisy_cursor = 0
+    var block_id: int64 = 0
+
+    if use_block_causal:
+      full_is_any.fill(tail_start, noisy_len, 0'u8)
+      full_rotary.fill(tail_start, noisy_len, 0'i64)
+      full_row_end.fill(tail_start, noisy_len, 0'i64)
+      full_block_id.fill(tail_start, noisy_len, pad_block_id)
+      noisy_time.fill(noisy_row, noisy_len, zero_time_slot)
 
     var prev = 0
-    var rot: int64 = 0
-    let pStart = int(rowPtr.data[b])
-    let pEnd = int(rowPtr.data[b + 1])
+    var rotary_pos: int64 = 0
+    let mod_start = int(row_ptr[b])
+    let mod_end = int(row_ptr[b + 1])
 
-    # pre-initialize full bc row if enabled
-    var fRow = 0
-    var nRow = 0
-    var zCur = 0
-    var blkIdx: int64 = 0
-    if doBC:
-      fRow = b * totalLen
-      nRow = b * noisy_len
-      for j in 0 ..< noisy_len:
-        let zp = fRow + seq_len + j
-        fullIsAny.data[zp] = 0'u8
-        fullRot.data[zp] = 0
-        fullRowEnd.data[zp] = 0
-        fullBlk.data[zp] = bc_pad_block
-        noisyTime.data[nRow + j] = zeroTimeSlot
+    for i in mod_start ..< mod_end:
+      let offset = int(mod_offsets[i])
+      let mod_len = int(mod_lengths[i])
+      let mod_index = mod_indices[i]
 
-    for p in pStart ..< pEnd:
-      let off = int(mOffs.data[p])
-      let ln = int(mLens.data[p])
-      let mi = mIdx.data[p]
-      if off < 0 or ln < 0:
-        raise newException(ValueError, "negative offset or length in fill_sequence_masks")
-      let e = if off + ln < seq_len: off + ln else: seq_len
-      if e <= off:
+      check offset >= 0 and mod_len >= 0, "negative offset or length in fill_sequence_masks"
+
+      let span_end = min(offset + mod_len, seq_len)
+      if span_end <= offset:
         continue
 
-      if off > prev:
-        for j in prev ..< off:
-          rotArr.data[row + j] = rot
-          inc rot
+      # advancing rotary positions across preceding text tokens
 
-      let spanLen = e - off
-      for j in off ..< e:
-        isAny.data[row + j] = 1'u8
-        rotArr.data[row + j] = rot
-        rowEnd.data[row + j] = int64(e)
-      if hasTimeIdx:
-        let tSlot = bTimeOff + mi
-        for j in off ..< e:
-          timeIdx.data[row + j] = tSlot
+      if offset > prev:
+        let gap = offset - prev
+        rotary.fill_iota(row + prev, gap, rotary_pos)
+        rotary_pos += int64(gap)
 
-      if doBC and mWh.data[p] == 0'u8:
-        if zCur + spanLen > noisy_len:
-          raise newException(ValueError, "noisy_len overflow in fill_sequence_masks")
-        let zBase = fRow + seq_len + zCur
-        let tSlot = bTimeOff + mi
-        for k in 0 ..< spanLen:
-          fullIsAny.data[zBase + k] = 1'u8
-          fullRot.data[zBase + k] = rot
-          fullRowEnd.data[zBase + k] = int64(off)
-          fullBlk.data[zBase + k] = blkIdx
-          noisyTime.data[nRow + zCur + k] = tSlot
-        zCur += spanLen
-        inc blkIdx
+      # bidirectional modality block in clean stream
 
-      inc rot
-      if e > prev:
-        prev = e
+      let span_len = span_end - offset
+      is_any.fill(row + offset, span_len, 1'u8)
+      rotary.fill(row + offset, span_len, rotary_pos)
+      row_end.fill(row + offset, span_len, int64(span_end))
+
+      let time_slot = batch_time_offset + mod_index
+      if has_time_idx:
+        time_idx.fill(row + offset, span_len, time_slot)
+
+      # isolated noisy candidate spans in block-causal tail (1 per candidate k in 0 ..< K)
+
+      if use_block_causal and mod_withheld[i] == 0'u8:
+        check noisy_cursor + span_len * xm_candidates <= noisy_len, "noisy_len overflow in fill_sequence_masks"
+
+        for _ in 0 ..< xm_candidates:
+          let noisy_base = tail_start + noisy_cursor
+          full_is_any.fill(noisy_base, span_len, 1'u8)
+          full_rotary.fill(noisy_base, span_len, rotary_pos)
+          full_row_end.fill(noisy_base, span_len, int64(offset))
+          full_block_id.fill(noisy_base, span_len, block_id)
+          noisy_time.fill(noisy_row + noisy_cursor, span_len, time_slot)
+          noisy_cursor += span_len
+          inc block_id
+
+      inc rotary_pos
+      prev = max(prev, span_end)
+
+    # trailing text rotary positions
 
     if prev < seq_len:
-      for j in prev ..< seq_len:
-        rotArr.data[row + j] = rot
-        inc rot
+      let tail = seq_len - prev
+      rotary.fill_iota(row + prev, tail, rotary_pos)
+      rotary_pos += int64(tail)
 
-    if seq_len > 0 and int(rot) > maxRotPlusOne:
-      maxRotPlusOne = int(rot)
+    if seq_len > 0:
+      max_rotary_plus_one = max(max_rotary_plus_one, int(rotary_pos))
 
-    if doBC and seq_len > 0:
-      for j in 0 ..< seq_len:
-        fullIsAny.data[fRow + j] = isAny.data[row + j]
-        fullRot.data[fRow + j] = rotArr.data[row + j]
-        fullRowEnd.data[fRow + j] = rowEnd.data[row + j]
-        fullBlk.data[fRow + j] = bc_clean_block
+    # copy clean prefix metadata into combined [C || Z] buffers
 
-  result = maxRotPlusOne
+    if use_block_causal and seq_len > 0:
+      full_is_any.copy_from(is_any, full_row, row, seq_len)
+      full_rotary.copy_from(rotary, full_row, row, seq_len)
+      full_row_end.copy_from(row_end, full_row, row, seq_len)
+      full_block_id.fill(full_row, seq_len, clean_block_id)
+
+  max_rotary_plus_one
+
+# mot expert counting sort
 
 proc counting_sort_experts*(
     expert_ids_obj: PyObject;  # int64[N]
@@ -323,55 +399,60 @@ proc counting_sort_experts*(
     out_inv_obj: PyObject;     # writable int64[N]
     out_counts_obj: PyObject;  # writable int64[num_experts]
 ): (int, bool) {.exportpy.} =
-  ## single-pass o(n) stable counting sort for mot expert routing
-  ## returns `(single_expert_id_or_neg1, is_already_sorted)`
-  if num_experts <= 0:
-    raise newException(ValueError, "num_experts must be positive")
-  let ids = borrowBuf[int64](expert_ids_obj, PyBUF_SIMPLE)
-  let n = ids.len
-  let order = borrowBuf[int64](out_order_obj, PyBUF_WRITABLE, n)
-  let inv = borrowBuf[int64](out_inv_obj, PyBUF_WRITABLE, n)
-  let counts = borrowBuf[int64](out_counts_obj, PyBUF_WRITABLE, num_experts)
+  # single-pass o(n) stable counting sort for mot expert routing
+  # returns (single_expert_id_or_neg1, is_already_sorted)
 
-  for e in 0 ..< num_experts:
-    counts.data[e] = 0
+  check num_experts > 0, "num_experts must be positive"
+
+  let ids = borrow_read[int64](expert_ids_obj)
+  let n = ids.len
+  let order = borrow_write[int64](out_order_obj, n)
+  let inv = borrow_write[int64](out_inv_obj, n)
+  var counts = borrow_write[int64](out_counts_obj, num_experts)
+
+  counts.fill(0, num_experts, 0'i64)
 
   if n == 0:
     return (-1, true)
 
-  var isSorted = true
+  var is_sorted = true
   var prev: int64 = -1
-  for i in 0 ..< n:
-    let e = ids.data[i]
-    if e < 0 or e >= int64(num_experts):
-      raise newException(ValueError, "expert_id out of range [0, num_experts)")
-    inc counts.data[e]
-    if e < prev:
-      isSorted = false
-    prev = e
 
-  # check if all tokens belong to a single expert
-  var singleExp = -1
+  for i in 0 ..< n:
+    let expert_id = ids[i]
+    check expert_id >= 0 and expert_id < int64(num_experts), "expert_id out of range [0, num_experts)"
+
+    inc counts[int(expert_id)]
+    if expert_id < prev:
+      is_sorted = false
+    prev = expert_id
+
+  # fast exit if all tokens belong to a single expert or are already sorted
+
+  var single_expert = -1
+
   for e in 0 ..< num_experts:
-    let c = counts.data[e]
-    if c == int64(n):
-      singleExp = e
+    if counts[e] == int64(n):
+      single_expert = e
       break
 
-  if singleExp >= 0 or isSorted:
-    return (singleExp, true)
+  if single_expert >= 0 or is_sorted:
+    return (single_expert, true)
 
-  var offsets = newSeq[int64](num_experts)
-  var acc: int64 = 0
+  # exclusive prefix sum -> scatter into contiguous expert order
+
+  var offsets = new_seq[int](num_experts)
+  var running_offset = 0
+
   for e in 0 ..< num_experts:
-    offsets[e] = acc
-    acc += counts.data[e]
+    offsets[e] = running_offset
+    running_offset += int(counts[e])
 
   for i in 0 ..< n:
-    let e = int(ids.data[i])
-    let pos = int(offsets[e])
-    offsets[e] = int64(pos + 1)
-    order.data[pos] = int64(i)
-    inv.data[i] = int64(pos)
+    let expert_id = int(ids[i])
+    let write_pos = offsets[expert_id]
+    inc offsets[expert_id]
+    order[write_pos] = int64(i)
+    inv[i] = int64(write_pos)
 
-  result = (-1, false)
+  (-1, false)

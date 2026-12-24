@@ -18,6 +18,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, tensor, cat
 
+from einops import rearrange, repeat
 from torch_einops_utils.shape import exists, default, divisible_by
 
 # helpers
@@ -31,6 +32,13 @@ class DualTokenMeta(NamedTuple):
     times: Tensor                 # (S,) 1D per-token times
     align: Tensor | None          # (S,) 1D bool mask of active Self-Flow tokens
     masked: Tensor | None         # (S,) 1D bool mask of corrupted tokens (t_student < t_teacher)
+
+    def slice(self, end: int) -> DualTokenMeta:
+        return DualTokenMeta(
+            self.times[:end],
+            self.align[:end] if exists(self.align) else None,
+            self.masked[:end] if exists(self.masked) else None
+        )
 
 class NoisedModality(NamedTuple):
     noise: Tensor
@@ -193,7 +201,7 @@ def _expand_per_record(
     if isinstance(lengths, int):
         if lengths == 0:
             return vec.new_empty(0)
-        return vec.unsqueeze(-1).expand(-1, lengths).reshape(-1)
+        return repeat(vec, 'n -> (n l)', l = lengths)
 
     if exists(repeat_idx):
         return vec.index_select(0, repeat_idx)
@@ -205,7 +213,7 @@ def _expand_per_record(
     if all(ln == first for ln in lengths):
         if first == 0:
             return vec.new_empty(0)
-        return vec.unsqueeze(-1).expand(-1, first).reshape(-1)
+        return repeat(vec, 'n -> (n l)', l = first)
 
     parts = [vec[i].expand(ln) for i, ln in enumerate(lengths) if ln > 0]
     return cat(parts, dim = 0) if parts else vec.new_empty(0)
@@ -219,7 +227,7 @@ def _reshape_token_scale(
     flat_packed: bool = False
 ) -> Tensor:
     if flat_packed:
-        return tok_t.reshape(1, -1) if channel_first else tok_t.reshape(-1, 1)
+        return rearrange(tok_t, 't -> 1 t' if channel_first else 't -> t 1')
 
     if batched:
         axial = latent.shape[2:] if channel_first else latent.shape[1:-1]
@@ -365,6 +373,20 @@ def sample_dual_token_times(
 
     return cat(t_parts, dim = 0), cat(m_parts, dim = 0), t_teacher
 
+def _expand_xm_token_vec(
+    vec: Tensor,
+    num_recs: int,
+    xm_candidates: int,
+    xm_src_idx: Tensor | None = None
+) -> Tensor:
+    if xm_candidates <= 1 or vec.numel() == 0:
+        return vec
+
+    if exists(xm_src_idx):
+        return vec.index_select(0, xm_src_idx)
+
+    return repeat(vec, '(n l) -> (n k l)', n = num_recs, k = xm_candidates)
+
 def noise_modality_dual(
     latent: Tensor,
     base_times: Tensor,
@@ -380,22 +402,38 @@ def noise_modality_dual(
     batched: bool,
     flat_packed: bool = False,
     repeat_idx: Tensor | None = None,
-    withheld_mask: Tensor | None = None
+    withheld_mask: Tensor | None = None,
+    xm_candidates: int = 1,
+    xm_src_idx: Tensor | None = None,
+    xm_repeat_idx: Tensor | None = None
 ) -> NoisedModality:
     """
     unified single-source-of-truth noising for standard flow matching and Dual-Timestep Self-Flow
     (used identically across compiled GroupPlan, naive processing, and forward_modality).
+    when `xm_candidates > 1`, `latent` and `t_scale` are already expanded across K candidates per block,
+    while `base_times` and `lengths` describe the base blocks so all K candidates share identical timesteps.
     """
+
+    num_recs = base_times.shape[0]
+    xm_k = xm_candidates
+    eff_repeat_idx = xm_repeat_idx if xm_k > 1 else repeat_idx
+    eff_lengths = (
+        tuple(ln for ln in lengths for _ in range(xm_k))
+        if (xm_k > 1 and not isinstance(lengths, int)) else lengths
+    )
+
+    def expand_rec(v: Tensor) -> Tensor:
+        return v.repeat_interleave(xm_k) if xm_k > 1 else v
 
     if not exists(dual_ctx):
         noise, flow, noised = noise_flow_fn(latent, t_scale)
-        return NoisedModality(noise, flow, noised, base_times, t_scale, None)
+        return NoisedModality(noise, flow, noised, expand_rec(base_times), t_scale, None)
 
     device = latent.device
 
     if dual_ctx.is_teacher:
         noise, t_clean = dual_ctx.next_teacher_group()
-        tok_t = _expand_per_record(t_clean, lengths, repeat_idx)
+        tok_t = _expand_per_record(t_clean, eff_lengths, eff_repeat_idx)
         scale = _broadcast_times_scale(
             t_clean, tok_t, latent,
             channel_first = channel_first,
@@ -407,12 +445,13 @@ def noise_modality_dual(
 
     if not dual_ctx.is_active(modality_type):
         noise, flow, noised = noise_flow_fn(latent, t_scale)
+        times_k = expand_rec(base_times)
         dual_ctx.group_noises.append(noise)
-        dual_ctx.group_clean_times.append(base_times)
+        dual_ctx.group_clean_times.append(times_k)
 
-        tok_t = _expand_per_record(base_times, lengths, repeat_idx)
+        tok_t = _expand_per_record(times_k, eff_lengths, eff_repeat_idx)
         zeros = torch.zeros(tok_t.shape[0], device = device, dtype = torch.bool)
-        return NoisedModality(noise, flow, noised, base_times, t_scale, DualTokenMeta(tok_t, zeros, zeros))
+        return NoisedModality(noise, flow, noised, times_k, t_scale, DualTokenMeta(tok_t, zeros, zeros))
 
     tok_t, tok_m, t_clean = sample_dual_token_times(
         base_times,
@@ -425,22 +464,24 @@ def noise_modality_dual(
         device = device
     )
 
+    t_clean_k = expand_rec(t_clean)
+
     if per_token:
-        times_out = base_times
+        times_out = expand_rec(base_times)
+        token_times = _expand_xm_token_vec(tok_t, num_recs, xm_k, xm_src_idx)
+        token_masked = _expand_xm_token_vec(tok_m, num_recs, xm_k, xm_src_idx)
         scale = _reshape_token_scale(
-            tok_t, latent,
+            token_times, latent,
             channel_first = channel_first,
             batched = batched,
             flat_packed = flat_packed
         )
-        token_times = tok_t
-        token_masked = tok_m
     else:
-        times_out = tok_t
-        token_times = _expand_per_record(tok_t, lengths, repeat_idx)
-        token_masked = _expand_per_record(tok_m, lengths, repeat_idx)
+        times_out = expand_rec(tok_t)
+        token_times = _expand_per_record(times_out, eff_lengths, eff_repeat_idx)
+        token_masked = _expand_per_record(expand_rec(tok_m), eff_lengths, eff_repeat_idx)
         scale = _broadcast_times_scale(
-            tok_t, token_times, latent,
+            times_out, token_times, latent,
             channel_first = channel_first,
             batched = batched,
             flat_packed = flat_packed
@@ -448,10 +489,10 @@ def noise_modality_dual(
 
     noise, flow, noised = noise_flow_fn(latent, scale)
     dual_ctx.group_noises.append(noise)
-    dual_ctx.group_clean_times.append(t_clean)
+    dual_ctx.group_clean_times.append(t_clean_k)
 
     if exists(withheld_mask):
-        token_align = _expand_per_record(~withheld_mask, lengths, repeat_idx)
+        token_align = _expand_per_record(expand_rec(~withheld_mask), eff_lengths, eff_repeat_idx)
     else:
         token_align = torch.ones(token_times.shape[0], device = device, dtype = torch.bool)
 

@@ -145,12 +145,16 @@ def build_model(
     heads: int = 4,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
     model_output_clean: bool = False,
+    xm_candidates: int = 1,
+    xm_antithetic_noise: bool = True,
     attn_backend: str = 'default',
 ) -> Transfusion:
     return Transfusion(
         num_text_tokens = 10,
         block_causal = True,
         model_output_clean = model_output_clean,
+        xm_candidates = xm_candidates,
+        xm_antithetic_noise = xm_antithetic_noise,
         prob_uncond = 0.1,
         text_loss_weight = 2.0,
         modality_experts = modality_experts,
@@ -302,6 +306,8 @@ def train(
     prob_pair_subset: float = 0.35,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
     model_output_clean: bool = False,
+    xm_candidates: int = 1,
+    xm_antithetic_noise: bool = True,
     self_flow: bool | str | tuple[str, ...] | list[str] | dict[str, float] = False,
     self_flow_mask_ratio: float = 0.25,
     self_flow_weight: float = 0.8,
@@ -319,7 +325,16 @@ def train(
 
     train_ds = AnyOrderMnistDataset(train = True)
     test_ds = AnyOrderMnistDataset(train = False)
-    model = build_model(dim = dim, depth = depth, heads = heads, modality_experts = modality_experts, model_output_clean = model_output_clean, attn_backend = attn_backend).to(device)
+    model = build_model(
+        dim = dim,
+        depth = depth,
+        heads = heads,
+        modality_experts = modality_experts,
+        model_output_clean = model_output_clean,
+        xm_candidates = xm_candidates,
+        xm_antithetic_noise = xm_antithetic_noise,
+        attn_backend = attn_backend,
+    ).to(device)
 
     sf_cfg = parse_self_flow_config(self_flow, self_flow_mask_ratio)
     wrapper = SelfMaskedRepTraining(
@@ -336,7 +351,7 @@ def train(
     opt = AdamW(train_params, lr = lr, weight_decay = 1e-4)
     sched = CosineAnnealingLR(opt, T_max = steps, eta_min = 1e-4)
 
-    print(f'[train] device={device} attn_backend={attn_backend} amp={amp} experts={model.expert_keys} self_flow={self_flow} pair_prob={prob_pair_subset} params={sum(p.numel() for p in train_params) / 1e6:.2f}M steps={steps}', flush = True)
+    print(f'[train] device={device} attn_backend={attn_backend} amp={amp} experts={model.expert_keys} xm={xm_candidates} (anti={xm_antithetic_noise}) self_flow={self_flow} pair_prob={prob_pair_subset} params={sum(p.numel() for p in train_params) / 1e6:.2f}M steps={steps}', flush = True)
     t0 = time.perf_counter()
 
     for step in range(1, steps + 1):

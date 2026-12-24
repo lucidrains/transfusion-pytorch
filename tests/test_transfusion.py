@@ -48,6 +48,8 @@ from transfusion_pytorch.attn_rules import (
     build_sample_chunk_attn,
     build_chunk_dense_attn_mask,
 )
+import transfusion_pytorch.transfusion as tf_mod
+import transfusion_pytorch.modality_processing as mp
 from transfusion_pytorch.modality_processing import (
     ModalityItem,
     sample_context_times,
@@ -62,6 +64,8 @@ from transfusion_pytorch.triton_transfusion_attention import (
 from transfusion_pytorch.mps_transfusion_attention import (
     mps_transfusion_attention,
     is_mps_transfusion_available,
+    MASK_BLOCK_CAUSAL,
+    MASK_CHUNK,
 )
 
 @pytest.mark.parametrize('cache_kv', (False, True))
@@ -4962,3 +4966,287 @@ def test_e2e_encoder_decoder_modes(modality_processing: str, requires_batch_dim:
     assert gen.shape == (2, 2, 4) and torch.isfinite(gen).all()
     model.sample_one([tensor([1, 2]), ('img', randn(2, 4))], max_length = 4, force_modality_at_start = 'img', modality_steps = 2)
     assert enc.training and dec.training
+
+# explorative modeling (Gladstone et al., arXiv:2607.27372) - per-block winner-takes-all in block-causal transfusion
+
+@param('strategy', ('naive', 'grouped', 'flat', 'hybrid', 'auto'))
+@param('model_output_clean', (False, True))
+def test_block_causal_explorative_modeling_exact_equivalence(strategy, model_output_clean):
+    torch.manual_seed(42)
+    xm_k = 3
+
+    s0_a = randn(3, 2, 4)
+    s0_b = randn(2, 2, 4)
+    s1_a = randn(3, 2, 4)
+    s1_wh = randn(2, 2, 4)
+
+    noises_per_blk = [[torch.randn_like(blk) for _ in range(xm_k)] for blk in (s0_a, s0_b, s1_a)]
+
+    model = Transfusion(
+        num_text_tokens = 32,
+        modalities = dict(
+            img = Modality(dim_latent = 4, add_pos_emb = True, default_shape = (3, 2))
+        ),
+        model_output_clean = model_output_clean,
+        reconstruction_loss_weight = 0.25 if model_output_clean else 0.,
+        prob_uncond = 0.,
+        block_causal = True,
+        xm_candidates = xm_k,
+        xm_antithetic_noise = False,
+        modality_processing = strategy,
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8)
+    ).eval()
+
+    t0, t1, t2, t3 = randint(0, 32, (4,)), randint(0, 32, (3,)), randint(0, 32, (5,)), randint(0, 32, (2,))
+    w0 = tensor([0.5, 1.5, 2.0, 0.2, 1.0, 0.8])
+    w_real = [w0, 2.5, 1.5]
+    batch = [
+        [t0, ('img', s0_a, w_real[0]), t1, ('img', s0_b, w_real[1])],
+        [t2, ('img', s1_wh, 0.), ('img', s1_a, w_real[2]), t3]
+    ]
+    times = tensor([[0.3, 0.7], [1.0, 0.45]])
+
+    state = dict(mode = 'xm', cand = 0, blk_idx = 0, active_blks = [0, 1, 2], call = 0)
+
+    def fake_sample_xm(latent, noise_dist, *, batched = True, **kwargs):
+        if state['mode'] == 'ref':
+            idx = state['active_blks'][state['blk_idx']]
+            state['blk_idx'] += 1
+            return noises_per_blk[idx][state['cand']].to(device = latent.device, dtype = latent.dtype)
+
+        if strategy == 'naive':
+            idx = state['blk_idx']
+            state['blk_idx'] += 1
+            return torch.stack(noises_per_blk[idx], dim = 0).to(device = latent.device, dtype = latent.dtype)
+
+        if not batched:
+            parts = [noises_per_blk[idx][ci].reshape(-1, 4) for idx in range(3) for ci in range(xm_k)]
+            return torch.cat(parts, dim = 0).to(device = latent.device, dtype = latent.dtype)
+
+        call = state['call']
+        state['call'] += 1
+
+        if call == 0:
+            out = torch.cat((torch.stack(noises_per_blk[0], dim = 0), torch.stack(noises_per_blk[2], dim = 0)), dim = 0)
+        else:
+            out = torch.stack(noises_per_blk[1], dim = 0)
+
+        return out.to(device = latent.device, dtype = latent.dtype)
+
+    with patch.object(mp, '_sample_xm_noise', side_effect = fake_sample_xm):
+        loss_xm, bd_xm = model(batch, times = times, return_breakdown = True)
+
+        if strategy == 'flat':
+            plan = next(iter(model._forward_plan_cache.store.values()))
+            assert any(gp.mode == 'flat' for gp in plan.groups)
+
+        # reference: K separate xm_candidates = 1 passes, selecting min per block independently
+
+        model.modality_processing = 'naive'
+        ref_losses_per_blk = [[None] * xm_k for _ in range(3)]
+        ref_recons_per_blk = [[None] * xm_k for _ in range(3)]
+        ref_text_loss = None
+
+        for c in range(xm_k):
+            state.update(mode = 'ref', cand = c, blk_idx = 0, active_blks = [0, 1, 2], call = 0)
+            _, bd_c = model(batch, times = times, xm_candidates = 1, return_breakdown = True)
+
+            if not exists(ref_text_loss):
+                ref_text_loss = bd_c.text
+            else:
+                assert torch.allclose(bd_c.text, ref_text_loss, atol = 1e-5)
+
+            for blk_i in range(3):
+                w_b = [w_real[j] if j == blk_i else 0. for j in range(3)]
+                b_iso = [
+                    [t0, ('img', s0_a, w_b[0]), t1, ('img', s0_b, w_b[1])],
+                    [t2, ('img', s1_wh, 0.), ('img', s1_a, w_b[2]), t3]
+                ]
+                state.update(mode = 'ref', cand = c, blk_idx = 0, active_blks = [blk_i], call = 0)
+                _, bd_iso = model(b_iso, times = times, xm_candidates = 1, return_breakdown = True)
+
+                ref_losses_per_blk[blk_i][c] = bd_iso.flow[0]
+                if model_output_clean:
+                    ref_recons_per_blk[blk_i][c] = bd_iso.recon[0][0]
+
+    best_blk_losses, best_blk_recons = [], []
+
+    for blk_i in range(3):
+        min_val, argmin_c = torch.stack(ref_losses_per_blk[blk_i]).min(dim = 0)
+        best_blk_losses.append(min_val)
+        if model_output_clean:
+            best_blk_recons.append(ref_recons_per_blk[blk_i][int(argmin_c.item())])
+
+    ref_flow = sum(best_blk_losses)
+    assert torch.allclose(bd_xm.text, ref_text_loss, atol = 1e-4, rtol = 1e-4)
+    assert torch.allclose(bd_xm.flow[0], ref_flow, atol = 1e-4, rtol = 1e-4)
+
+    if model_output_clean:
+        for blk_i in range(3):
+            assert torch.allclose(bd_xm.recon[0][blk_i], best_blk_recons[blk_i], atol = 1e-4, rtol = 1e-4)
+        return
+
+    ref_total = ref_text_loss + ref_flow
+    assert torch.allclose(loss_xm, ref_total, atol = 1e-4, rtol = 1e-4)
+
+    params = [p for p in model.parameters() if p.requires_grad]
+    g_xm = torch.autograd.grad(loss_xm, params, allow_unused = True)
+    g_ref = torch.autograd.grad(ref_total, params, allow_unused = True)
+    assert any(exists(g) for g in g_xm)
+
+    for a, b in zip(g_xm, g_ref):
+        assert exists(a) == exists(b)
+        if exists(a):
+            assert torch.allclose(a, b, atol = 1e-3, rtol = 1e-3)
+
+@param('use_custom_rules', (False, True))
+@param('use_mot', (False, True))
+def test_block_causal_explorative_modeling_zero_candidate_leakage(use_custom_rules, use_mot):
+    torch.manual_seed(7)
+
+    model = Transfusion(
+        num_text_tokens = 24,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (3,), add_pos_emb = True)),
+        prob_uncond = 0.,
+        block_causal = True,
+        xm_candidates = 2,
+        xm_antithetic_noise = False,
+        attn_rules = {('img', 'text'): 'none'} if use_custom_rules else None,
+        modality_experts = use_mot,
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8)
+    ).eval()
+
+    x0, x1 = randn(3, 4), randn(3, 4)
+    batch = [[randint(0, 24, (4,)), ('img', x0), randint(0, 24, (3,)), ('img', x1)]]
+    times = tensor([[0.4, 0.6]])
+
+    # candidate 0 wins decisively; wildly perturbing candidate 1 must leave text_loss and flow_loss invariant
+
+    n0 = torch.zeros(2, 3, 4)
+    n1_a = torch.full((2, 3, 4), 5.0)
+    n1_b = torch.full((2, 3, 4), -12.0)
+
+    def run_with_cand1(n1_val):
+        noises = rearrange(torch.stack((n0, n1_val), dim = 1), 'g k l d -> (g k) l d')
+        with patch.object(mp, '_sample_xm_noise', return_value = noises):
+            return model(batch, times = times, return_breakdown = True)
+
+    loss_a, bd_a = run_with_cand1(n1_a)
+    loss_b, bd_b = run_with_cand1(n1_b)
+
+    assert torch.allclose(bd_a.text, bd_b.text, atol = 1e-6)
+    assert torch.allclose(bd_a.flow[0], bd_b.flow[0], atol = 1e-6)
+    assert torch.allclose(loss_a, loss_b, atol = 1e-6)
+
+def test_block_causal_explorative_modeling_guards_and_integrations():
+    # strictly requires block_causal = True and causal transfusion path
+
+    with pytest.raises(AssertionError):
+        Transfusion(
+            num_text_tokens = 16,
+            dim_latent = 4,
+            block_causal = False,
+            xm_candidates = 2,
+            transformer = dict(dim = 16, depth = 1)
+        )
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        dim_latent = 4,
+        modality_default_shape = (3, 2),
+        channel_first_latent = True,
+        add_pos_emb = True,
+        block_causal = True,
+        xm_candidates = 2,
+        xm_antithetic_noise = True,
+        transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8)
+    )
+    batch = [
+        [randint(0, 16, (4,)), randn(4, 3, 2), randn(4, 2, 2)],
+        [randint(0, 16, (3,)), randn(4, 3, 2)]
+    ]
+
+    with pytest.raises(AssertionError):
+        model(batch, block_causal = False)
+
+    with pytest.raises(AssertionError):
+        model(randn(2, 4, 3, 2)) # bare continuous tensor -> forward_modality is disallowed when xm_candidates > 1
+
+    # non-loss forward, pure text, velocity consistency, Self-Flow, and sampling all work seamlessly
+
+    model(randn(2, 4, 3, 2), times = tensor([0.5, 0.5]), return_loss = False)
+    model(randint(0, 16, (2, 8))).backward()
+    model.zero_grad()
+
+    ema = model.create_ema()
+    model(batch, velocity_consistency_ema_model = ema).backward()
+    model.zero_grad()
+
+    sf = SelfMaskedRepTraining(model)
+    sf_loss, _ = sf(batch)
+    sf_loss.backward()
+
+    model.sample_many(
+        [[randint(0, 16, (2,))]],
+        force_modality_at_start = (0, (3, 2)),
+        modality_steps = 2,
+        max_length = 6
+    )
+
+@pytest.mark.skipif(not torch.backends.mps.is_available(), reason = 'MPS not available')
+@param('use_custom_rules', (False, True))
+def test_block_causal_explorative_modeling_mps_kernel_parity(use_custom_rules):
+    torch.manual_seed(11)
+    device = torch.device('mps')
+
+    model_kwargs = dict(
+        num_text_tokens = 24,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (4,), add_pos_emb = True)),
+        prob_uncond = 0.,
+        block_causal = True,
+        xm_candidates = 3,
+        xm_antithetic_noise = True,
+        attn_rules = {('img', 'text'): 'none'} if use_custom_rules else None
+    )
+    model_sdpa = Transfusion(
+        **model_kwargs,
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8, use_mps_attn = False)
+    ).to(device).eval()
+
+    model_mps = Transfusion(
+        **model_kwargs,
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8, use_mps_attn = True)
+    ).to(device).eval()
+
+    model_mps.load_state_dict(model_sdpa.state_dict())
+
+    batch = [
+        [randint(0, 24, (4,), device = device), ('img', randn(4, 4, device = device)), ('img', randn(4, 4, device = device))],
+        [randint(0, 24, (3,), device = device), ('img', randn(4, 4, device = device)), ('img', randn(4, 4, device = device))]
+    ]
+    times = tensor([[0.3, 0.7], [0.4, 0.8]], device = device)
+    fixed_noise = randn(12, 4, 4, device = device)
+
+    dispatched_modes = []
+    orig_mps_attn = tf_mod.mps_transfusion_attention
+
+    def spy_mps_attn(*args, **kwargs):
+        dispatched_modes.append(kwargs['plan'].mode)
+        return orig_mps_attn(*args, **kwargs)
+
+    with patch.object(mp, '_sample_xm_noise', return_value = fixed_noise), \
+         patch.object(tf_mod, 'mps_transfusion_attention', side_effect = spy_mps_attn):
+        loss_sdpa = model_sdpa(batch, times = times)
+        loss_sdpa.backward()
+
+        loss_mps = model_mps(batch, times = times)
+        loss_mps.backward()
+
+    expected_mode = MASK_CHUNK if use_custom_rules else MASK_BLOCK_CAUSAL
+    assert dispatched_modes == [expected_mode, expected_mode]
+    assert torch.allclose(loss_sdpa, loss_mps, atol = 1e-4, rtol = 1e-4)
+
+    for (name, p1), (_, p2) in zip(model_sdpa.named_parameters(), model_mps.named_parameters()):
+        if not exists(p1.grad) and not exists(p2.grad):
+            continue
+        assert torch.allclose(p1.grad, p2.grad, atol = 1e-3, rtol = 1e-3), f'grad mismatch on {name}'

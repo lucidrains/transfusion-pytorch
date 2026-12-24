@@ -611,6 +611,46 @@ def flow_weight_vector(instance_weights: list[float | Tensor], flow_tensors: lis
 
     return rearrange(weight, 't -> t 1')
 
+XM_BLOCK_CAUSAL_ERR = 'explorative modeling (`xm_candidates > 1`) is only supported during causal transfusion with `block_causal = True`'
+
+def select_xm_naive_winners(
+    pred_flow: list[Tensor],
+    target_flows: list[Tensor],
+    weights: list[float | Tensor],
+    recon_losses: list[Tensor] | None,
+    *,
+    xm_k: int,
+    total_tokens: int,
+    channel_first: bool
+) -> tuple[Tensor, list[Tensor], list[Tensor] | None]:
+    # per-block winner-takes-all selection over the K noise candidates (naive processing path)
+
+    num_blocks = len(pred_flow) // xm_k
+    flat_pattern = 'd ... -> d (...)' if channel_first else '... d -> (...) d'
+
+    best_block_losses, win_pred_flows = [], []
+    win_recon_losses = [] if exists(recon_losses) else None
+
+    for blk_i in range(num_blocks):
+        base_idx = blk_i * xm_k
+        w_vec = flow_weight_vector([weights[blk_i]], [target_flows[base_idx]], channel_first)
+
+        cand_losses = [
+            (rearrange((pf - tf.to(pf.dtype)) ** 2, flat_pattern) * w_vec).sum()
+            for pf, tf in zip(pred_flow[base_idx : base_idx + xm_k], target_flows[base_idx : base_idx + xm_k])
+        ]
+
+        best_val, best_c = stack(cand_losses).min(dim = 0)
+        win_idx = base_idx + int(best_c.item())
+
+        best_block_losses.append(best_val)
+        win_pred_flows.append(pred_flow[win_idx])
+        if exists(win_recon_losses):
+            win_recon_losses.append(recon_losses[win_idx])
+
+    flow_loss = stack(best_block_losses).sum() / total_tokens
+    return flow_loss, win_pred_flows, win_recon_losses
+
 def causal(b, h, q_idx, kv_idx):
     return q_idx >= kv_idx
 
@@ -2600,7 +2640,7 @@ class Transformer(Module):
         _kv_workspace: tuple[Tensor, int] | None = None
     ):
         batch, seq_len = x.shape[0], x.shape[1]
-        device, input_is_cuda = x.device, x.is_cuda
+        device = x.device
         depth = len(self.layers)
 
         if exists(stop_at_layer):
@@ -3246,15 +3286,21 @@ class Transfusion(Module):
         modality_processing: str = DEFAULT_PROCESSING_STRATEGY, # which strategy to use for processing a batch of interspersed text + modalities, see `PROCESSING_STRATEGIES` in `modality_processing.py`
         block_causal: bool = True, # dual-stream [clean context C || noisy modality targets Z] flow matching
         block_causal_context_noise: float = 0., # uniform context-stream noise range delta in [0, 1): samples t_c ~ U(1 - delta, 1) on past context blocks during training
-        block_causal_context_clean_prob: float = 0.5 # fraction of past context blocks kept exact clean (t_c = 1.) when `block_causal_context_noise > 0`
+        block_causal_context_clean_prob: float = 0.5, # fraction of past context blocks kept exact clean (t_c = 1.) when `block_causal_context_noise > 0`
+        xm_candidates: int = 1, # explorative modeling (Gladstone et al. https://arxiv.org/abs/2607.27372) - best of K noise candidates per block in block-causal transfusion
+        xm_antithetic_noise: bool = True # antithetic noise pairing (+z, -z) (Jia et al. https://arxiv.org/abs/2506.06185) across XM candidates to remove Gaussian norm bias
     ):
         super().__init__()
 
         assert 0. <= block_causal_context_noise < 1., '`block_causal_context_noise` must be in [0., 1.)'
         assert 0. <= block_causal_context_clean_prob <= 1., '`block_causal_context_clean_prob` must be in [0., 1.]'
+        assert xm_candidates >= 1, '`xm_candidates` must be at least 1'
+        assert not (xm_candidates > 1 and not block_causal), XM_BLOCK_CAUSAL_ERR
         self.block_causal = block_causal
         self.block_causal_context_noise = block_causal_context_noise
         self.block_causal_context_clean_prob = block_causal_context_clean_prob
+        self.xm_candidates = xm_candidates
+        self.xm_antithetic_noise = xm_antithetic_noise
 
         self.modality_processing = validate_processing_strategy(modality_processing)
 
@@ -6986,6 +7032,7 @@ class Transfusion(Module):
         return_times = False,
         prob_uncond: float | None = None,
         block_causal: bool | None = None,
+        xm_candidates: int | None = None,
         stop_at_layer: int | None = None,
         already_lowered: bool = False,
         attn_rules: dict[tuple[ModalityKey, ModalityKey], AttnRuleValue] | Tensor | list | tuple | None = None,
@@ -7023,6 +7070,9 @@ class Transfusion(Module):
         need_velocity_matching = return_loss and exists(velocity_consistency_ema_model)
         should_run_encoders = default(_run_encoders, not is_decoding)
 
+        eff_xm_candidates = default(xm_candidates, self.xm_candidates)
+        assert eff_xm_candidates >= 1, '`xm_candidates` must be at least 1'
+
         # single-modality tensor fast paths
 
         if is_tensor(modalities):
@@ -7049,6 +7099,8 @@ class Transfusion(Module):
 
             if tensor_kind == 'text':
                 return self.forward_text(modalities, **shared_kwargs)
+
+            assert not (return_loss and eff_xm_candidates > 1), f'{XM_BLOCK_CAUSAL_ERR}, not single-modality `forward_modality`'
 
             return self.forward_modality(
                 modalities,
@@ -7118,6 +7170,11 @@ class Transfusion(Module):
         use_compiled = self.modality_processing != 'naive' and isinstance(modalities, list) and has_any_c
         use_block_causal = default(block_causal, self.block_causal) and return_loss
 
+        if return_loss and not return_only_pred_flows and eff_xm_candidates > 1:
+            assert use_block_causal, XM_BLOCK_CAUSAL_ERR
+
+        xm_k = eff_xm_candidates if (use_block_causal and not return_only_pred_flows) else 1
+
         prep = plan = None
         attn_mask = block_mask = attn_plan = None
         noisy_len = 0
@@ -7157,7 +7214,8 @@ class Transfusion(Module):
                 need_velocity_matching = need_velocity_matching,
                 velocity_consistency_delta_time = velocity_consistency_delta_time,
                 block_causal = use_block_causal,
-                dual_ctx = dual_timestep_ctx
+                dual_ctx = dual_timestep_ctx,
+                xm_candidates = xm_k
             )
 
             plan = prep.plan
@@ -7346,7 +7404,8 @@ class Transfusion(Module):
                 return_embed = return_embed,
                 block_causal = use_block_causal,
                 context_times = context_times,
-                dual_ctx = dual_timestep_ctx
+                dual_ctx = dual_timestep_ctx,
+                xm_candidates = xm_k
             )
 
             # handle modality positional embedding - lazy evaluation from factorized positional embedding of maximum axial dims
@@ -7801,6 +7860,22 @@ class Transfusion(Module):
 
                 modality_flows = flows[modality_id]
 
+                if xm_k > 1:
+                    flow_loss, win_pred_flows, win_recon_losses = select_xm_naive_winners(
+                        pred_flow, modality_flows, flow_weights[modality_id],
+                        recon_losses[modality_id] if self.has_recon_loss else None,
+                        xm_k = xm_k,
+                        total_tokens = total_tokens,
+                        channel_first = mod.channel_first_latent
+                    )
+                    pred_flows[modality_id] = win_pred_flows
+                    if self.has_recon_loss:
+                        recon_losses[modality_id] = win_recon_losses
+
+                    modality_weight_vectors[modality_id] = flow_weight_vector(flow_weights[modality_id], win_pred_flows, mod.channel_first_latent)
+                    flow_losses.append(flow_loss)
+                    continue
+
                 pack_pattern = 'd *' if mod.channel_first_latent else '* d'
 
                 modality_pred_flow, _ = pack(pred_flow, pack_pattern)
@@ -7841,6 +7916,7 @@ class Transfusion(Module):
                     times = (times + velocity_consistency_delta_time).clamp(max = 1.),
                     return_only_pred_flows = True,
                     block_causal = use_block_causal,
+                    xm_candidates = 1,
                     already_lowered = not use_chunk_attn,
                     attn_rules = attn_rules,
                     chunk_attn_mask = chunk_attn_mask

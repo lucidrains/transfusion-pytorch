@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
 
@@ -683,18 +684,18 @@ def build_chunk_dense_attn_mask(
     if q_len == 0 or kv_len == 0:
         return torch.empty((batch, q_len, kv_len), device = device, dtype = torch.bool)
 
-    qi = tok_chunk_id[:, q_offset:].unsqueeze(2)
-    kj = tok_chunk_id.unsqueeze(1)
-    qr = tok_role[:, q_offset:].unsqueeze(2)
-    kr = tok_role.unsqueeze(1)
+    qi = rearrange(tok_chunk_id[:, q_offset:], 'b i -> b i 1')
+    kj = rearrange(tok_chunk_id, 'b j -> b 1 j')
+    qr = rearrange(tok_role[:, q_offset:], 'b i -> b i 1')
+    kr = rearrange(tok_role, 'b j -> b 1 j')
 
-    q_pos = torch.arange(q_offset, kv_len, device = device).view(1, q_len, 1)
-    k_pos = torch.arange(kv_len, device = device).view(1, 1, kv_len)
+    q_pos = rearrange(torch.arange(q_offset, kv_len, device = device), 'i -> 1 i 1')
+    k_pos = rearrange(torch.arange(kv_len, device = device), 'j -> 1 1 j')
 
     if chunk_attn.shape[1] == 0:
         cross_allow = torch.zeros((batch, q_len, kv_len), device = device, dtype = torch.bool)
     else:
-        batch_idx = torch.arange(batch, device = device).view(batch, 1, 1)
+        batch_idx = rearrange(torch.arange(batch, device = device), 'b -> b 1 1')
         cross_allow = chunk_attn[batch_idx, qi.clamp_min(0), kj.clamp_min(0)]
     return eval_chunk_mask(qi, kj, qr, kr, q_pos, k_pos, cross_allow)
 
@@ -968,6 +969,84 @@ def assemble_p_tokens(model, p_chunks_all, max_p_len: int, tokens: Tensor) -> Te
         rows.append(pad_right_at_dim_to(row, max_p_len, dim = 0))
     return stack(rows)
 
+def _count_extra_xm_chunks(z_blocks: list | tuple | None, batch: int, noisy_len: int) -> list[int]:
+    # each continuous chunk with K > 1 noisy candidate copies needs K candidate IDs + 1 prefix-framing ID
+
+    if noisy_len <= 0 or not exists(z_blocks):
+        return [0] * batch
+
+    return [
+        sum(cnt + 1 for cnt in Counter(off for off, *_ in z_blocks[b]).values() if cnt > 1)
+        for b in range(batch)
+    ]
+
+def _assign_noisy_z_blocks(
+    sample_z_blocks,
+    clean_seq_len: int,
+    start_cid: int,
+    payload_to_cid: dict[int, int],
+    prefix_spans: dict[int, tuple[int, int]],
+    sample_chunk_id: Tensor,
+    sample_role: Tensor,
+    attn_mat: Tensor,
+    *,
+    has_multi_xm: bool
+) -> list[tuple[int, int]]:
+    def set_noisy_span(z_off: int, z_len: int, target_cid: int):
+        zs = clean_seq_len + z_off
+        sample_chunk_id[zs : zs + z_len] = target_cid
+        sample_role[zs : zs + z_len] = ROLE_NOISY
+
+    if not has_multi_xm:
+        for clean_off, z_off, z_len, _ in sample_z_blocks:
+            cid = payload_to_cid.get(clean_off)
+            if exists(cid):
+                set_noisy_span(z_off, z_len, cid)
+        return []
+
+    z_by_cid: dict[int, list[tuple[int, int]]] = {}
+    for clean_off, z_off, z_len, _ in sample_z_blocks:
+        cid = payload_to_cid.get(clean_off)
+        if exists(cid):
+            z_by_cid.setdefault(cid, []).append((z_off, z_len))
+
+    next_cid = start_cid
+    synth_parents: list[tuple[int, int]] = []
+
+    def alloc_synth_chunk(src_cid: int, *, mirror_col: bool = False) -> int:
+        nonlocal next_cid
+        new_cid = next_cid
+        next_cid += 1
+
+        attn_mat[new_cid, :] = attn_mat[src_cid, :]
+        if mirror_col:
+            attn_mat[:, new_cid] = attn_mat[:, src_cid]
+        attn_mat[new_cid, src_cid] = False
+        attn_mat[new_cid, new_cid] = attn_mat[src_cid, src_cid]
+        return new_cid
+
+    # pass 1: split prefix framing [meta][shape][som] into its own causal chunk ID
+    # so every noisy candidate sees prefix framing without attending to clean payload
+
+    for cid, entries in z_by_cid.items():
+        if len(entries) > 1 and cid in prefix_spans:
+            s_pre, e_pre = prefix_spans[cid]
+            sample_chunk_id[s_pre:e_pre] = alloc_synth_chunk(cid, mirror_col = True)
+
+    # pass 2: isolate each noisy candidate under its own chunk ID
+
+    for cid, entries in z_by_cid.items():
+        if len(entries) == 1:
+            set_noisy_span(*entries[0], cid)
+            continue
+
+        for z_off, z_len in entries:
+            cid_k = alloc_synth_chunk(cid)
+            set_noisy_span(z_off, z_len, cid_k)
+            synth_parents.append((cid_k, cid))
+
+    return synth_parents
+
 def build_chunk_stream_and_meta(
     model,
     chunk_plan: ChunkBatchPlan,
@@ -987,7 +1066,8 @@ def build_chunk_stream_and_meta(
     device
 ) -> ChunkStreamMeta:
     batch = len(chunk_plan.chunk_metas)
-    max_chunks = max(1, max((len(m) for m in chunk_plan.chunk_metas), default = 1))
+    extra_chunks_per_b = _count_extra_xm_chunks(z_blocks, batch, noisy_len)
+    max_chunks = max(1, max((len(m) + ex for m, ex in zip(chunk_plan.chunk_metas, extra_chunks_per_b)), default = 1))
     max_p_len = max((sum(k for _, _, k, _ in pc) for pc in chunk_plan.p_chunks), default = 0)
     total_len = clean_seq_len + noisy_len + max_p_len
 
@@ -1010,6 +1090,7 @@ def build_chunk_stream_and_meta(
     tok_is_cont_frame = torch.zeros((batch, total_len), dtype = torch.bool) if model.num_experts > 1 else None
     chunk_attn_padded = torch.zeros((batch, max_chunks, max_chunks), dtype = torch.bool)
     p_rotary = torch.zeros((batch, max_p_len), dtype = torch.long) if max_p_len > 0 else None
+    synth_cid_parent: list[list[tuple[int, int]]] = [[] for _ in range(batch)]
 
     self_rule_diag = None
     if exists(rules_cpu):
@@ -1027,6 +1108,7 @@ def build_chunk_stream_and_meta(
 
         chunk_rot_end = [-1] * n_b
         payload_start_to_cid: dict[int, int] = {}
+        cont_prefix_span: dict[int, tuple[int, int]] = {}
         sample_token_locs: list[tuple[int, int, int, ModalityKey]] = []
 
         if chunk_plan.add_sos_eos and clean_seq_len > 0:
@@ -1063,6 +1145,7 @@ def build_chunk_stream_and_meta(
                 elif meta.kind == 'continuous':
                     if ps > s:
                         tok_role[b, s:ps] = ROLE_CAUSAL
+                        cont_prefix_span[cid] = (s, ps)
                         if exists(tok_is_cont_frame):
                             tok_is_cont_frame[b, s:ps] = True
                     if pe > ps:
@@ -1090,13 +1173,11 @@ def build_chunk_stream_and_meta(
         max_c_rot_end = max(max_c_rot_end, max(chunk_rot_end, default = 0))
 
         if noisy_len > 0 and exists(z_blocks):
-            for clean_off, z_off, z_len, _ in z_blocks[b]:
-                cid = payload_start_to_cid.get(clean_off)
-                if not exists(cid):
-                    continue
-                zs = clean_seq_len + z_off
-                tok_chunk_id[b, zs : zs + z_len] = cid
-                tok_role[b, zs : zs + z_len] = ROLE_NOISY
+            synth_cid_parent[b] = _assign_noisy_z_blocks(
+                z_blocks[b], clean_seq_len, n_b, payload_start_to_cid, cont_prefix_span,
+                tok_chunk_id[b], tok_role[b], chunk_attn_padded[b],
+                has_multi_xm = extra_chunks_per_b[b] > 0
+            )
 
         if max_p_len > 0:
             p_base = clean_seq_len + noisy_len
@@ -1134,6 +1215,7 @@ def build_chunk_stream_and_meta(
         if exists(p_rotary):
             p_rotary = p_rotary[0:1].expand(batch, -1).contiguous()
         token_locs_all = [token_locs_all[0]] * batch
+        synth_cid_parent = [synth_cid_parent[0]] * batch
 
     if max_p_len > 0:
         p_tokens = assemble_p_tokens(model, chunk_plan.p_chunks, max_p_len, tokens)
@@ -1149,10 +1231,14 @@ def build_chunk_stream_and_meta(
         mod_to_exp = model.attn_mod_to_expert
         cid_to_exp = torch.zeros((batch, max_chunks), dtype = torch.long)
         cid_is_disc = torch.zeros((batch, max_chunks), dtype = torch.bool)
+
         for b in range(1 if uniform else batch):
             for cid, meta in enumerate(chunk_plan.chunk_metas[b]):
                 cid_to_exp[b, cid] = mod_to_exp[meta.attn_mod_id]
                 cid_is_disc[b, cid] = (meta.kind == 'discrete')
+            for cid_k, parent_cid in synth_cid_parent[b]:
+                cid_to_exp[b, cid_k] = cid_to_exp[b, parent_cid]
+
         if uniform:
             cid_to_exp = cid_to_exp[0:1].expand(batch, -1)
             cid_is_disc = cid_is_disc[0:1].expand(batch, -1)
