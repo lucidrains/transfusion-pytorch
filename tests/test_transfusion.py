@@ -1,4 +1,6 @@
 import pytest
+param = pytest.mark.parametrize
+
 from functools import partial
 from copy import deepcopy
 from unittest.mock import patch
@@ -1112,9 +1114,9 @@ def test_sample_force_modality_at_start_heterogeneous_prompts():
     assert len(outs) == 3
 
     for sample in outs:
-        assert isinstance(sample[-2], tuple)
-        assert sample[-2][0] == 1
-        assert sample[-2][1].shape == (32, 8) # same forced action shape
+        assert isinstance(sample[3], tuple)
+        assert sample[3][0] == 1
+        assert sample[3][1].shape == (32, 8) # same forced action shape
 
 def test_sample_force_modality_at_start_equivalent_sample_one_many():
     # `sample_many` with a forced modality must produce the same samples as `sample_one` run per prompt
@@ -4769,3 +4771,194 @@ def test_mps_strided_view_forward_and_backward_parity():
     assert torch.allclose(k_base.grad.transpose(1, 2), k_ref.grad, atol = 2e-3, rtol = 2e-3)
     assert torch.allclose(v_base.grad.transpose(1, 2), v_ref.grad, atol = 2e-3, rtol = 2e-3)
 
+@param('device_dtype', (
+    ('cpu', torch.bfloat16),
+    pytest.param(('mps', torch.float16), marks = pytest.mark.skipif(not is_mps_transfusion_available(), reason = 'requires mps')),
+))
+@param('modality_processing', ('auto', 'naive'))
+@param('block_causal', (False, True))
+def test_e2e_low_precision_training_and_sampling(
+    device_dtype: tuple[str, torch.dtype],
+    modality_processing: str,
+    block_causal: bool
+):
+    torch.manual_seed(0)
+    device, dtype = device_dtype
+
+    norm = WelfordNormalizer(data_shape = (4,), dim = -1)
+    norm.count.fill_(70_000.0)
+    norm.mean.fill_(1.5)
+    norm.m2.fill_(70_000.0 * 4.0)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2, 2), num_dim = 2, add_pos_emb = True, normalize_latent = norm)),
+        modality_processing = modality_processing,
+        model_output_clean = True,
+        reconstruction_loss_weight = 0.5,
+        velocity_consistency_loss_weight = 0.5,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, attn_backend = 'mps' if device == 'mps' else 'default'),
+    ).to(device = device, dtype = dtype)
+
+    assert norm.count.dtype == torch.float32 and norm.count.item() == 70_000.0
+
+    ema = model.create_ema()
+    ssl = SelfMaskedRepTraining(model, student_layer = 0, teacher_layer = 1)
+    batch = [
+        [randint(0, 12, (3,), device = device), ('img', randn(2, 2, 4, device = device, dtype = dtype)), randint(0, 12, (2,), device = device)],
+        [randint(0, 12, (2,), device = device), ('img', randn(2, 2, 4, device = device, dtype = dtype))],
+    ]
+
+    loss, _ = ssl(batch, block_causal = block_causal, velocity_consistency_ema_model = ema, return_breakdown = True)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    loss_mod = model.forward_modality(randn(2, 2, 2, 4, device = device, dtype = dtype), modality_type = 'img', velocity_consistency_ema_model = ema)
+    assert torch.isfinite(loss_mod)
+    loss_mod.backward()
+
+    model.eval()
+    prompt = [tensor([1, 2], device = device), ('img', randn(2, 2, 4, device = device, dtype = dtype))]
+    out_one = model.sample_one(prompt, max_length = 4, force_modality_at_start = 'img', modality_steps = 2, cfg_scale = 2.0, cache_kv = False, return_without_prompt = True)
+    out_many = model.sample_many([prompt], max_length = 4, force_modality_at_start = 'img', modality_steps = 2, cfg_scale = 2.0, return_without_prompt = True)
+    gen = model.generate_modality_only(batch_size = 2, modality_type = 'img', modality_steps = 2)
+    assert out_one[0].tensor.dtype == dtype and torch.isfinite(out_one[0].tensor).all()
+    assert out_many[0][0].tensor.dtype == dtype and torch.isfinite(out_many[0][0].tensor).all()
+    assert gen.dtype == dtype and torch.isfinite(gen).all()
+
+    if device == 'mps' and modality_processing == 'auto' and not block_causal:
+        laser_model = Transfusion(
+            num_text_tokens = 12,
+            dim_latent = 4,
+            modality_default_shape = (2, 2),
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2, attn_laser = True, attn_backend = 'mps'),
+        ).to('mps')
+        with torch.autocast('mps', dtype = torch.float16):
+            loss_laser = laser_model([[randint(0, 12, (3,), device = 'mps'), randn(2, 2, 4, device = 'mps')]])
+        assert torch.isfinite(loss_laser)
+        loss_laser.backward()
+
+@param('cache_uncond', (False, True))
+@param('attn_rules', (None, {('img', 'img'): 'self'}))
+def test_e2e_prefill_cfg_chunk_rules_and_learned_tokens(cache_uncond: bool, attn_rules):
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            img = Modality(dim_latent = 4, default_shape = (2,), self_attn = 'causal'),
+            tok = Modality(num_tokens = 6, default_shape = (2,), num_dim = 1),
+            p1 = Modality(num_learned_tokens = 3, self_attn = 'causal', pos_width = 3, attended_by = ('p2',)),
+            p2 = Modality(num_learned_tokens = 2, self_attn = 'causal', pos_width = 2),
+            c1 = Modality(num_learned_tokens = 2, self_attn = 'causal', attended_by = 'all'),
+        ),
+        attn_rules = attn_rules,
+        transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2),
+    )
+
+    # e2e dataloader + training (including bare learned-token sample)
+    dl = model.create_dataloader([[tensor([1, 2]), ('img', randn(2, 4)), ('tok', randint(0, 6, (2,))), 'c1'], 'c1'], batch_size = 2)
+    loss = model(next(iter(dl)))
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    model.eval()
+    t1, t2, img_x = tensor([1, 2]), tensor([3, 4]), randn(2, 4)
+
+    # bare tensor kv-cache parity
+    _, cache_tuple = model([[t1]], return_kv_cache = True, return_loss = False)
+    out_t = model([[tensor([4])]], cache = cache_tuple, decode_length = 1, decoding_text_or_modality = 'text', return_loss = False)
+    out_b = model([[tensor([4])]], cache = cache_tuple[0], decode_length = 1, decoding_text_or_modality = 'text', return_loss = False)
+    assert torch.allclose(out_t, out_b, atol = 1e-6)
+
+    # prefilled learned-token parity (causal self_attn, out-of-order p-to-p, excluded & learned-to-learned Chunk)
+    suffix = [Chunk('p2', attend_to = ('img', 'p1'), cross_attn = 'full'), 'p1', Chunk('p1', loss_weight = False)]
+    ref_l = model.forward_learned_tokens([[t1, 'c1', ('img', img_x), *suffix]], context_time = 1.0)
+    ctx_l = model.prefill([t1, Chunk('p1', attended_by = 'p2'), 'c1', ('img', img_x)], context_time = 1.0)
+    pre_l = model.forward_learned_tokens([suffix], prefilled = ctx_l, context_time = 1.0)
+    for key in ('p1', 'p2'):
+        assert torch.allclose(ref_l[key][0], pre_l[key][0], atol = 1e-5)
+
+    # prefill + standalone uncond_prompt CFG parity + self-rule isolation + commit_context_time
+    up, init_n = [tensor([9, 8])], randn(2, 4)
+    skw = dict(force_modality_at_start = 'img', cfg_scale = 2.0, max_length = 6, modality_steps = 3, init_modality_noise = init_n, return_without_prompt = True)
+    ref_cfg = model.sample_one([t1, t2], uncond_prompt = up, cache_kv = False, **skw)[0].tensor
+    ctx_cfg = model.prefill([t1, t2], cache_uncond = cache_uncond)
+    got_cfg = model.sample_one(prefilled = ctx_cfg, uncond_prompt = up, **skw)[0].tensor
+    assert torch.allclose(ref_cfg, got_cfg, atol = 1e-4)
+
+    if exists(attn_rules):
+        ctx_a = model.prefill([t1, ('img', img_x)], force_modality_at_start = 'img')
+        ctx_b = model.prefill([t1, ('img', img_x * 5.0)], force_modality_at_start = 'img')
+        iso_kw = dict(max_length = 4, modality_steps = 2, init_modality_noise = init_n, cfg_scale = 1., return_without_prompt = True)
+        out_a = model.sample_one(prefilled = ctx_a, **iso_kw)[0].tensor
+        out_b = model.sample_one(prefilled = ctx_b, **iso_kw)[0].tensor
+        assert torch.allclose(out_a, out_b, atol = 1e-5)
+    else:
+        img_pert = img_x.clone()
+        img_pert[1] += 10.0
+        fm_a = model.forward_modality(img_x.unsqueeze(0), times = tensor([0.5]), return_loss = False)
+        fm_b = model.forward_modality(img_pert.unsqueeze(0), times = tensor([0.5]), return_loss = False)
+        assert torch.allclose(fm_a[:, 0], fm_b[:, 0], atol = 1e-6)
+
+    seen_ctx_times = []
+    def guide_fn(x, v, t, prefilled):
+        seen_ctx_times.extend(ctx.context_time for ctx in prefilled)
+        return v
+
+    model.sample_many([[t1, ('img', img_x)]], max_length = 4, force_modality_at_start = 'img', modality_steps = 2, commit_context_time = 0.25, velocity_guide_fn = guide_fn)
+    assert seen_ctx_times and all(ct == 0.25 for ct in seen_ctx_times)
+    model.sample_one([t1, ('img', img_x)], max_length = 4, force_modality_at_start = 'tok', commit_context_time = 0.25, cache_kv = False)
+
+@param('modality_processing', ('auto', 'flat', 'naive'))
+@param('requires_batch_dim', (True, False))
+def test_e2e_encoder_decoder_modes(modality_processing: str, requires_batch_dim: bool):
+    torch.manual_seed(0)
+
+    class ContEncDec(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.net = nn.Sequential(nn.Linear(4, 4), nn.Dropout(0.1))
+
+        def forward(self, x):
+            assert x.ndim == (3 if requires_batch_dim else 2)
+            return self.net(x)
+
+    class DiscEnc(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.drop = nn.Dropout(0.1)
+
+        def forward(self, x):
+            return torch.zeros(self.drop(x).shape[:-1], dtype = torch.long, device = x.device)
+
+    enc, dec, d_enc = ContEncDec().train(), ContEncDec().train(), DiscEnc().train()
+    model = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            img = Modality(dim_latent = 4, default_shape = (2,), encoder = enc, decoder = dec),
+            tok = Modality(num_tokens = 6, encoder = d_enc),
+        ),
+        modality_encoder_decoder_requires_batch_dim = requires_batch_dim,
+        modality_processing = modality_processing,
+        reconstruction_loss_weight = 0.5,
+        transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+    ).train()
+
+    loss = model([
+        [tensor([1, 2]), ('img', randn(2, 4)), ('tok', randn(3, 4))],
+        [tensor([3]), ('img', randn(3, 4))],
+    ])
+    assert torch.isfinite(loss)
+    loss.backward()
+    assert enc.training and dec.training and d_enc.training
+
+    loss_fm = model.forward_modality(randn(2, 2, 4), modality_type = 'img')
+    assert torch.isfinite(loss_fm)
+    loss_fm.backward()
+    assert enc.training and dec.training
+
+    gen = model.generate_modality_only(batch_size = 2, modality_type = 'img', modality_steps = 2)
+    assert gen.shape == (2, 2, 4) and torch.isfinite(gen).all()
+    model.sample_one([tensor([1, 2]), ('img', randn(2, 4))], max_length = 4, force_modality_at_start = 'img', modality_steps = 2)
+    assert enc.training and dec.training

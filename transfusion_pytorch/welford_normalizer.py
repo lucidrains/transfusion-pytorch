@@ -7,13 +7,9 @@ import torch.distributed as dist
 from torch import Tensor
 from torch.nn import Module
 
+from torch_einops_utils.shape import exists, default
+
 # helpers
-
-def exists(v):
-    return v is not None
-
-def default(v, d):
-    return v if exists(v) else d
 
 def welford_combine(count, mean, m2, other_count, other_mean, other_m2):
     new_count = count + other_count
@@ -108,6 +104,19 @@ class WelfordNormalizer(Module):
 
     def unfreeze(self):
         self.frozen = False
+        self._frozen_stats_cache = None
+        return self
+
+    def _apply(self, fn, recurse = True):
+        # keep running moments in `stats_dtype` (prevent .half() / .bfloat16() from overflowing count/m2 to inf/nan)
+        low_prec = (torch.float16, torch.bfloat16)
+        keep_stats = self.stats_dtype not in low_prec
+        orig = {name: self._buffers.get(name) for name in ('mean', 'm2', 'count')} if keep_stats else {}
+        super()._apply(fn, recurse = recurse)
+        for name, prev in orig.items():
+            buf = self._buffers.get(name)
+            if exists(prev) and exists(buf) and buf.dtype in low_prec:
+                self._buffers[name] = prev.to(device = buf.device, dtype = self.stats_dtype)
         self._frozen_stats_cache = None
         return self
 
@@ -228,16 +237,14 @@ class WelfordNormalizer(Module):
             if exists(cached) and cached[0] == cache_key:
                 return cached[1], cached[2]
 
-        mean = self.mean.to(device = device, dtype = dtype)
-        m2 = self.m2.to(device = device, dtype = dtype)
-        count = self.count.to(device = device, dtype = dtype)
+        # compute variance/std in stats precision before casting to target dtype (prevents fp16 overflow when count > 65504)
 
-        var = m2 / count.clamp_min(1.)
+        var = self.m2 / self.count.clamp_min(1.)
         std = (var + self.eps).sqrt().clamp_min(self.min_std)
+        std = torch.where(self.count > 0, std / self.scale, torch.ones_like(std))
 
-        # identity until the first update
-
-        std = torch.where(count > 0, std / self.scale, torch.ones_like(std))
+        mean = self.mean.to(device = device, dtype = dtype)
+        std = std.to(device = device, dtype = dtype)
 
         if self.frozen:
             self._frozen_stats_cache = (cache_key, mean, std)

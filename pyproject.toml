@@ -1,6 +1,6 @@
 [project]
 name = "transfusion-pytorch"
-version = "0.22.5"
+version = "0.22.6"
 description = "Transfusion in Pytorch"
 authors = [
     { name = "Phil Wang", email = "lucidrains@gmail.com" }
@@ -69,12 +69,17 @@ studio = [
 ]
 test = [
     "pytest",
+    "pytest-xdist",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = [
     "."
 ]
+testpaths = [
+    "tests"
+]
+addopts = "-n auto --dist worksteal"
 
 [tool.hatch.metadata]
 allow-direct-references = true

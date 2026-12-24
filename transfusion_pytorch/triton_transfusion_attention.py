@@ -2144,8 +2144,11 @@ def triton_transfusion_attention(
         attn_bias, batch, heads, q_len, k_len, device
     )
 
+    attn_scale = float(default(scale, dim_qk ** -0.5))
+    assert attn_scale >= 0., f'attention scale must be non-negative, got {attn_scale}'
+
     config = TransfusionAttnConfig(
-        scale = float(default(scale, dim_qk ** -0.5)),
+        scale = attn_scale,
         softclamp_value = float(default(softclamp_value, 0.)),
         dropout_p = float(dropout_p),
         bias_strides = bias_strides,

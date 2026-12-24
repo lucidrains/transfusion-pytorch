@@ -100,20 +100,16 @@ def cycle(iter_dl):
         for batch in iter_dl:
             yield batch
 
-def collate_fn(data):
-    data = [*map(list, data)]
-    return data
-
 dataset = MnistDataset()
 dataloader = model.create_dataloader(dataset, batch_size = 16, shuffle = True)
-
-iter_dl = cycle(dataloader)
 
 optimizer = Adam(model.parameters(), lr = 3e-4)
 
 accelerator = Accelerator()
 
 model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
+
+iter_dl = cycle(dataloader)
 
 ema_model.to(accelerator.device)
 
@@ -165,15 +161,20 @@ for step in range(1, NUM_TRAIN_STEPS + 1):
 
         print_modality_sample(one_multimodal_sample)
 
-        if len(one_multimodal_sample) < 2:
+        if len(one_multimodal_sample) < (2 if IMAGE_AFTER_TEXT else 3):
             continue
 
         if IMAGE_AFTER_TEXT:
             maybe_label, maybe_image, *_ = one_multimodal_sample
         else:
-            _, maybe_image, maybe_label = one_multimodal_sample
+            _, maybe_image, maybe_label, *_ = one_multimodal_sample
 
-        filename = f'{step}.{maybe_label[1].item()}.png'
+        if not isinstance(maybe_image, tuple):
+            continue
+
+        label_tokens = [tok for tok in maybe_label.reshape(-1).tolist() if 0 <= tok < 10]
+        label_str = str(label_tokens[0]) if label_tokens else 'uncond'
+        filename = f'{step}.{label_str}.png'
 
         if accelerator.is_main_process:
             save_image(

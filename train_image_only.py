@@ -85,13 +85,14 @@ def cycle(iter_dl):
 dataset = MnistDataset()
 
 dataloader = DataLoader(dataset, batch_size = 32, shuffle = True)
-iter_dl = cycle(dataloader)
 
 optimizer = MuonAdamAtan2(model.muon_parameters(), model.parameters(), lr = 8e-4)
 
 accelerator = Accelerator()
 
 model, optimizer, dataloader = accelerator.prepare(model, optimizer, dataloader)
+
+iter_dl = cycle(dataloader)
 
 ema_model.to(accelerator.device)
 

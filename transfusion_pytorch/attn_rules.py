@@ -141,7 +141,7 @@ class ChunkAttnSpec:
 @dataclass
 class ChunkMeta:
     attn_mod_id: int
-    kind: Literal['text', 'continuous', 'discrete', 'learned', 'sos', 'eos']
+    kind: Literal['text', 'continuous', 'discrete', 'learned', 'sos', 'eos', 'forced']
     tag: str | None = None
     spec: ChunkAttnSpec | None = None
     not_attended: bool = False
@@ -603,6 +603,16 @@ def eval_chunk_mask(qi, kj, qr, kr, q_pos, k_pos, cross_allow):
     allow = torch.where(q_noisy, noisy_allow, clean_allow)
     return torch.where(q_pad, q_pos == k_pos, allow & ~k_pad)
 
+def self_attn_rule(rules: Tensor | None, mod_id: int) -> int | None:
+    return int(rules[mod_id, mod_id].item()) if exists(rules) else None
+
+def chunk_token_role(kind: str, self_rule: int | None, not_attended: bool = False) -> int:
+    if not_attended:
+        return ROLE_PAD
+    if kind in ('learned', 'continuous'):
+        return ROLE_CAUSAL if self_rule == ATTN_CAUSAL else ROLE_BIDIR
+    return ROLE_BIDIR if self_rule == ATTN_FULL else ROLE_CAUSAL
+
 def learned_rotary_span(start_rot: int, num_tokens: int, pos_width: int, device = None) -> Tensor:
     if pos_width == num_tokens and num_tokens > 1:
         return torch.arange(start_rot, start_rot + num_tokens, device = device, dtype = torch.long)
@@ -621,6 +631,29 @@ def resolve_p_rotary(
         default = 0
     )
     return learned_rotary_span(rot_p, k_len, pos_width, device = device), rot_p + pos_width
+
+def resolve_p_stream_rotary(
+    p_entries: list[tuple[int, int, int]],
+    row_mat: Tensor,
+    chunk_rot_ends: list[int],
+    device = None
+) -> list[Tensor]:
+    # fixed-point resolution of p-stream rotary positions (handles p-to-p cross dependencies in either order)
+    if not p_entries:
+        return []
+
+    spans: list[Tensor | None] = [None] * len(p_entries)
+    for _ in range(len(p_entries)):
+        changed = False
+        for i, (cid, k_len, pw) in enumerate(p_entries):
+            p_rot_span, rot_end = resolve_p_rotary(cid, k_len, pw, row_mat[cid], chunk_rot_ends, device = device)
+            if not exists(spans[i]) or rot_end != chunk_rot_ends[cid]:
+                chunk_rot_ends[cid] = rot_end
+                spans[i] = p_rot_span
+                changed = True
+        if not changed:
+            break
+    return spans
 
 def chunk_attn_mask_mod(tok_chunk_id: Tensor, tok_role: Tensor, chunk_attn: Tensor):
     has_chunks = chunk_attn.shape[1] > 0
@@ -974,6 +1007,7 @@ def build_chunk_stream_and_meta(
 
     tok_chunk_id = torch.full((batch, total_len), -1, dtype = torch.int32)
     tok_role = torch.full((batch, total_len), ROLE_PAD, dtype = torch.int32)
+    tok_is_cont_frame = torch.zeros((batch, total_len), dtype = torch.bool) if model.num_experts > 1 else None
     chunk_attn_padded = torch.zeros((batch, max_chunks, max_chunks), dtype = torch.bool)
     p_rotary = torch.zeros((batch, max_p_len), dtype = torch.long) if max_p_len > 0 else None
 
@@ -1017,8 +1051,7 @@ def build_chunk_stream_and_meta(
                 self_rule = self_rule_diag[meta.attn_mod_id] if exists(self_rule_diag) else None
 
                 if meta.kind == 'learned':
-                    learned_role = ROLE_CAUSAL if self_rule == ATTN_CAUSAL else ROLE_BIDIR
-                    tok_role[b, s:e] = ROLE_PAD if meta.not_attended else learned_role
+                    tok_role[b, s:e] = chunk_token_role('learned', self_rule, meta.not_attended)
                     sample_token_locs.append((cid, s, e, meta.token_key))
                     if exists(c_rot_cpu):
                         pw = min(model.get_learned_token_info(meta.token_key).pos_width, e - s)
@@ -1030,15 +1063,17 @@ def build_chunk_stream_and_meta(
                 elif meta.kind == 'continuous':
                     if ps > s:
                         tok_role[b, s:ps] = ROLE_CAUSAL
+                        if exists(tok_is_cont_frame):
+                            tok_is_cont_frame[b, s:ps] = True
                     if pe > ps:
-                        cont_role = ROLE_CAUSAL if self_rule == ATTN_CAUSAL else ROLE_BIDIR
-                        tok_role[b, ps:pe] = cont_role
+                        tok_role[b, ps:pe] = chunk_token_role('continuous', self_rule)
                     if e > pe:
                         tok_role[b, pe:e] = ROLE_SUFFIX_FRAME
+                        if exists(tok_is_cont_frame):
+                            tok_is_cont_frame[b, pe:e] = True
                     payload_start_to_cid[payload_start] = cid
                 else:
-                    text_role = ROLE_BIDIR if self_rule == ATTN_FULL else ROLE_CAUSAL
-                    tok_role[b, s:e] = text_role
+                    tok_role[b, s:e] = chunk_token_role(meta.kind, self_rule)
 
                 if exists(c_rot_cpu):
                     chunk_rot_end[cid] = int(c_rot_cpu[b, e - 1].item()) + 1
@@ -1075,25 +1110,17 @@ def build_chunk_stream_and_meta(
                 tok_chunk_id[b, ps:pe] = cid
                 meta = metas[cid]
                 self_rule = self_rule_diag[meta.attn_mod_id] if exists(self_rule_diag) else None
-                p_role = ROLE_PAD if meta.not_attended else (ROLE_CAUSAL if self_rule == ATTN_CAUSAL else ROLE_BIDIR)
-                tok_role[b, ps:pe] = p_role
+                tok_role[b, ps:pe] = chunk_token_role('learned', self_rule, meta.not_attended)
 
                 pw = model.get_learned_token_info(token_key).pos_width
-                p_entries.append((cid, p_cur, k_len, pw))
+                p_entries.append((cid, k_len, pw))
                 sample_token_locs.append((cid, ps, pe, token_key))
                 p_cur += k_len
 
-            # resolve p-stream rotary positions (handles p-to-p cross dependencies in either order)
-            for _ in range(max(1, len(p_entries))):
-                changed = False
-                for cid, p_off, k_len, pw in p_entries:
-                    p_rot_span, rot_end = resolve_p_rotary(cid, k_len, pw, row_mat[cid], chunk_rot_end)
-                    if rot_end != chunk_rot_end[cid]:
-                        chunk_rot_end[cid] = rot_end
-                        p_rotary[b, p_off : p_off + k_len] = p_rot_span
-                        changed = True
-                if not changed:
-                    break
+            p_off = 0
+            for (_, k_len, _), p_rot_span in zip(p_entries, resolve_p_stream_rotary(p_entries, row_mat, chunk_rot_end)):
+                p_rotary[b, p_off : p_off + k_len] = p_rot_span
+                p_off += k_len
 
         sample_token_locs.sort(key = lambda x: x[0])
         token_locs_all.append(sample_token_locs)
@@ -1101,6 +1128,8 @@ def build_chunk_stream_and_meta(
     if uniform:
         tok_chunk_id = tok_chunk_id[0:1].expand(batch, -1).contiguous()
         tok_role = tok_role[0:1].expand(batch, -1).contiguous()
+        if exists(tok_is_cont_frame):
+            tok_is_cont_frame = tok_is_cont_frame[0:1].expand(batch, -1).contiguous()
         chunk_attn_padded = chunk_attn_padded[0:1].expand(batch, -1, -1).contiguous()
         if exists(p_rotary):
             p_rotary = p_rotary[0:1].expand(batch, -1).contiguous()
@@ -1119,22 +1148,18 @@ def build_chunk_stream_and_meta(
     if model.num_experts > 1:
         mod_to_exp = model.attn_mod_to_expert
         cid_to_exp = torch.zeros((batch, max_chunks), dtype = torch.long)
-        cid_is_cont = torch.zeros((batch, max_chunks), dtype = torch.bool)
         cid_is_disc = torch.zeros((batch, max_chunks), dtype = torch.bool)
         for b in range(1 if uniform else batch):
             for cid, meta in enumerate(chunk_plan.chunk_metas[b]):
                 cid_to_exp[b, cid] = mod_to_exp[meta.attn_mod_id]
-                cid_is_cont[b, cid] = (meta.kind == 'continuous')
                 cid_is_disc[b, cid] = (meta.kind == 'discrete')
         if uniform:
             cid_to_exp = cid_to_exp[0:1].expand(batch, -1)
-            cid_is_cont = cid_is_cont[0:1].expand(batch, -1)
             cid_is_disc = cid_is_disc[0:1].expand(batch, -1)
 
         cid_safe = tok_chunk_id.clamp_min(0).long()
         raw_exp = cid_to_exp.gather(1, cid_safe)
-        is_cont_frame = cid_is_cont.gather(1, cid_safe) & ((tok_role == ROLE_CAUSAL) | (tok_role == ROLE_SUFFIX_FRAME))
-        tok_expert_id_cpu = torch.where((tok_chunk_id >= 0) & ~is_cont_frame, raw_exp, 0)
+        tok_expert_id_cpu = torch.where((tok_chunk_id >= 0) & ~tok_is_cont_frame, raw_exp, 0)
 
         if exists(clean_text_ids) and clean_seq_len > 0 and model.num_discrete_modalities > 0:
             tok_expert_id = tok_expert_id_cpu.to(device)

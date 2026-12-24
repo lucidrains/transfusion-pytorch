@@ -162,6 +162,9 @@ def _supports_mps_bfloat16_mma() -> bool:
             _MPS_BF16_MMA_SUPPORTED = False
     return _MPS_BF16_MMA_SUPPORTED
 
+def is_supported_mps_dtype(dtype: torch.dtype) -> bool:
+    return dtype in DTYPE_TO_MSL and (dtype != torch.bfloat16 or _supports_mps_bfloat16_mma())
+
 def assert_mps_transfusion_available():
     assert is_mps_transfusion_available(), 'MPS with torch.mps.compile_shader is required for mps_transfusion_attention'
 
@@ -179,10 +182,7 @@ def can_use_mps_transfusion(
     if any(t.device.type != 'mps' for t in (q, k, v)):
         return False
 
-    if q.dtype not in DTYPE_TO_MSL or not (k.dtype == q.dtype == v.dtype):
-        return False
-
-    if q.dtype == torch.bfloat16 and not _supports_mps_bfloat16_mma():
+    if not is_supported_mps_dtype(q.dtype) or not (k.dtype == q.dtype == v.dtype):
         return False
 
     return valid_attn_shapes(q, k, v)
