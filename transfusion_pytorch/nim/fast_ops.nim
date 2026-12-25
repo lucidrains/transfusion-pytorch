@@ -42,6 +42,8 @@ proc `[]=`[T](buf: Buffer[T]; idx: int; val: T) {.inline.} =
 proc borrow_buf[T](obj: PyObject; flags: cint; min_len = 0): Buffer[T] =
   get_buffer(obj, result.raw, flags)
   result.active = true
+  check int(result.raw.itemsize) == sizeof(T), "buffer itemsize mismatch"
+  check int(result.raw.len) mod sizeof(T) == 0, "buffer byte length not divisible by element size"
   result.len = int(result.raw.len) div sizeof(T)
   check result.len >= min_len, "buffer too small for requested element count"
   result.data = cast[ptr UncheckedArray[T]](result.raw.buf)
@@ -73,7 +75,9 @@ proc copy_from[T](dst, src: Buffer[T]; dst_start, src_start, count: int) {.inlin
 proc shape_volume(shapes: Buffer[int64]; base_idx, ndim: int): int {.inline.} =
   result = 1
   for axis in 0 ..< ndim:
-    result *= int(shapes[base_idx + axis])
+    let dim_val = int(shapes[base_idx + axis])
+    check dim_val >= 0, "negative shape dimension"
+    result *= dim_val
 
 # span and repeat index kernels
 
@@ -84,6 +88,7 @@ proc fill_spans_indices*(
 ) {.exportpy.} =
   let starts = borrow_read[int64](starts_obj)
   let lengths = borrow_read[int64](lengths_obj, starts.len)
+  check lengths.len == starts.len, "starts and lengths buffers must have the same length"
   let dst = borrow_write[int64](out_obj)
 
   var pos = 0
@@ -122,6 +127,7 @@ proc fill_flat_axial_grid*(
     ndim: int;
     out_obj: PyObject;         # writable int64[total_tokens]
 ) {.exportpy.} =
+  check num_shapes >= 0 and ndim >= 0, "num_shapes and ndim must be non-negative"
   let shapes = borrow_read[int64](shapes_flat_obj, num_shapes * ndim)
   let strides = borrow_read[int64](strides_obj, ndim)
   let dst = borrow_write[int64](out_obj)
@@ -137,6 +143,7 @@ proc fill_flat_axial_grid*(
     for shape_idx in 0 ..< num_shapes:
       let dim_0 = int(shapes[shape_idx * 2])
       let dim_1 = int(shapes[shape_idx * 2 + 1])
+      check dim_0 >= 0 and dim_1 >= 0, "negative shape dimension in fill_flat_axial_grid"
       check pos + dim_0 * dim_1 <= dst.len, "out buffer overflow in fill_flat_axial_grid"
 
       for i0 in 0 ..< dim_0:
@@ -154,6 +161,7 @@ proc fill_flat_axial_grid*(
       let dim_0 = int(shapes[shape_idx * 3])
       let dim_1 = int(shapes[shape_idx * 3 + 1])
       let dim_2 = int(shapes[shape_idx * 3 + 2])
+      check dim_0 >= 0 and dim_1 >= 0 and dim_2 >= 0, "negative shape dimension in fill_flat_axial_grid"
       check pos + dim_0 * dim_1 * dim_2 <= dst.len, "out buffer overflow in fill_flat_axial_grid"
 
       for i0 in 0 ..< dim_0:
@@ -204,6 +212,7 @@ proc fill_flat_axial_coords*(
     out_obj: PyObject;         # writable int64[ndim * total_tokens]
     total_tokens: int;
 ) {.exportpy.} =
+  check num_shapes >= 0 and ndim >= 0 and total_tokens >= 0, "negative dimension in fill_flat_axial_coords"
   let shapes = borrow_read[int64](shapes_flat_obj, num_shapes * ndim)
   let dst = borrow_write[int64](out_obj, ndim * total_tokens)
 
@@ -261,6 +270,7 @@ proc fill_sequence_masks*(
     out_full_block_obj: PyObject;      # writable int64[batch * (seq_len + noisy_len)]
     out_noisy_time_obj: PyObject;      # writable int64[batch * noisy_len]
 ): int {.exportpy.} =
+  check batch >= 0 and seq_len >= 0 and max_modalities >= 0 and noisy_len >= 0, "negative size in fill_sequence_masks"
   check xm_candidates >= 1, "xm_candidates must be at least 1"
 
   let row_ptr = borrow_read[int64](mod_row_ptr_obj, batch + 1)
@@ -322,6 +332,9 @@ proc fill_sequence_masks*(
     var rotary_pos: int64 = 0
     let mod_start = int(row_ptr[b])
     let mod_end = int(row_ptr[b + 1])
+    check 0 <= mod_start and mod_start <= mod_end, "invalid row_ptr bounds in fill_sequence_masks"
+    let mod_cap = min(min(mod_offsets.len, mod_lengths.len), min(mod_indices.len, mod_withheld.len))
+    check mod_end <= mod_cap, "row_ptr out of bounds for modality buffers"
 
     for i in mod_start ..< mod_end:
       let offset = int(mod_offsets[i])
@@ -329,6 +342,8 @@ proc fill_sequence_masks*(
       let mod_index = mod_indices[i]
 
       check offset >= 0 and mod_len >= 0, "negative offset or length in fill_sequence_masks"
+      if has_time_idx or use_block_causal:
+        check 0 <= mod_index and mod_index < int64(max_modalities), "mod_index out of bounds in fill_sequence_masks"
 
       let span_end = min(offset + mod_len, seq_len)
       if span_end <= offset:

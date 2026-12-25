@@ -10,7 +10,7 @@ import torch
 from torch import nn, randint, randn, tensor
 
 from transfusion_pytorch import nim as nim_mod
-from transfusion_pytorch.transfusion import Transfusion, Modality, WelfordNormalizer, build_expert_route
+from transfusion_pytorch.transfusion import Transfusion, Modality, WelfordNormalizer, build_expert_route, exists
 from transfusion_pytorch.modality_processing import (
     PROCESSING_STRATEGIES,
     DEFAULT_PROCESSING_STRATEGY,
@@ -280,8 +280,8 @@ def test_unet_encoder_positions_use_projected_lengths():
         need_velocity_matching = False, velocity_consistency_delta_time = 1e-3, block_causal = False
     )
 
-    assert [list(row) for row in prep.plan.modality_positions] == [[(0, 13, 49), (0, 72, 36)], [(0, 11, 49), (0, 71, 64)]]
-    assert prep.plan.total_tokens == 249
+    assert [list(row) for row in prep.plan.modality_positions] == [[(0, 15, 49), (0, 76, 36)], [(0, 13, 49), (0, 75, 64)]]
+    assert prep.plan.total_tokens == 257
 
 def test_unet_encoder_flat_falls_back_for_nonlinear_projection():
     from einops.layers.torch import Rearrange
@@ -584,7 +584,7 @@ def test_compiled_plan_forward_and_gradient_equivalence_custom_weights_and_exclu
     )
 
     for coords in coord_cases:
-        filled, _ = apply_clean_context_times(base, None, coords)
+        filled = apply_clean_context_times(base, coords)
         expected = base.clone()
         for r, c in coords:
             expected[r, c] = 1.
@@ -1028,9 +1028,13 @@ def test_recon_loss_zero_at_exact_flow_and_self_flow_flat_parity():
 
 
 def test_nim_spans_and_repeat_indices_parity():
+    import shutil
     with patch.dict(os.environ, {'TRANSFUSION_USE_NIM': '1'}):
         nim_ops = nim_mod.get_nim_fast_ops()
-    assert nim_ops is not None, 'expected nim fast_ops to compile and load via nimporter_plus'
+    if not exists(nim_ops):
+        if not exists(shutil.which('nim')):
+            pytest.skip('requires nim compiler for nimporter_plus')
+        pytest.fail('expected nim fast_ops to compile and load via nimporter_plus')
 
     starts = array.array('q', [3, 10, 20])
     lengths = array.array('q', [4, 0, 5])
@@ -1246,3 +1250,261 @@ def test_block_causal_multi_modality_uniform_direct_matches_naive():
     with patch('torch.randn_like', side_effect = torch.zeros_like):
         assert torch.allclose(model_compiled(batch, times = times), model_naive(batch, times = times), atol = 1e-5)
 
+def _tiny_mp_model(modalities, depth = 1, dim = 16, heads = 2, dim_head = 8, **kwargs):
+    tf_kw = dict(dim = dim, depth = depth, heads = heads, dim_head = dim_head, use_mps_attn = False, use_flex_attn = False)
+    return Transfusion(num_text_tokens = 8, modalities = modalities, transformer = tf_kw, **kwargs)
+
+def test_welford_normalizer_precision_shape_ema_and_batch_parity():
+    from transfusion_pytorch.welford_normalizer import apply_latent_normalizer
+    from transfusion_pytorch.transfusion import SelfMaskedRepTraining
+
+    norm64 = WelfordNormalizer(dim = 1, dtype = torch.float64)
+    x_big = torch.full((2, 3, 2, 2), 1e7, dtype = torch.float32) + torch.arange(24, dtype = torch.float32).reshape(2, 3, 2, 2)
+    norm64.update(x_big)
+    assert norm64.mean.dtype == torch.float64 and norm64.mean.shape == (1, 3, 1, 1)
+    apply_latent_normalizer(norm64, x_big, channel_first = True, batched = True, update = True)
+    assert norm64.mean.shape == (1, 3, 1, 1)
+
+    m_ema = _tiny_mp_model(dict(x = Modality(dim_latent = 4, default_shape = (2,), normalize_latent = WelfordNormalizer(dim = -1))))
+    ema = m_ema.create_ema(beta = 0.9, update_every = 1)
+    m_ema([[randint(0, 8, (2,)), ('x', randn(2, 4))]])
+    ema.update()
+
+    # heterogeneous shapes: naive == grouped == flat == auto, and loss_weight = False never pollutes stats
+
+    torch.manual_seed(3)
+    base = _tiny_mp_model(dict(x = Modality(dim_latent = 4, default_shape = (2,), normalize_latent = True)), prob_uncond = 0.)
+    batch = [
+        [randint(0, 8, (2,)), ('x', randn(2, 4)), ('x', torch.full((2, 4), 1e4), False)],
+        [randint(0, 8, (2,)), ('x', randn(3, 4))]
+    ]
+    times = tensor([[0.3, 0.5], [0.7, 0.0]])
+    losses, means, counts = [], [], []
+
+    for strat in ('naive', 'grouped', 'flat', 'auto'):
+        m = deepcopy(base)
+        m.modality_processing = strat
+        m.train()
+        with patch('torch.randn_like', side_effect = torch.zeros_like):
+            losses.append(m(batch, times = times).detach())
+        nrm = m.modality_normalizers[0]
+        means.append(nrm.mean.clone())
+        counts.append(nrm.count.item())
+
+    for loss, mn, count in zip(losses[1:], means[1:], counts[1:]):
+        assert count == counts[0] == 5.0
+        assert torch.allclose(mn, means[0], atol = 1e-6)
+        assert torch.allclose(loss, losses[0], atol = 1e-5)
+
+    rep_m = deepcopy(base)
+    rep = SelfMaskedRepTraining(rep_m, student_layer = 0, teacher_layer = 0, use_dual_timestep = True).train()
+    rep([[randint(0, 8, (2,)), ('x', randn(2, 4))], [randint(0, 8, (2,)), ('x', randn(3, 4))]])
+    assert rep_m.modality_normalizers[0].count.item() == 5.0
+
+def test_welford_normalizer_empty_ddp_and_pred_flows():
+    from transfusion_pytorch.transfusion import ModalityItem
+
+    wn = WelfordNormalizer(dim = 1)
+    wn.update_many([torch.empty((0, 4, 2, 2))], channel_dims = 1)
+    assert wn.count.item() == 0.0
+
+    wn_ddp = WelfordNormalizer(dim = 1)
+    with (
+        patch('transfusion_pytorch.welford_normalizer.is_distributed', return_value = True),
+        patch('torch.distributed.get_world_size', return_value = 1),
+        patch('torch.distributed.get_backend', return_value = 'gloo'),
+        patch('torch.distributed.all_gather', side_effect = lambda out, x: out[0].copy_(x))
+    ):
+        wn_ddp.update_many([torch.empty((0, 4, 2, 2))], channel_dims = 1)
+    assert wn_ddp.mean.numel() == 4 and wn_ddp.count.item() == 0.0
+
+    with pytest.raises(AssertionError):
+        wn.update_many([randn(2, 4, 2, 2)], channel_dims = (1, 1))
+
+    m_wn = _tiny_mp_model(dict(img = Modality(dim_latent = 4, default_shape = (2,), normalize_latent = True)), modality_processing = 'naive').train()
+    m_wn([[tensor([1, 2]), ModalityItem('img', randn(2, 4))]], return_only_pred_flows = True)
+    assert m_wn.modality_normalizers[0].count.item() == 0.0
+    m_wn([[tensor([1, 2]), ModalityItem('img', randn(2, 4))]])
+    assert m_wn.modality_normalizers[0].count.item() == 2.0
+
+def test_dynamic_encoder_recompile_flat_and_multi_group():
+    torch.manual_seed(0)
+
+    class ToggleSliceEnc(nn.Module):
+        def __init__(self, axis):
+            super().__init__()
+            self.axis, self.calls = axis, 0
+
+        def forward(self, x):
+            self.calls += 1
+            k = 2 if self.calls == 1 else 3
+            return x[:, :, :k] if self.axis == 2 else x[:, :k]
+
+    m_flat = _tiny_mp_model(
+        dict(x = Modality(dim_latent = 4, default_shape = (2, 2), encoder = ToggleSliceEnc(2), normalize_latent = True)),
+        modality_processing = 'flat'
+    )
+    b_flat = [[randint(0, 8, (2,)), ('x', randn(2, 4, 4))], [randint(0, 8, (2,)), ('x', randn(2, 4, 4))]]
+    assert torch.isfinite(m_flat(b_flat)) and torch.isfinite(m_flat(b_flat))
+    assert m_flat.modality_normalizers[0].count.item() == 20.0
+
+    m_multi = _tiny_mp_model(
+        dict(
+            a = Modality(dim_latent = 4, default_shape = (2,), normalize_latent = True),
+            b = Modality(dim_latent = 4, default_shape = (2,), encoder = ToggleSliceEnc(1), normalize_latent = True)
+        ),
+        modality_processing = 'grouped'
+    )
+    b_multi = [[randint(0, 8, (2,)), ('a', randn(2, 4)), ('b', randn(4, 4))]]
+    m_multi(b_multi)
+    assert (m_multi.modality_normalizers[0].count.item(), m_multi.modality_normalizers[1].count.item()) == (2.0, 2.0)
+    m_multi(b_multi)
+    assert (m_multi.modality_normalizers[0].count.item(), m_multi.modality_normalizers[1].count.item()) == (4.0, 5.0)
+
+def test_unet_meta_shape_and_zero_length_modalities():
+    from transfusion_pytorch import SelfMaskedRepTraining
+    from transfusion_pytorch.modality_processing import model_to_pred_flow
+
+    torch.manual_seed(0)
+    m_unet = _tiny_mp_model(dict(img = Modality(
+        dim_latent = 4, default_shape = (4, 4), channel_first = True,
+        pre_post_enc_dec = (nn.Conv2d(4, 16, kernel_size = 2, stride = 2), nn.ConvTranspose2d(16, 4, kernel_size = 2, stride = 2))
+    ))).eval()
+    assert m_unet.decode_chars(m_unet.prepare_prompt_parts([('img', randn(4, 4, 4))])[0][1:-1]) == '4,4'
+    sampled = m_unet.sample_one(
+        [('img', randn(4, 4, 4))], max_length = 0, force_modality_at_start = 'img',
+        modality_steps = 2, cfg_scale = 1., return_without_prompt = True
+    )
+    assert sampled[0].tensor.shape == (4, 4, 4)
+
+    m_zero = build_model(modality_processing = 'auto', block_causal = True)
+    assert torch.isfinite(m_zero([[randint(0, 8, (3,)), (0, randn(0, 4, 16))]]))
+    assert model_to_pred_flow(0, 2, 0, lambda t: t)(randn(1, 5, 16), need_splice = True).shape == (0, 16)
+
+    for strat in ('auto', 'naive'):
+        m_z = _tiny_mp_model(
+            dict(img = Modality(dim_latent = 4, default_shape = (2,), encoder = nn.Identity())),
+            depth = 2, modality_processing = strat, block_causal = True, reconstruction_loss_weight = 1.0
+        )
+        b_z = [[tensor([1, 2]), ('img', randn(0, 4))]]
+        assert torch.isfinite(m_z(b_z))
+        assert torch.isfinite(SelfMaskedRepTraining(m_z, student_layer = 1, teacher_layer = 1, use_dual_timestep = True)(b_z)[0])
+
+    assert torch.isfinite(m_z.forward_modality(randn(2, 0, 4), modality_type = 'img'))
+
+def test_compiled_plan_inference_mode_and_module_mutation():
+    from transfusion_pytorch.modality_processing import normalize_item_spec
+
+    torch.manual_seed(0)
+    m_rot = build_model(modality_processing = 'auto')
+    b_rot = make_batch(batch = 1, text_len = 3, image_shape = (2, 2))
+    with torch.inference_mode():
+        m_rot(b_rot)
+    # subsequent training forward + backward must not fail from inference-mode cached tensors
+    m_rot.train()
+    loss = m_rot(b_rot)
+    loss.backward()
+    assert torch.isfinite(loss)
+
+    m_mut = build_model(modality_processing = 'auto')
+    m_mut(b_rot)
+    old_info = m_mut.get_modality_info(0)
+    m_mut.modality_normalizers[0] = WelfordNormalizer(dim = -1)
+    assert m_mut.get_modality_info(0) is not old_info and torch.isfinite(m_mut(b_rot))
+    assert not m_mut.has_custom_time_dist
+    m_mut.modality_time_dists = (torch.distributions.Beta(2., 2.),)
+    assert m_mut.has_custom_time_dist
+
+    b_null = [[tensor([1, m_rot.null_text_id, 2]), (0, randn(2, 2, 16))]]
+    m_rot_n = deepcopy(m_rot.eval())
+    m_rot_n.modality_processing = 'naive'
+    with patch('torch.randn_like', side_effect = torch.zeros_like):
+        assert torch.allclose(m_rot(b_null, times = tensor([[0.5]])), m_rot_n(b_null, times = tensor([[0.5]])), atol = 1e-5)
+
+    w_2d, not_att = normalize_item_spec([[1, 0], [1, 1]])
+    assert not not_att and torch.equal(w_2d, tensor([1., 0., 1., 1.]))
+
+def test_zero_dim_pos_emb_and_custom_channel_first_flat():
+    torch.manual_seed(0)
+    m_mix = _tiny_mp_model(dict(
+        vec = Modality(dim_latent = 4, default_shape = (), num_dim = 0, add_pos_emb = True),
+        img = Modality(dim_latent = 4, default_shape = (2, 2), num_dim = 2, add_pos_emb = True)
+    ), modality_processing = 'auto')
+    assert torch.isfinite(m_mix([[randint(0, 8, (2,)), ('vec', randn(4))]]))
+    assert torch.isfinite(m_mix([[tensor([1, 2]), ('vec', randn(4)), ('img', randn(2, 2, 4))]]))
+
+    m_cf = _tiny_mp_model(dict(img = Modality(
+        dim_latent = 4, default_shape = (2, 4), channel_first = True, pre_post_enc_dec = (nn.Linear(4, 4), nn.Linear(4, 4))
+    )), dim = 4, heads = 1, dim_head = 4, modality_processing = 'flat')
+    assert torch.isfinite(m_cf([[randint(0, 8, (2,)), ('img', randn(4, 2, 4))], [randint(0, 8, (2,)), ('img', randn(4, 3, 4))]]))
+
+def test_self_flow_compiled_naive_parity_and_per_token_times():
+    from transfusion_pytorch import SelfMaskedRepTraining
+    from transfusion_pytorch.self_flow import DualTimestepContext
+
+    torch.manual_seed(0)
+    for bc in (False, True):
+        m_c = _tiny_mp_model(dict(img = Modality(dim_latent = 4, default_shape = (2, 2))), depth = 2, block_causal = bc, prob_uncond = 0.)
+        m_n = deepcopy(m_c)
+        m_n.modality_processing = 'naive'
+        rep_c = SelfMaskedRepTraining(m_c, student_layer = 1, teacher_layer = 1, use_dual_timestep = False, ema_beta = 0.)
+        rep_n = SelfMaskedRepTraining(m_n, student_layer = 1, teacher_layer = 1, use_dual_timestep = False, ema_beta = 0.)
+        rep_n.load_state_dict(rep_c.state_dict())
+        batch = [[tensor([1, 2]), ('img', randn(2, 2, 4))]]
+        with patch('torch.randn_like', side_effect = torch.zeros_like):
+            _, (_, rc) = rep_c(batch, return_loss_breakdown = True, times = tensor([[0.5]]))
+            _, (_, rn) = rep_n(batch, return_loss_breakdown = True, times = tensor([[0.5]]))
+        assert rc.item() > 1e-4 and torch.allclose(rc, rn, atol = 1e-5)
+
+    m_fm = _tiny_mp_model(dict(img = Modality(dim_latent = 4, default_shape = (3,)))).eval()
+    ctx_pt = DualTimestepContext(preserve_times = True)
+    per_tok_t, x_pt = tensor([[0.1, 0.5, 0.9], [0.2, 0.4, 0.8]]), randn(2, 3, 4)
+    l_pt, h_student, t_ret = m_fm.forward_modality(
+        x_pt, modality_type = 'img', times = per_tok_t, dual_timestep_ctx = ctx_pt, return_hiddens = True, return_times = True
+    )
+    _, h_teacher = m_fm.forward_modality(
+        x_pt, modality_type = 'img', times = per_tok_t, dual_timestep_ctx = ctx_pt.switch_to_teacher(), return_hiddens = True
+    )
+    assert torch.allclose(t_ret, per_tok_t) and torch.isfinite(l_pt)
+    assert torch.allclose(h_student[-1], h_teacher[-1], atol = 1e-5)
+
+def test_nim_fast_ops_buffer_validation():
+    import array, shutil
+
+    ops = nim_mod.get_nim_fast_ops()
+    if not exists(ops):
+        if not exists(shutil.which('nim')):
+            pytest.skip('requires nim compiler for nimporter_plus')
+        pytest.fail('expected nim fast_ops to compile and load via nimporter_plus')
+
+    with pytest.raises(Exception, match = 'itemsize'):
+        ops.fill_spans_indices(array.array('q', [0]), array.array('q', [1]), nim_mod.tensor_buffer(torch.zeros((2,), dtype = torch.int32)))
+
+    with pytest.raises(Exception, match = 'same length'):
+        ops.fill_spans_indices(array.array('q', [0]), array.array('q', [1, 2]), nim_mod.tensor_buffer(torch.zeros((3,), dtype = torch.int64)))
+
+    with pytest.raises(Exception, match = 'overflow'):
+        ops.fill_spans_indices(array.array('q', [0]), array.array('q', [5]), nim_mod.tensor_buffer(torch.zeros((2,), dtype = torch.int64)))
+
+    empty_q, empty_u8 = array.array('q'), bytearray()
+    with pytest.raises(Exception, match = 'too small'):
+        ops.fill_sequence_masks(
+            1, 4, 1,
+            array.array('q', [0, 1]), array.array('q', [0]), array.array('q', [2]), array.array('q', [0]), bytearray([0]),
+            False, -1, -2, 0, 1,
+            nim_mod.tensor_buffer(torch.zeros((2,), dtype = torch.uint8)),
+            nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.int64)),
+            nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.int64)),
+            empty_q, empty_u8, empty_q, empty_q, empty_q, empty_q
+        )
+
+    with pytest.raises(Exception, match = 'row_ptr'):
+        ops.fill_sequence_masks(
+            1, 4, 1,
+            array.array('q', [0, 2]), array.array('q', [0]), array.array('q', [2]), array.array('q', [0]), bytearray([0]),
+            False, -1, -2, 0, 1,
+            nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.uint8)),
+            nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.int64)),
+            nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.int64)),
+            empty_q, empty_u8, empty_q, empty_q, empty_q, empty_q
+        )

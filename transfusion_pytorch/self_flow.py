@@ -11,7 +11,7 @@ In Transfusion's 0 -> 1 (noise -> data) convention:
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, NamedTuple
 
 import torch
@@ -19,12 +19,8 @@ import torch.nn.functional as F
 from torch import Tensor, tensor, cat
 
 from einops import rearrange, repeat
+from torch_einops_utils import pad_right_ndim as append_dims
 from torch_einops_utils.shape import exists, default, divisible_by
-
-# helpers
-
-def append_dims(t: Tensor, ndims: int) -> Tensor:
-    return t.reshape(*t.shape, *((1,) * ndims))
 
 # data structures
 
@@ -48,21 +44,32 @@ class NoisedModality(NamedTuple):
     t_scale: Tensor               # broadcastable to latent
     dual: DualTokenMeta | None = None
 
+class _NoiseRecord(NamedTuple):
+    noise: Tensor
+    clean_times: Tensor
+    student_times: Tensor
+    per_token: bool
+
 @dataclass
 class DualTimestepContext:
     mask_ratio: float = 0.25
     dual_prob: float = 1.0
     active_modality_ids: frozenset[int] | None = None
     mask_ratios: dict[int, float] | None = None
-    role: Literal['student', 'teacher'] = 'student'
-    group_noises: list[Tensor] = field(default_factory = list)
-    group_clean_times: list[Tensor] = field(default_factory = list)
+    role: Literal['student', 'teacher', 'velocity_ema'] = 'student'
+    preserve_times: bool = False
+    record_align: bool = True
+    time_max_scale: float = 1.0
+    teacher_time_delta: float = 0.0
+    noise_records: list[_NoiseRecord] = field(default_factory = list)
+    vc_overrides: dict[int, _NoiseRecord] = field(default_factory = dict)
     align_mask: Tensor | None = None
     masked_align_mask: Tensor | None = None
+    has_withheld: bool = False
     text_drop_sample: Tensor | None = None
-    cached_encoded: list[Any] = field(default_factory = list)
-    _group_cursor: int = 0
-    _enc_cursor: int = 0
+    cached_context_times: Tensor | None = None
+    tapes: dict[str, list[Any]] = field(default_factory = dict)
+    _cursors: dict[str, int] = field(default_factory = dict)
 
     @property
     def is_student(self) -> bool:
@@ -70,47 +77,59 @@ class DualTimestepContext:
 
     @property
     def is_teacher(self) -> bool:
-        return self.role == 'teacher'
+        return self.role in ('teacher', 'velocity_ema')
+
+    @property
+    def aligns_all_tokens(self) -> bool:
+        return self.record_align and self.preserve_times and not exists(self.active_modality_ids)
 
     def is_active(self, modality_type: int) -> bool:
         return not exists(self.active_modality_ids) or (modality_type in self.active_modality_ids)
 
     def mask_ratio_for(self, modality_type: int) -> float:
-        if exists(self.mask_ratios) and modality_type in self.mask_ratios:
-            return self.mask_ratios[modality_type]
-
-        return self.mask_ratio
+        return self.mask_ratios[modality_type] if (exists(self.mask_ratios) and modality_type in self.mask_ratios) else self.mask_ratio
 
     def switch_to_teacher(self) -> DualTimestepContext:
         self.role = 'teacher'
-        self._group_cursor = 0
-        self._enc_cursor = 0
+        self._cursors.clear()
         return self
 
-    def next_teacher_group(self) -> tuple[Tensor, Tensor]:
-        idx = self._group_cursor
-        self._group_cursor += 1
-        return self.group_noises[idx], self.group_clean_times[idx]
+    def record_noise(self, noise: Tensor, clean_times: Tensor, student_times: Tensor, per_token: bool = False) -> int:
+        idx = len(self.noise_records)
+        self.noise_records.append(_NoiseRecord(noise, clean_times, student_times, per_token))
+        return idx
 
-    def store_encoded(self, encoded: Any):
-        self.cached_encoded.append(encoded)
+    def override_vc(self, idx: int, noise: Tensor, student_times: Tensor):
+        self.vc_overrides[idx] = self.noise_records[idx]._replace(noise = noise, student_times = student_times)
 
-    def next_cached_encoded(self) -> Any:
-        if self._enc_cursor >= len(self.cached_encoded):
-            return None
+    def for_velocity_ema(self, delta_time: float) -> DualTimestepContext:
+        return replace(
+            self,
+            role = 'velocity_ema',
+            record_align = False,
+            teacher_time_delta = delta_time,
+            noise_records = [self.vc_overrides.get(i, rec) for i, rec in enumerate(self.noise_records)],
+            vc_overrides = {},
+            tapes = {k: list(v) for k, v in self.tapes.items()},
+            _cursors = {}
+        )
 
-        idx = self._enc_cursor
-        self._enc_cursor += 1
-        return self.cached_encoded[idx]
+    def next_teacher_group(self) -> tuple[Tensor, Tensor, bool]:
+        idx = self._cursors.get('noise', 0)
+        self._cursors['noise'] = idx + 1
+        rec = self.noise_records[idx]
+        if self.role == 'velocity_ema':
+            return rec.noise, rec.student_times, rec.per_token
+        return rec.noise, rec.clean_times, (rec.per_token and self.preserve_times)
 
     def reset_for_recompile(self):
         if self.is_student:
-            self.group_noises.clear()
-            self.group_clean_times.clear()
-            self.cached_encoded.clear()
-        else:
-            self._group_cursor = 0
-            self._enc_cursor = 0
+            self.noise_records.clear()
+            self.vc_overrides.clear()
+            self.tapes.clear()
+            self.cached_context_times = None
+            self.has_withheld = False
+        self._cursors.clear()
 
     def select_align_mask(self, align_masked_only: bool) -> Tensor | None:
         return self.masked_align_mask if align_masked_only else self.align_mask
@@ -152,6 +171,18 @@ def resolve_dual_timestep_config(
 def is_student_dual(dual_ctx: DualTimestepContext | None) -> bool:
     return exists(dual_ctx) and dual_ctx.is_student
 
+def replay_or_run(dual_ctx: DualTimestepContext | None, tape: str, fn: Callable):
+    if exists(dual_ctx) and dual_ctx.is_teacher:
+        items = dual_ctx.tapes.get(tape)
+        idx = dual_ctx._cursors.get(tape, 0)
+        if exists(items) and idx < len(items):
+            dual_ctx._cursors[tape] = idx + 1
+            return items[idx]
+    val = fn()
+    if is_student_dual(dual_ctx):
+        dual_ctx.tapes.setdefault(tape, []).append(val)
+    return val
+
 def resolve_text_drop(
     dual_ctx: DualTimestepContext | None,
     training: bool,
@@ -160,7 +191,8 @@ def resolve_text_drop(
     device: torch.device
 ) -> Tensor | None:
     if exists(dual_ctx) and dual_ctx.is_teacher:
-        return dual_ctx.text_drop_sample
+        drop = dual_ctx.text_drop_sample
+        return drop.reshape(shape) if exists(drop) else None
 
     if not training or prob_uncond <= 0.:
         return None
@@ -180,6 +212,26 @@ def record_dual_masks(
     if exists(dual_ctx) and dual_ctx.is_student:
         dual_ctx.align_mask = align_mask
         dual_ctx.masked_align_mask = masked_align_mask
+
+def record_all_token_align(
+    dual_ctx: DualTimestepContext | None,
+    valid_clean: Tensor,
+    *,
+    excluded_spans: Tensor | None = None,
+    valid_noisy: Tensor | None = None
+) -> bool:
+    if not (is_student_dual(dual_ctx) and dual_ctx.aligns_all_tokens):
+        return False
+
+    if exists(excluded_spans) and excluded_spans.numel() > 0:
+        seq_pos = torch.arange(valid_clean.shape[1], device = valid_clean.device)
+        ex_s, ex_e = excluded_spans[..., 0:1], excluded_spans[..., 1:2]
+        valid_clean = valid_clean & ~((seq_pos >= ex_s) & (seq_pos < ex_e)).any(dim = 1)
+        dual_ctx.has_withheld = True
+
+    full_valid = cat((valid_clean, valid_noisy), dim = 1) if exists(valid_noisy) else valid_clean
+    record_dual_masks(dual_ctx, full_valid, full_valid)
+    return True
 
 def pad_dual_masks(dual_ctx: DualTimestepContext | None, pad_right: int):
     if not exists(dual_ctx) or not dual_ctx.is_student or pad_right <= 0:
@@ -298,6 +350,13 @@ def sample_dual_token_times(
     if not isinstance(lengths, int) and len(lengths) == 0:
         return t1.new_empty(0), torch.empty(0, device = device, dtype = torch.bool), t_teacher
 
+    def k_for(ln: int) -> int:
+        return max(1, min(ln - 1, round(ln * mask_ratio))) if ln > 1 else 0
+
+    def dual_select(use, mask, a, b, clean, width: int):
+        tok_t = torch.where(use, torch.where(mask, b, a), a.expand(*a.shape[:-1], width) if width > 1 else a)
+        return tok_t, use & (tok_t < clean)
+
     uniform_ln = lengths if isinstance(lengths, int) else (lengths[0] if all(ln == lengths[0] for ln in lengths) else None)
 
     if exists(uniform_ln):
@@ -307,14 +366,9 @@ def sample_dual_token_times(
         if uniform_ln == 1:
             return torch.where(use_dual, t_noisy, t1), use_dual, t_teacher
 
-        k = max(1, min(uniform_ln - 1, round(uniform_ln * mask_ratio)))
-        mask = torch.rand((g, uniform_ln), device = device).argsort(dim = -1) < k
-
-        t1_col, t2_col, use_col, clean_col = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean))
-
-        tok_t = torch.where(use_col, torch.where(mask, t2_col, t1_col), t1_col.expand(g, uniform_ln))
-        tok_m = use_col & (tok_t < clean_col)
-
+        mask = torch.rand((g, uniform_ln), device = device).argsort(dim = -1) < k_for(uniform_ln)
+        t1_c, t2_c, use_c, clean_c = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean))
+        tok_t, tok_m = dual_select(use_c, mask, t1_c, t2_c, clean_c, uniform_ln)
         return tok_t.reshape(-1), tok_m.reshape(-1), t_teacher
 
     total_len = sum(lengths)
@@ -328,30 +382,20 @@ def sample_dual_token_times(
     if g * max_ln <= 4 * total_len:
         rand = torch.rand((g, max_ln), device = device)
         lens_t = tensor(lengths, device = device, dtype = torch.long)
-        col = torch.arange(max_ln, device = device)
-        rand = rand.masked_fill(col.unsqueeze(0) >= lens_t.unsqueeze(1), 2.0)
+        rand = rand.masked_fill(torch.arange(max_ln, device = device).unsqueeze(0) >= lens_t.unsqueeze(1), 2.0)
 
-        k_t = tensor(
-            [max(1, min(ln - 1, round(ln * mask_ratio))) if ln > 1 else 0 for ln in lengths],
-            device = device,
-            dtype = torch.long
-        ).unsqueeze(1)
+        k_t = tensor([k_for(ln) for ln in lengths], device = device, dtype = torch.long).unsqueeze(1)
         mask = rand.argsort(dim = -1) < k_t
 
-        t1_col, t2_col, use_col, clean_col, noisy_col = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean, t_noisy))
+        t1_c, t2_c, use_c, clean_c, noisy_c = (t.unsqueeze(1) for t in (t1, t2, use_dual, t_clean, t_noisy))
         is_single = (lens_t == 1).unsqueeze(1)
 
-        tok_t_multi = torch.where(use_col, torch.where(mask, t2_col, t1_col), t1_col.expand(g, max_ln))
-        tok_t_single = torch.where(use_col, noisy_col, t1_col).expand(g, max_ln)
+        tok_t_multi, tok_m_multi = dual_select(use_c, mask, t1_c, t2_c, clean_c, max_ln)
+        tok_t_single = torch.where(use_c, noisy_c, t1_c).expand(g, max_ln)
         tok_t_grid = torch.where(is_single, tok_t_single, tok_t_multi)
+        tok_m_grid = torch.where(is_single, use_c.expand(g, max_ln), tok_m_multi)
 
-        tok_m_grid = torch.where(is_single, use_col.expand(g, max_ln), use_col & (tok_t_grid < clean_col))
-
-        flat_valid = tensor(
-            [i * max_ln + j for i, ln in enumerate(lengths) for j in range(ln)],
-            device = device,
-            dtype = torch.long
-        )
+        flat_valid = tensor([i * max_ln + j for i, ln in enumerate(lengths) for j in range(ln)], device = device, dtype = torch.long)
         return tok_t_grid.reshape(-1).index_select(0, flat_valid), tok_m_grid.reshape(-1).index_select(0, flat_valid), t_teacher
 
     # fallback for skewed lengths without host sync
@@ -365,11 +409,10 @@ def sample_dual_token_times(
             t_parts.append(torch.where(use_dual[i], t_noisy[i], t1[i]).reshape(1))
             m_parts.append(use_dual[i : i + 1])
         else:
-            k = max(1, min(ln - 1, round(ln * mask_ratio)))
-            mask = torch.rand(ln, device = device).argsort() < k
-            ti = torch.where(use_dual[i], torch.where(mask, t2[i], t1[i]), t1[i].expand(ln))
+            mask = torch.rand(ln, device = device).argsort() < k_for(ln)
+            ti, mi = dual_select(use_dual[i], mask, t1[i], t2[i], t_clean[i], ln)
             t_parts.append(ti)
-            m_parts.append(use_dual[i] & (ti < t_clean[i]))
+            m_parts.append(mi)
 
     return cat(t_parts, dim = 0), cat(m_parts, dim = 0), t_teacher
 
@@ -403,6 +446,7 @@ def noise_modality_dual(
     flat_packed: bool = False,
     repeat_idx: Tensor | None = None,
     withheld_mask: Tensor | None = None,
+    per_token_times: Tensor | None = None,
     xm_candidates: int = 1,
     xm_src_idx: Tensor | None = None,
     xm_repeat_idx: Tensor | None = None
@@ -431,32 +475,50 @@ def noise_modality_dual(
 
     device = latent.device
 
-    if dual_ctx.is_teacher:
-        noise, t_clean = dual_ctx.next_teacher_group()
-        tok_t = _expand_per_record(t_clean, eff_lengths, eff_repeat_idx)
-        scale = _broadcast_times_scale(
-            t_clean, tok_t, latent,
-            channel_first = channel_first,
-            batched = batched,
-            flat_packed = flat_packed
-        )
-        noise, flow, noised = noise_flow_fn(latent, scale, noise = noise)
-        return NoisedModality(noise, flow, noised, t_clean, scale, DualTokenMeta(tok_t, None, None))
+    def make_scale(t_rec: Tensor, tok_t: Tensor, is_pt: bool) -> Tensor:
+        if is_pt:
+            return _reshape_token_scale(tok_t, latent, channel_first = channel_first, batched = batched, flat_packed = flat_packed)
+        return _broadcast_times_scale(t_rec, tok_t, latent, channel_first = channel_first, batched = batched, flat_packed = flat_packed)
 
-    if not dual_ctx.is_active(modality_type):
+    def active_align_mask(num_toks: int) -> Tensor:
+        if exists(withheld_mask):
+            dual_ctx.has_withheld = True
+            return _expand_per_record(expand_rec(~withheld_mask), eff_lengths, eff_repeat_idx)
+        return torch.ones(num_toks, device = device, dtype = torch.bool)
+
+    if dual_ctx.is_teacher:
+        noise, t_vals, is_per_tok = dual_ctx.next_teacher_group()
+        if dual_ctx.teacher_time_delta != 0.:
+            t_vals = (t_vals + dual_ctx.teacher_time_delta).clamp(max = 1.)
+
+        times_out = expand_rec(base_times) if is_per_tok else t_vals
+        tok_t = t_vals if is_per_tok else _expand_per_record(t_vals, eff_lengths, eff_repeat_idx)
+        scale = make_scale(t_vals, tok_t, is_per_tok)
+        noise, flow, noised = noise_flow_fn(latent, scale, noise = noise)
+        return NoisedModality(noise, flow, noised, times_out, scale, DualTokenMeta(tok_t, None, None))
+
+    if dual_ctx.preserve_times or not dual_ctx.is_active(modality_type):
         noise, flow, noised = noise_flow_fn(latent, t_scale)
         times_k = expand_rec(base_times)
-        dual_ctx.group_noises.append(noise)
-        dual_ctx.group_clean_times.append(times_k)
+        tok_t_flat = per_token_times.reshape(-1) if exists(per_token_times) else None
+        t_rec, is_pt = (tok_t_flat, True) if exists(tok_t_flat) else (times_k, False)
+        dual_ctx.record_noise(noise, t_rec, t_rec, per_token = is_pt)
 
-        tok_t = _expand_per_record(times_k, eff_lengths, eff_repeat_idx)
-        zeros = torch.zeros(tok_t.shape[0], device = device, dtype = torch.bool)
-        return NoisedModality(noise, flow, noised, times_k, t_scale, DualTokenMeta(tok_t, zeros, zeros))
+        if not dual_ctx.record_align:
+            return NoisedModality(noise, flow, noised, times_k, t_scale, None)
 
+        tok_t = tok_t_flat if exists(tok_t_flat) else _expand_per_record(times_k, eff_lengths, eff_repeat_idx)
+        tok_align = active_align_mask(tok_t.shape[0]) if dual_ctx.is_active(modality_type) else torch.zeros(tok_t.shape[0], device = device, dtype = torch.bool)
+        return NoisedModality(noise, flow, noised, times_k, t_scale, DualTokenMeta(tok_t, tok_align, tok_align))
+
+    eff_sample_times_fn = (
+        (lambda shape, dev: sample_times_fn(shape, dev) * dual_ctx.time_max_scale)
+        if dual_ctx.time_max_scale != 1.0 else sample_times_fn
+    )
     tok_t, tok_m, t_clean = sample_dual_token_times(
         base_times,
         lengths,
-        sample_times_fn,
+        eff_sample_times_fn,
         dual_ctx.mask_ratio_for(modality_type),
         dual_ctx.dual_prob,
         per_token = per_token,
@@ -470,35 +532,18 @@ def noise_modality_dual(
         times_out = expand_rec(base_times)
         token_times = _expand_xm_token_vec(tok_t, num_recs, xm_k, xm_src_idx)
         token_masked = _expand_xm_token_vec(tok_m, num_recs, xm_k, xm_src_idx)
-        scale = _reshape_token_scale(
-            token_times, latent,
-            channel_first = channel_first,
-            batched = batched,
-            flat_packed = flat_packed
-        )
     else:
         times_out = expand_rec(tok_t)
         token_times = _expand_per_record(times_out, eff_lengths, eff_repeat_idx)
         token_masked = _expand_per_record(expand_rec(tok_m), eff_lengths, eff_repeat_idx)
-        scale = _broadcast_times_scale(
-            times_out, token_times, latent,
-            channel_first = channel_first,
-            batched = batched,
-            flat_packed = flat_packed
-        )
 
+    scale = make_scale(times_out, token_times, per_token)
     noise, flow, noised = noise_flow_fn(latent, scale)
-    dual_ctx.group_noises.append(noise)
-    dual_ctx.group_clean_times.append(t_clean_k)
-
-    if exists(withheld_mask):
-        token_align = _expand_per_record(expand_rec(~withheld_mask), eff_lengths, eff_repeat_idx)
-    else:
-        token_align = torch.ones(token_times.shape[0], device = device, dtype = torch.bool)
+    dual_ctx.record_noise(noise, t_clean_k, token_times if per_token else times_out, per_token = per_token)
 
     return NoisedModality(
         noise, flow, noised, times_out, scale,
-        DualTokenMeta(token_times, token_align, token_masked)
+        DualTokenMeta(token_times, active_align_mask(token_times.shape[0]), token_masked)
     )
 
 def reconcile_projected_dual(

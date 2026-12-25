@@ -10,7 +10,7 @@ from torch import Tensor, is_tensor
 from einops import rearrange
 from torch_einops_utils.shape import shape, exists, default, divisible_by
 
-from .attn_rules import ROLE_PAD, ROLE_CAUSAL, ROLE_BIDIR, ROLE_NOISY
+from .attn_rules import ROLE_PAD, ROLE_CAUSAL, ROLE_BIDIR, ROLE_PREFIX_FRAME, ROLE_NOISY, ROLE_NOISY_CAUSAL
 from .modality_processing import BC_PAD_BLOCK
 
 try:
@@ -654,7 +654,9 @@ if HAS_TRITON:
     ROLE_PAD_C = tl.constexpr(ROLE_PAD)
     ROLE_CAUSAL_C = tl.constexpr(ROLE_CAUSAL)
     ROLE_BIDIR_C = tl.constexpr(ROLE_BIDIR)
+    ROLE_PREFIX_FRAME_C = tl.constexpr(ROLE_PREFIX_FRAME)
     ROLE_NOISY_C = tl.constexpr(ROLE_NOISY)
+    ROLE_NOISY_CAUSAL_C = tl.constexpr(ROLE_NOISY_CAUSAL)
 
     TILE_EMPTY_C = tl.constexpr(TILE_EMPTY)
     TILE_PARTIAL_C = tl.constexpr(TILE_PARTIAL)
@@ -815,7 +817,8 @@ if HAS_TRITON:
 
         # MASK_CHUNK
         q_pad, k_pad = (q_role == ROLE_PAD_C), (k_role == ROLE_PAD_C)
-        q_noisy, k_noisy = (q_role == ROLE_NOISY_C), (k_role == ROLE_NOISY_C)
+        q_noisy = (q_role == ROLE_NOISY_C) | (q_role == ROLE_NOISY_CAUSAL_C)
+        k_noisy = (k_role == ROLE_NOISY_C) | (k_role == ROLE_NOISY_CAUSAL_C)
         same = q_cid == k_cid
 
         qi_safe = tl.maximum(q_cid, 0)
@@ -837,7 +840,8 @@ if HAS_TRITON:
 
         intra_clean = (((q_role == ROLE_BIDIR_C) & (k_role == ROLE_BIDIR_C)) | (k_pos <= q_g)) & cross
         clean_allow = (~k_noisy) & tl.where(same, intra_clean, cross)
-        noisy_allow = tl.where(k_noisy, same & cross, tl.where(same, (k_role == ROLE_CAUSAL_C) & cross, cross))
+        intra_noisy = same & cross & ((q_role == ROLE_NOISY_C) | (k_pos <= q_g))
+        noisy_allow = tl.where(k_noisy, intra_noisy, tl.where(same, (k_role == ROLE_PREFIX_FRAME_C) & cross, cross))
         allow = tl.where(q_noisy, noisy_allow, clean_allow)
         return in_bounds & tl.where(q_pad, q_g == k_pos, allow & (~k_pad))
 
@@ -1167,13 +1171,15 @@ if HAS_TRITON:
 
                 if q_uniform & (kc_min == kc_max) & (kr_min == kr_max):
                     k_c0, k_r0 = kc_min, kr_min
+                    q_n0 = (q_r0 == ROLE_NOISY_C) | (q_r0 == ROLE_NOISY_CAUSAL_C)
+                    k_n0 = (k_r0 == ROLE_NOISY_C) | (k_r0 == ROLE_NOISY_CAUSAL_C)
                     if q_r0 == ROLE_PAD_C:
                         overlap = (k_start < q_end + q_offset) & (k_end > q_start + q_offset)
                         state = tl.where(overlap, TILE_PARTIAL_C, TILE_EMPTY_C)
                     elif k_r0 == ROLE_PAD_C:
                         state = TILE_EMPTY_C
                     elif q_c0 != k_c0:
-                        if k_r0 == ROLE_NOISY_C:
+                        if k_n0:
                             state = TILE_EMPTY_C
                         else:
                             ca_off = b.to(tl.int64) * (chunk_stride * chunk_stride) + tl.maximum(q_c0, 0).to(tl.int64) * chunk_stride + tl.maximum(k_c0, 0).to(tl.int64)
@@ -1184,12 +1190,11 @@ if HAS_TRITON:
                         self_ok = tl.load(ChunkAttn_ptr + ca_off) != 0
                         if not self_ok:
                             state = TILE_EMPTY_C
-                        elif q_r0 == ROLE_NOISY_C:
-                            ok = (k_r0 == ROLE_NOISY_C) | (k_r0 == ROLE_CAUSAL_C)
-                            state = tl.where(ok, tl.where(tile_full_in, TILE_FULL_C, TILE_PARTIAL_C), TILE_EMPTY_C)
-                        elif k_r0 == ROLE_NOISY_C:
+                        elif q_n0 & ~k_n0:
+                            state = tl.where(k_r0 == ROLE_PREFIX_FRAME_C, tl.where(tile_full_in, TILE_FULL_C, TILE_PARTIAL_C), TILE_EMPTY_C)
+                        elif (~q_n0) & k_n0:
                             state = TILE_EMPTY_C
-                        elif (q_r0 == ROLE_BIDIR_C) & (k_r0 == ROLE_BIDIR_C):
+                        elif (q_r0 == ROLE_NOISY_C) | ((q_r0 == ROLE_BIDIR_C) & (k_r0 == ROLE_BIDIR_C)):
                             state = tl.where(tile_full_in, TILE_FULL_C, TILE_PARTIAL_C)
                         elif k_start > (q_end - 1 + q_offset):
                             state = TILE_EMPTY_C

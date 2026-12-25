@@ -23,10 +23,12 @@ ATTN_FULL = 4
 # per-token roles in the assembled [C || Z || P] sequence
 
 ROLE_PAD = 0
-ROLE_CAUSAL = 1        # causal text, discrete tokens, prefix framing ([meta][shape][som], [sod])
+ROLE_CAUSAL = 1        # causal text, discrete tokens, causal continuous payload, causal learned tokens
 ROLE_BIDIR = 2         # bidirectional clean payload (continuous payload, learned token blocks)
-ROLE_SUFFIX_FRAME = 3  # suffix framing ([eom], [eod]) - causal within chunk, hidden from own noisy Z block
-ROLE_NOISY = 4         # noisy flow-matching copy in Z (when block_causal = True)
+ROLE_PREFIX_FRAME = 3  # prefix framing ([meta][shape][som]) - causal within chunk, visible to own noisy Z block
+ROLE_SUFFIX_FRAME = 4  # suffix framing ([eom], [eod]) - causal within chunk, hidden from own noisy Z block
+ROLE_NOISY = 5         # bidirectional noisy flow-matching copy in Z (when block_causal = True)
+ROLE_NOISY_CAUSAL = 6  # causal noisy flow-matching copy in Z (when block_causal = True, self_attn = 'causal')
 
 ModalityKey = int | str
 AttnRuleName = Literal['none', 'self', 'causal', 'block_causal', 'full', 'bidirectional']
@@ -242,14 +244,9 @@ def is_learned_attended_by_rules(
         if is_all(att_by):
             return any(kind != 'learned' for kind in mod_kinds)
 
-        if exists(key_to_id):
-            ids = resolve_key_ids(att_by, key_to_id, 'attended_by')
-            return any(mod_kinds[q] != 'learned' for q in ids)
-
-        if isinstance(att_by, (tuple, list, set, frozenset)):
-            return len(att_by) > 0
-
-        return True
+        assert exists(key_to_id), '`key_to_id` is required when `attended_by` specifies modality keys'
+        ids = resolve_key_ids(att_by, key_to_id, 'attended_by')
+        return any(mod_kinds[q] != 'learned' for q in ids)
 
     return any(
         kind != 'learned' and int(rules_cpu[q, mod_id].item()) != ATTN_NONE
@@ -283,7 +280,7 @@ def build_modality_attn_rules(
     mod_kinds: tuple[str, ...],
     mod_configs: tuple[Any, ...],
     attn_rules = None
-) -> tuple[Tensor, Tensor, tuple[int, ...], tuple[bool, ...]]:
+) -> tuple[Tensor, Tensor, tuple[int, ...]]:
     num_mods = len(mod_keys)
     key_to_id = {k: i for i, k in enumerate(mod_keys)}
     default_rules = build_default_modality_rules(mod_kinds)
@@ -291,7 +288,6 @@ def build_modality_attn_rules(
 
     cross_levels = []
     self_rules = []
-    key_attendable = []
 
     q_mask = torch.zeros((num_mods, num_mods), dtype = torch.bool)
     k_mask = torch.zeros((num_mods, num_mods), dtype = torch.bool)
@@ -302,7 +298,6 @@ def build_modality_attn_rules(
             self_rules.append(ATTN_CAUSAL)
             q_mask[i] = True
             k_mask[i] = True
-            key_attendable.append(True)
             continue
 
         cross_levels.append(parse_cross_attn(cfg.cross_attn))
@@ -327,8 +322,6 @@ def build_modality_attn_rules(
         if k_set:
             k_mask[i, list(k_set)] = True
 
-        key_attendable.append(bool(k_set))
-
     diag = torch.eye(num_mods, dtype = torch.bool)
     cross_col = rearrange(tensor(cross_levels, dtype = torch.long), 'q -> q 1')
     self_col = rearrange(tensor(self_rules, dtype = torch.long), 'q -> q 1')
@@ -339,7 +332,7 @@ def build_modality_attn_rules(
     if exists(attn_rules):
         rules = apply_attn_rules_override(rules, attn_rules, key_to_id, default_rules)
 
-    return rules, default_rules, tuple(cross_levels), tuple(key_attendable)
+    return rules, default_rules, tuple(cross_levels)
 
 def apply_attn_rules_override(
     base_rules: Tensor,
@@ -501,6 +494,8 @@ def build_sample_chunk_attn(
             for m in chunk_metas
         ], dtype = torch.bool)
 
+        all_mod_ids = set(range(num_mods))
+
         def mod_in(ids: set[int]) -> Tensor:
             return tensor([m.attn_mod_id in ids for m in chunk_metas], dtype = torch.bool)
 
@@ -508,20 +503,11 @@ def build_sample_chunk_attn(
             if not exists(meta.spec) or not exists(meta.spec.attended_by):
                 continue
 
-            att_by = meta.spec.attended_by
             has_col_override[i] = True
             can_reach = (cross_lvl == ATTN_FULL) | (causal[:, i] & (cross_lvl == ATTN_CAUSAL))
-
-            if is_none(att_by):
-                col_allowed[:, i] = False
-                mat[:, i] &= same[:, i]
-            elif is_all(att_by):
-                col_allowed[:, i] = True
-                mat[:, i] = torch.where(same[:, i], mat[:, i], can_reach)
-            else:
-                perm = mod_in(resolve_key_ids(att_by, key_to_id, 'attended_by'))
-                col_allowed[:, i] = perm
-                mat[:, i] = torch.where(same[:, i], mat[:, i], perm & can_reach)
+            perm = mod_in(select_modality_ids(meta.spec.attended_by, all_mod_ids, key_to_id, 'attended_by'))
+            col_allowed[:, i] = perm
+            mat[:, i] = torch.where(same[:, i], mat[:, i], perm & can_reach)
 
         for i, meta in enumerate(chunk_metas):
             spec = meta.spec
@@ -529,20 +515,13 @@ def build_sample_chunk_attn(
                 continue
 
             lvl_i = int(cross_lvl[i].item())
-            if lvl_i == ATTN_NONE:
-                reachable = torch.zeros(n, dtype = torch.bool)
-            elif lvl_i == ATTN_FULL:
-                reachable = torch.ones(n, dtype = torch.bool)
-            else:
-                reachable = causal[i]
+            reachable = torch.zeros(n, dtype = torch.bool) if lvl_i == ATTN_NONE else (torch.ones(n, dtype = torch.bool) if lvl_i == ATTN_FULL else causal[i])
 
             if exists(spec.attend_to):
-                if is_none(spec.attend_to):
-                    row = torch.zeros(n, dtype = torch.bool)
-                elif is_all(spec.attend_to):
-                    row = reachable & col_allowed[i] & ~default_hidden
-                else:
-                    row = reachable & col_allowed[i] & mod_in(resolve_key_ids(spec.attend_to, key_to_id, 'attend_to'))
+                perm = mod_in(select_modality_ids(spec.attend_to, all_mod_ids, key_to_id, 'attend_to'))
+                row = reachable & col_allowed[i] & perm
+                if is_all(spec.attend_to):
+                    row = row & ~default_hidden
                 mat[i] = torch.where(same[i], mat[i], row)
             elif exists(spec.cross_attn):
                 allow_k = torch.where(has_col_override, col_allowed[i], pair_rules[i] != ATTN_NONE)
@@ -553,7 +532,7 @@ def build_sample_chunk_attn(
 
             if exists(spec.attend_chunks):
                 sel = resolve_chunk_selector(spec.attend_chunks, num_user, user_tags, 'attend_chunks')
-                mat[i] = same[i]
+                mat[i] = same[i] & mat[i]
                 if sel:
                     mat[i, [user_to_internal[u] for u in sel]] = True
 
@@ -594,12 +573,14 @@ def build_sample_chunk_attn(
 
 def eval_chunk_mask(qi, kj, qr, kr, q_pos, k_pos, cross_allow):
     q_pad, k_pad = qr == ROLE_PAD, kr == ROLE_PAD
-    q_noisy, k_noisy = qr == ROLE_NOISY, kr == ROLE_NOISY
+    q_noisy = (qr == ROLE_NOISY) | (qr == ROLE_NOISY_CAUSAL)
+    k_noisy = (kr == ROLE_NOISY) | (kr == ROLE_NOISY_CAUSAL)
     same_chunk = qi == kj
 
     intra_clean = (((qr == ROLE_BIDIR) & (kr == ROLE_BIDIR)) | (k_pos <= q_pos)) & cross_allow
     clean_allow = (~k_noisy) & torch.where(same_chunk, intra_clean, cross_allow)
-    noisy_allow = torch.where(k_noisy, same_chunk & cross_allow, torch.where(same_chunk, (kr == ROLE_CAUSAL) & cross_allow, cross_allow))
+    intra_noisy = same_chunk & cross_allow & ((qr == ROLE_NOISY) | (k_pos <= q_pos))
+    noisy_allow = torch.where(k_noisy, intra_noisy, torch.where(same_chunk, (kr == ROLE_PREFIX_FRAME) & cross_allow, cross_allow))
 
     allow = torch.where(q_noisy, noisy_allow, clean_allow)
     return torch.where(q_pad, q_pos == k_pos, allow & ~k_pad)
@@ -619,38 +600,46 @@ def learned_rotary_span(start_rot: int, num_tokens: int, pos_width: int, device 
         return torch.arange(start_rot, start_rot + num_tokens, device = device, dtype = torch.long)
     return torch.full((num_tokens,), start_rot, device = device, dtype = torch.long)
 
-def resolve_p_rotary(
-    cid: int,
-    k_len: int,
-    pos_width: int,
-    row_attn: Tensor,
-    chunk_rot_ends: list[int],
-    device = None
-) -> tuple[Tensor, int]:
-    rot_p = max(
-        (rot_end for j, (allowed, rot_end) in enumerate(zip(row_attn.tolist(), chunk_rot_ends)) if j != cid and allowed and rot_end >= 0),
-        default = 0
-    )
-    return learned_rotary_span(rot_p, k_len, pos_width, device = device), rot_p + pos_width
-
 def resolve_p_stream_rotary(
     p_entries: list[tuple[int, int, int]],
     row_mat: Tensor,
     chunk_rot_ends: list[int],
     device = None
 ) -> list[Tensor]:
-    # fixed-point resolution of p-stream rotary positions (handles p-to-p cross dependencies in either order)
+    # fixed-point resolution of p-stream rotary positions (breaks mutual p-to-p cycles symmetrically via SCC)
     if not p_entries:
         return []
 
-    spans: list[Tensor | None] = [None] * len(p_entries)
-    for _ in range(len(p_entries)):
+    num_p = len(p_entries)
+    p_cids = [cid for cid, _, _ in p_entries]
+    row_lists = [row_mat[cid].tolist() for cid in p_cids]
+
+    if num_p > 1:
+        reach = [sum((1 << b) for b in range(num_p) if row_lists[a][p_cids[b]]) for a in range(num_p)]
+        for k in range(num_p):
+            bit_k = 1 << k
+            for a in range(num_p):
+                if reach[a] & bit_k:
+                    reach[a] |= reach[k]
+
+        for a in range(num_p):
+            bit_a = 1 << a
+            for b in range(num_p):
+                if b != a and (reach[a] & (1 << b)) and (reach[b] & bit_a):
+                    row_lists[a][p_cids[b]] = False
+
+    spans: list[Tensor | None] = [None] * num_p
+    for _ in range(num_p):
         changed = False
         for i, (cid, k_len, pw) in enumerate(p_entries):
-            p_rot_span, rot_end = resolve_p_rotary(cid, k_len, pw, row_mat[cid], chunk_rot_ends, device = device)
+            rot_p = max(
+                (re for j, (allowed, re) in enumerate(zip(row_lists[i], chunk_rot_ends)) if j != cid and allowed and re >= 0),
+                default = 0
+            )
+            rot_end = rot_p + pw
             if not exists(spans[i]) or rot_end != chunk_rot_ends[cid]:
                 chunk_rot_ends[cid] = rot_end
-                spans[i] = p_rot_span
+                spans[i] = learned_rotary_span(rot_p, k_len, pw, device = device)
                 changed = True
         if not changed:
             break
@@ -709,10 +698,12 @@ def _freeze_spec_value(v):
         return (slice, v.start, v.stop, v.step)
 
     if isinstance(v, (tuple, list)):
-        return (tuple, tuple(_freeze_spec_value(el) for el in v))
+        frozen = tuple(_freeze_spec_value(el) for el in v)
+        return (tuple, frozen) if all(exists(x) for x in frozen) else None
 
     if isinstance(v, (set, frozenset)):
-        return (frozenset, frozenset(_freeze_spec_value(el) for el in v))
+        frozen = tuple(_freeze_spec_value(el) for el in v)
+        return (frozenset, frozenset(frozen)) if all(exists(x) for x in frozen) else None
 
     return None
 
@@ -729,7 +720,7 @@ def _spec_cache_key(spec: ChunkAttnSpec | None):
 
     return tuple(parts)
 
-def _compute_learned_attended(metas: list[ChunkMeta], chunk_attn: Tensor) -> dict[int, bool]:
+def compute_learned_attended(metas: list[ChunkMeta], chunk_attn: Tensor) -> dict[int, bool]:
     n = len(metas)
     reachable = {q for q, m in enumerate(metas) if m.kind != 'learned'}
     frontier = list(reachable)
@@ -744,6 +735,19 @@ def _compute_learned_attended(metas: list[ChunkMeta], chunk_attn: Tensor) -> dic
 
     return {cid: (cid in reachable) for cid, m in enumerate(metas) if m.kind == 'learned'}
 
+def build_chunk_meta(model, parsed: UnwrappedChunkItem, info, user_chunk_idx: int | None, not_attended: bool) -> ChunkMeta:
+    if parsed.is_learned:
+        return ChunkMeta(
+            attn_mod_id = model.attn_mod_key_to_id[parsed.token_key], kind = 'learned',
+            tag = parsed.tag, spec = parsed.spec, not_attended = not_attended,
+            token_key = parsed.token_key, token_embed = parsed.token_embed, user_chunk_idx = user_chunk_idx
+        )
+    kind, _, target = info[:3]
+    return ChunkMeta(
+        attn_mod_id = model._attn_mod_id(kind, target), kind = kind,
+        tag = parsed.tag, spec = parsed.spec, not_attended = not_attended, user_chunk_idx = user_chunk_idx
+    )
+
 def prepare_chunk_batch(
     model,
     modalities: list[list[Any]],
@@ -752,72 +756,93 @@ def prepare_chunk_batch(
     add_sos_eos: bool,
     add_sos_only: bool,
     chunk_attn_mask = None,
-    normalize_item_spec_fn = None
+    normalize_item_spec_fn = None,
+    pre_framed: bool = False
 ) -> tuple[ChunkBatchPlan, list[list[Any]]]:
     user_masks = normalize_chunk_attn_masks(chunk_attn_mask, len(modalities))
-
-    metas_all = []
-    attns_all = []
-    c_modalities = []
-    c_cids_all = []
-    p_chunks_all = []
-    c_learned_all = []
+    metas_all, attns_all, c_modalities, c_cids_all, p_chunks_all, c_learned_all = ([] for _ in range(6))
 
     has_any_c = add_sos_eos or add_sos_only
-    has_c_learned = False
-    has_p_learned = False
-
+    has_c_learned = has_p_learned = False
     attn_cache: dict[tuple, tuple[Tensor, dict[int, bool]]] = {}
+
+    def parse_non_learned(p):
+        inner = attach_loss_weight(p.inner, p.outer.loss_weight) if (exists(p.outer) and exists(p.outer.loss_weight)) else p.inner
+        kind, raw_t, target, lw = model.parse_item(inner)
+        return inner, kind, raw_t, target, normalize_item_spec_fn(lw)[1]
 
     for b, sample in enumerate(modalities):
         metas: list[ChunkMeta] = [ChunkMeta(attn_mod_id = 0, kind = 'sos')] if (add_sos_eos or add_sos_only) else []
-        raw_non_learned: dict[int, Any] = {}
+        c_items_by_cid: dict[int, list[Any]] = {}
         spec_keys: list[Any] = []
         cacheable = not exists(user_masks[b])
 
-        for u, raw_item in enumerate(sample):
-            inner, outer, is_learned, token_key, token_embed, spec, tag = unwrap_chunk_item(model, raw_item)
+        parsed_items = [unwrap_chunk_item(model, raw_item) for raw_item in sample]
+        parsed_nl = [None if p.is_learned else parse_non_learned(p) for p in parsed_items]
+        pf = (
+            scan_preframed_items(
+                model, parsed_items, [None if not exists(x) else x[1:] for x in parsed_nl],
+                allow_trailing_open = True, keep_empty_text = exists(user_masks[b])
+            )
+            if pre_framed else None
+        )
+
+        next_u = 0
+        for idx, (p, info) in enumerate(zip(parsed_items, parsed_nl)):
+            if exists(pf) and idx in pf.drop_empty:
+                continue
+
             if cacheable:
-                sk = _spec_cache_key(spec)
+                sk = _spec_cache_key(p.spec)
                 if sk is False:
                     cacheable = False
                 else:
-                    spec_keys.append((tag, sk))
+                    spec_keys.append((p.tag, sk))
             cid = len(metas)
 
-            if is_learned:
-                not_attended = False
-                if exists(outer) and exists(outer.loss_weight) and exists(normalize_item_spec_fn):
-                    _, not_attended = normalize_item_spec_fn(outer.loss_weight)
-                metas.append(ChunkMeta(
-                    attn_mod_id = model.attn_mod_key_to_id[token_key],
-                    kind = 'learned', tag = tag, spec = spec, not_attended = not_attended,
-                    token_key = token_key, token_embed = token_embed, user_chunk_idx = u
-                ))
+            if p.is_learned:
+                has_lw = exists(p.outer) and exists(p.outer.loss_weight) and exists(normalize_item_spec_fn)
+                not_att = normalize_item_spec_fn(p.outer.loss_weight)[1] if has_lw else False
+                metas.append(build_chunk_meta(model, p, None, next_u, not_att))
+                next_u += 1
                 continue
 
-            if exists(outer) and exists(outer.loss_weight):
-                inner = attach_loss_weight(inner, outer.loss_weight)
+            inner_lw, kind, _, _, not_att = info
 
-            kind, _, target, lw = model.parse_item(inner)
-            _, not_attended = normalize_item_spec_fn(lw)
+            if pre_framed and idx == 0 and not (add_sos_eos or add_sos_only) and kind == 'text' and not (exists(p.spec) or exists(p.tag) or not_att):
+                rem_t = pf.text_slices[0]
+                if rem_t.numel() == 1 and int(rem_t[0].item()) in (model.sos_id, model.null_text_id):
+                    metas.append(ChunkMeta(attn_mod_id = 0, kind = 'sos'))
+                    c_items_by_cid[cid] = [rem_t]
+                    continue
 
-            attn_mod_id = (
-                0 if kind == 'text' else
-                model.attn_mod_key_to_id[model.continuous_id_to_key[target]] if kind == 'continuous' else
-                model.attn_mod_key_to_id[target]
-            )
-            metas.append(ChunkMeta(
-                attn_mod_id = attn_mod_id, kind = kind, tag = tag, spec = spec,
-                not_attended = not_attended, user_chunk_idx = u
-            ))
-            raw_non_learned[cid] = inner
+            metas.append(build_chunk_meta(model, p, info[1:], next_u, not_att))
+            next_u += 1
+
+            if exists(pf) and kind == 'text' and idx in pf.stripped:
+                t_val = pf.text_slices[idx]
+                c_items_by_cid[cid] = [(t_val, False) if not_att else t_val]
+            elif exists(pf) and (idx in pf.pref_frames or idx in pf.suff_frames):
+                parts = []
+                if idx in pf.pref_frames:
+                    parts.append((pf.pref_frames[idx], False) if not_att else pf.pref_frames[idx])
+                parts.append(inner_lw)
+                if idx in pf.suff_frames:
+                    parts.append((pf.suff_frames[idx], False) if not_att else pf.suff_frames[idx])
+                c_items_by_cid[cid] = parts
+            else:
+                c_items_by_cid[cid] = [inner_lw]
+
+        if exists(pf) and exists(pf.trailing_open):
+            tail_cid = len(metas)
+            metas.append(ChunkMeta(attn_mod_id = pf.trailing_open[1], kind = 'forced'))
+            c_items_by_cid[tail_cid] = [pf.trailing_open[0]]
 
         if add_sos_eos:
             metas.append(ChunkMeta(attn_mod_id = 0, kind = 'eos'))
 
         cache_key = (
-            tuple((m.attn_mod_id, m.kind, m.not_attended) for m in metas),
+            tuple((m.attn_mod_id, m.kind, m.not_attended, exists(m.user_chunk_idx)) for m in metas),
             tuple(spec_keys)
         ) if cacheable else None
         cached = attn_cache.get(cache_key) if cacheable else None
@@ -828,7 +853,7 @@ def prepare_chunk_batch(
             chunk_attn = build_sample_chunk_attn(
                 metas, rules_cpu, model.attn_mod_key_to_id, model._attn_cross_levels, user_chunk_mask = user_masks[b]
             )
-            learned_attended = _compute_learned_attended(metas, chunk_attn)
+            learned_attended = compute_learned_attended(metas, chunk_attn)
             if cacheable:
                 attn_cache[cache_key] = (chunk_attn, learned_attended)
 
@@ -839,13 +864,18 @@ def prepare_chunk_batch(
         p_sample, c_learned_sample = [], []
 
         for cid, meta in enumerate(metas):
-            if meta.kind in ('sos', 'eos'):
+            if meta.kind in ('sos', 'eos') and cid not in c_items_by_cid:
                 continue
 
             if meta.kind == 'learned':
                 info = model.get_learned_token_info(meta.token_key)
+                is_c_learned = learned_attended[cid] or (
+                    pre_framed
+                    and not meta.not_attended
+                    and is_learned_attended_by_rules(meta.spec, meta.attn_mod_id, model.attn_mod_kinds, rules_cpu, key_to_id = model.attn_mod_key_to_id)
+                )
 
-                if not learned_attended[cid]:
+                if not is_c_learned:
                     meta.in_p_stream = True
                     p_sample.append((cid, meta.token_key, info.num_tokens, meta.token_embed))
                     has_p_learned = True
@@ -859,8 +889,9 @@ def prepare_chunk_batch(
                 continue
 
             meta.c_item_idx = len(c_sample)
-            c_sample.append(raw_non_learned[cid])
-            c_cids.append(cid)
+            for item_part in c_items_by_cid[cid]:
+                c_sample.append(item_part)
+                c_cids.append(cid)
             has_any_c = True
 
         metas_all.append(metas)
@@ -928,6 +959,88 @@ def scatter_c_learned_and_adjust_rotary(
 def _same_span_layout(a, b) -> bool:
     return len(a) == len(b) and all(x[0] == y[0] and x[2:] == y[2:] for x, y in zip(a, b))
 
+def prefix_frame_len(ids: list[int], end: int, start: int, open_id: int, meta_id: int) -> int:
+    # length of ([meta] [char...])? [open_id] ending at `end` within `[start, end)`
+    if end <= start or ids[end - 1] != open_id:
+        return 0
+    k = end - 2
+    while k >= start and meta_id < ids[k] <= meta_id + 128:
+        k -= 1
+    return (end - k) if (k >= start and ids[k] == meta_id) else 1
+
+class PreframedScan(NamedTuple):
+    text_slices: dict[int, Tensor]
+    pref_frames: dict[int, Tensor]
+    suff_frames: dict[int, Tensor]
+    trailing_open: tuple[Tensor, int] | None
+    stripped: set[int]
+    drop_empty: set[int]
+
+def scan_preframed_items(
+    model,
+    parsed_items: list,
+    item_info: list,
+    *,
+    allow_trailing_open: bool,
+    keep_empty_text: bool
+) -> PreframedScan:
+    # item_info[idx] is None for learned items, else (kind, raw_tensor, target, not_attended)
+    text_slices = {idx: info[1].reshape(-1) for idx, info in enumerate(item_info) if exists(info) and info[0] == 'text'}
+    pref_frames: dict[int, Tensor] = {}
+    suff_frames: dict[int, Tensor] = {}
+    stripped: set[int] = set()
+
+    def can_strip(t_idx: int, expect_not_att: bool = False) -> bool:
+        return t_idx in text_slices and not exists(parsed_items[t_idx].spec) and item_info[t_idx][3] == expect_not_att
+
+    for idx, info in enumerate(item_info):
+        if not exists(info) or info[0] not in ('continuous', 'discrete'):
+            continue
+        kind, _, target, mod_not_att = info
+        open_id, close_id = (model.som_ids[target], model.eom_ids[target]) if kind == 'continuous' else (model.sod_ids[target], model.eod_ids[target])
+
+        if can_strip(idx - 1, mod_not_att):
+            prev_t = text_slices[idx - 1]
+            if prev_t.numel() > 0 and int(prev_t[-1].item()) == open_id:
+                prev_ids = prev_t.detach().cpu().tolist()
+                flen = prefix_frame_len(prev_ids, len(prev_ids), 0, open_id, model.meta_id)
+                if flen > 0:
+                    pref_frames[idx] = prev_t[-flen:]
+                    text_slices[idx - 1] = prev_t[:-flen]
+                    stripped.add(idx - 1)
+
+        if can_strip(idx + 1, mod_not_att):
+            next_t = text_slices[idx + 1]
+            if next_t.numel() > 0 and int(next_t[0].item()) == close_id:
+                suff_frames[idx] = next_t[:1]
+                text_slices[idx + 1] = next_t[1:]
+                stripped.add(idx + 1)
+
+    trailing_open = None
+    if allow_trailing_open and parsed_items:
+        last_idx = len(parsed_items) - 1
+        if can_strip(last_idx) and text_slices[last_idx].numel() > 0:
+            last_t = text_slices[last_idx]
+            tail_tok = int(last_t[-1].item())
+            open_mod_id = (
+                model._attn_mod_id('continuous', model.som_ids.index(tail_tok)) if tail_tok in model.som_ids else
+                model._attn_mod_id('discrete', model.sod_id_to_key[tail_tok]) if tail_tok in model.sod_id_to_key else
+                None
+            )
+            if exists(open_mod_id):
+                ids_list = last_t.detach().cpu().tolist()
+                flen = prefix_frame_len(ids_list, len(ids_list), 0, tail_tok, model.meta_id)
+                if flen > 0:
+                    text_slices[last_idx] = last_t[:-flen]
+                    trailing_open = (last_t[-flen:], open_mod_id)
+                    stripped.add(last_idx)
+
+    drop_empty = {
+        idx for idx in stripped
+        if not keep_empty_text and text_slices[idx].numel() == 0 and not exists(parsed_items[idx].tag)
+    }
+    return PreframedScan(text_slices, pref_frames, suff_frames, trailing_open, stripped, drop_empty)
+
 def is_uniform_chunk_layout(chunk_plan: ChunkBatchPlan, c_user_spans, sample_total_lens, c_rot_cpu, noisy_len: int, z_blocks) -> bool:
     batch = len(chunk_plan.chunk_metas)
     if batch <= 1 or chunk_plan.has_c_learned:
@@ -986,22 +1099,23 @@ def _assign_noisy_z_blocks(
     start_cid: int,
     payload_to_cid: dict[int, int],
     prefix_spans: dict[int, tuple[int, int]],
+    causal_cids: set[int],
     sample_chunk_id: Tensor,
     sample_role: Tensor,
     attn_mat: Tensor,
     *,
     has_multi_xm: bool
 ) -> list[tuple[int, int]]:
-    def set_noisy_span(z_off: int, z_len: int, target_cid: int):
+    def set_noisy_span(z_off: int, z_len: int, target_cid: int, src_cid: int):
         zs = clean_seq_len + z_off
         sample_chunk_id[zs : zs + z_len] = target_cid
-        sample_role[zs : zs + z_len] = ROLE_NOISY
+        sample_role[zs : zs + z_len] = ROLE_NOISY_CAUSAL if src_cid in causal_cids else ROLE_NOISY
 
     if not has_multi_xm:
         for clean_off, z_off, z_len, _ in sample_z_blocks:
             cid = payload_to_cid.get(clean_off)
             if exists(cid):
-                set_noisy_span(z_off, z_len, cid)
+                set_noisy_span(z_off, z_len, cid, cid)
         return []
 
     z_by_cid: dict[int, list[tuple[int, int]]] = {}
@@ -1025,7 +1139,7 @@ def _assign_noisy_z_blocks(
         attn_mat[new_cid, new_cid] = attn_mat[src_cid, src_cid]
         return new_cid
 
-    # pass 1: split prefix framing [meta][shape][som] into its own causal chunk ID
+    # pass 1: split prefix framing [meta][shape][som] into its own chunk ID
     # so every noisy candidate sees prefix framing without attending to clean payload
 
     for cid, entries in z_by_cid.items():
@@ -1037,12 +1151,12 @@ def _assign_noisy_z_blocks(
 
     for cid, entries in z_by_cid.items():
         if len(entries) == 1:
-            set_noisy_span(*entries[0], cid)
+            set_noisy_span(*entries[0], cid, cid)
             continue
 
         for z_off, z_len in entries:
             cid_k = alloc_synth_chunk(cid)
-            set_noisy_span(z_off, z_len, cid_k)
+            set_noisy_span(z_off, z_len, cid_k, cid)
             synth_parents.append((cid_k, cid))
 
     return synth_parents
@@ -1092,10 +1206,7 @@ def build_chunk_stream_and_meta(
     p_rotary = torch.zeros((batch, max_p_len), dtype = torch.long) if max_p_len > 0 else None
     synth_cid_parent: list[list[tuple[int, int]]] = [[] for _ in range(batch)]
 
-    self_rule_diag = None
-    if exists(rules_cpu):
-        self_rule_diag = [int(rules_cpu[i, i].item()) for i in range(rules_cpu.shape[0])]
-
+    self_rule_diag = [int(rules_cpu[i, i].item()) for i in range(rules_cpu.shape[0])] if exists(rules_cpu) else None
     token_locs_all: list[list[tuple[int, int, int, ModalityKey]]] = []
     max_c_rot_end = 0
     uniform = is_uniform_chunk_layout(chunk_plan, c_user_spans, sample_total_lens, c_rot_cpu, noisy_len, z_blocks)
@@ -1108,7 +1219,9 @@ def build_chunk_stream_and_meta(
 
         chunk_rot_end = [-1] * n_b
         payload_start_to_cid: dict[int, int] = {}
+        seen_cont_payload: set[int] = set()
         cont_prefix_span: dict[int, tuple[int, int]] = {}
+        causal_cont_cids: set[int] = set()
         sample_token_locs: list[tuple[int, int, int, ModalityKey]] = []
 
         if chunk_plan.add_sos_eos and clean_seq_len > 0:
@@ -1119,11 +1232,9 @@ def build_chunk_stream_and_meta(
 
         if clean_seq_len > 0:
             for c_idx, cid in enumerate(chunk_plan.c_user_chunk_ids[b]):
-                _, _, item_start, payload_start, item_end, payload_len = c_user_spans[b][c_idx]
-                s = min(item_start, clean_seq_len)
-                e = min(item_end, clean_seq_len)
-                ps = min(payload_start, clean_seq_len)
-                pe = min(payload_start + payload_len, clean_seq_len)
+                span_kind, _, item_start, payload_start, item_end, payload_len = c_user_spans[b][c_idx]
+                s, e = min(item_start, clean_seq_len), min(item_end, clean_seq_len)
+                ps, pe = min(payload_start, clean_seq_len), min(payload_start + payload_len, clean_seq_len)
 
                 if e <= s:
                     continue
@@ -1140,26 +1251,43 @@ def build_chunk_stream_and_meta(
                         chunk_rot_end[cid] = int(c_rot_cpu[b, s].item()) + pw
                     continue
 
-                if meta.not_attended:
-                    tok_role[b, s:e] = ROLE_PAD
-                elif meta.kind == 'continuous':
-                    if ps > s:
-                        tok_role[b, s:ps] = ROLE_CAUSAL
-                        cont_prefix_span[cid] = (s, ps)
+                if meta.kind == 'continuous':
+                    if span_kind == 'text':
+                        is_pref = cid not in seen_cont_payload
                         if exists(tok_is_cont_frame):
-                            tok_is_cont_frame[b, s:ps] = True
-                    if pe > ps:
-                        tok_role[b, ps:pe] = chunk_token_role('continuous', self_rule)
-                    if e > pe:
-                        tok_role[b, pe:e] = ROLE_SUFFIX_FRAME
+                            tok_is_cont_frame[b, s:e] = True
+                        tok_role[b, s:e] = ROLE_PAD if meta.not_attended else (ROLE_PREFIX_FRAME if is_pref else ROLE_SUFFIX_FRAME)
+                        if is_pref and not meta.not_attended:
+                            cont_prefix_span[cid] = (s, e)
+                    else:
+                        seen_cont_payload.add(cid)
                         if exists(tok_is_cont_frame):
-                            tok_is_cont_frame[b, pe:e] = True
-                    payload_start_to_cid[payload_start] = cid
+                            if ps > s:
+                                tok_is_cont_frame[b, s:ps] = True
+                            if e > pe:
+                                tok_is_cont_frame[b, pe:e] = True
+                        if meta.not_attended:
+                            tok_role[b, s:e] = ROLE_PAD
+                        else:
+                            if ps > s:
+                                tok_role[b, s:ps] = ROLE_PREFIX_FRAME
+                                cont_prefix_span[cid] = (s, ps)
+                            if pe > ps:
+                                tok_role[b, ps:pe] = chunk_token_role('continuous', self_rule)
+                            if self_rule == ATTN_CAUSAL:
+                                causal_cont_cids.add(cid)
+                            if e > pe:
+                                tok_role[b, pe:e] = ROLE_SUFFIX_FRAME
+                            payload_start_to_cid[payload_start] = cid
+                elif meta.kind == 'forced':
+                    tok_role[b, s:e] = ROLE_CAUSAL
+                    if exists(tok_is_cont_frame) and model.attn_mod_kinds[meta.attn_mod_id] == 'continuous':
+                        tok_is_cont_frame[b, s:e] = True
                 else:
-                    tok_role[b, s:e] = chunk_token_role(meta.kind, self_rule)
+                    tok_role[b, s:e] = chunk_token_role(meta.kind, self_rule, meta.not_attended)
 
                 if exists(c_rot_cpu):
-                    chunk_rot_end[cid] = int(c_rot_cpu[b, e - 1].item()) + 1
+                    chunk_rot_end[cid] = max(chunk_rot_end[cid], int(c_rot_cpu[b, e - 1].item()) + 1)
 
             if chunk_plan.add_sos_eos and sample_total_lens:
                 eos_pos = sample_total_lens[b] - 1
@@ -1175,6 +1303,7 @@ def build_chunk_stream_and_meta(
         if noisy_len > 0 and exists(z_blocks):
             synth_cid_parent[b] = _assign_noisy_z_blocks(
                 z_blocks[b], clean_seq_len, n_b, payload_start_to_cid, cont_prefix_span,
+                causal_cont_cids,
                 tok_chunk_id[b], tok_role[b], chunk_attn_padded[b],
                 has_multi_xm = extra_chunks_per_b[b] > 0
             )
@@ -1207,13 +1336,10 @@ def build_chunk_stream_and_meta(
         token_locs_all.append(sample_token_locs)
 
     if uniform:
-        tok_chunk_id = tok_chunk_id[0:1].expand(batch, -1).contiguous()
-        tok_role = tok_role[0:1].expand(batch, -1).contiguous()
-        if exists(tok_is_cont_frame):
-            tok_is_cont_frame = tok_is_cont_frame[0:1].expand(batch, -1).contiguous()
-        chunk_attn_padded = chunk_attn_padded[0:1].expand(batch, -1, -1).contiguous()
-        if exists(p_rotary):
-            p_rotary = p_rotary[0:1].expand(batch, -1).contiguous()
+        expand_b = lambda t: t[0:1].expand(batch, *((-1,) * (t.ndim - 1))).contiguous() if exists(t) else None
+        tok_chunk_id, tok_role, tok_is_cont_frame, chunk_attn_padded, p_rotary = (
+            expand_b(t) for t in (tok_chunk_id, tok_role, tok_is_cont_frame, chunk_attn_padded, p_rotary)
+        )
         token_locs_all = [token_locs_all[0]] * batch
         synth_cid_parent = [synth_cid_parent[0]] * batch
 
@@ -1234,7 +1360,7 @@ def build_chunk_stream_and_meta(
 
         for b in range(1 if uniform else batch):
             for cid, meta in enumerate(chunk_plan.chunk_metas[b]):
-                cid_to_exp[b, cid] = mod_to_exp[meta.attn_mod_id]
+                cid_to_exp[b, cid] = 0 if meta.kind == 'forced' else mod_to_exp[meta.attn_mod_id]
                 cid_is_disc[b, cid] = (meta.kind == 'discrete')
             for cid_k, parent_cid in synth_cid_parent[b]:
                 cid_to_exp[b, cid_k] = cid_to_exp[b, parent_cid]
@@ -1249,7 +1375,7 @@ def build_chunk_stream_and_meta(
 
         if exists(clean_text_ids) and clean_seq_len > 0 and model.num_discrete_modalities > 0:
             tok_expert_id = tok_expert_id_cpu.to(device)
-            is_disc = cid_is_disc.gather(1, cid_safe[:, :clean_seq_len]).to(device)
+            is_disc = ((tok_chunk_id[:, :clean_seq_len] >= 0) & cid_is_disc.gather(1, cid_safe[:, :clean_seq_len])).to(device)
             disc_exp = model._token_id_to_expert[clean_text_ids.clamp(0, model._token_id_to_expert.shape[0] - 1)]
             tok_expert_id[:, :clean_seq_len] = torch.where(is_disc, disc_exp, tok_expert_id[:, :clean_seq_len])
             tok_expert_id_cpu = None

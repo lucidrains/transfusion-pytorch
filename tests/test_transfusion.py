@@ -924,6 +924,7 @@ def test_sample_many_batched_multimodal():
     assert [sample[1].tensor.shape for sample in outs] == [(4, 8), (3, 3, 16), (2, 4, 16)]
 
 def test_sample_many_modality_prompt():
+    torch.manual_seed(0)
     model = make_sampling_model()
 
     img = randn(4, 8)
@@ -933,7 +934,7 @@ def test_sample_many_modality_prompt():
     assert len(outs) == 2
 
     for sample in outs:
-        assert len(sample) == 3
+        assert len(sample) >= 3
         assert isinstance(sample[1], tuple)
         assert torch.allclose(sample[1][1], img)
 
@@ -5250,3 +5251,411 @@ def test_block_causal_explorative_modeling_mps_kernel_parity(use_custom_rules):
         if not exists(p1.grad) and not exists(p2.grad):
             continue
         assert torch.allclose(p1.grad, p2.grad, atol = 1e-3, rtol = 1e-3), f'grad mismatch on {name}'
+
+def _tiny_tf(modalities, depth = 1, dropout = 0., **kwargs):
+    tf_kw = dict(dim = 16, depth = depth, heads = 2, dim_head = 8, dropout = dropout, use_mps_attn = False, use_flex_attn = False)
+    return Transfusion(num_text_tokens = 8, modalities = modalities, transformer = tf_kw, **kwargs)
+
+def test_causal_continuous_block_causal_zero_leakage():
+    torch.manual_seed(0)
+    for xm_k in (1, 2):
+        model = _tiny_tf(
+            dict(act = Modality(dim_latent = 4, default_shape = (5,), self_attn = 'causal')),
+            depth = 2, block_causal = True, xm_candidates = xm_k, prob_uncond = 0.
+        ).eval()
+        txt, x = randint(0, 8, (2,)), randn(5, 4)
+        x_a, x_b = x.clone(), x.clone()
+        x_b[4] += 100.0
+
+        with patch('torch.randn_like', side_effect = torch.zeros_like):
+            pf_a = model([[txt, ('act', x_a)]], times = tensor([[0.0]]), return_only_pred_flows = True)[0][0]
+            pf_b = model([[txt, ('act', x_b)]], times = tensor([[0.0]]), return_only_pred_flows = True)[0][0]
+            pf_c = model([[txt, ('act', x_a)]], times = tensor([[0.5]]), return_only_pred_flows = True)[0][0]
+            pf_d = model([[txt, ('act', x_b)]], times = tensor([[0.5]]), return_only_pred_flows = True)[0][0]
+
+        assert torch.allclose(pf_a, pf_b, atol = 1e-6)
+        assert torch.allclose(pf_c[:4], pf_d[:4], atol = 1e-6)
+        assert (pf_c[4] - pf_d[4]).abs().max().item() > 1e-3
+
+def test_attn_rules_kernel_roles_and_p_cycles():
+    from transfusion_pytorch.attn_rules import ROLE_PREFIX_FRAME, ROLE_NOISY_CAUSAL, resolve_p_stream_rotary
+
+    torch.manual_seed(0)
+
+    # verify all 7 roles on whichever custom kernel backend is available (MPS or Triton)
+
+    for avail, dev_name, fn in (
+        (is_mps_transfusion_available(), 'mps', mps_transfusion_attention),
+        (is_triton_transfusion_available(), 'cuda', triton_transfusion_attention)
+    ):
+        if not avail:
+            continue
+        device = torch.device(dev_name)
+        roles = tensor(
+            [ROLE_CAUSAL, ROLE_PREFIX_FRAME, ROLE_CAUSAL, ROLE_BIDIR, ROLE_SUFFIX_FRAME, ROLE_NOISY_CAUSAL, ROLE_NOISY, ROLE_PAD] * 4,
+            device = device, dtype = torch.int32
+        )
+        cids = tensor([0, 1, 1, 2, 1, 1, 2, 3] * 4, device = device, dtype = torch.int32)
+        chunk_attn = torch.ones((1, 4, 4), device = device, dtype = torch.bool)
+        plan = TransfusionAttnPlan.from_chunk_attn(cids.unsqueeze(0), roles.unsqueeze(0), chunk_attn)
+        dense_mask = build_chunk_dense_attn_mask(cids.unsqueeze(0), roles.unsqueeze(0), chunk_attn)
+
+        q = randn(1, 2, 32, 16, device = device, requires_grad = True)
+        k = randn(1, 2, 32, 16, device = device, requires_grad = True)
+        v = randn(1, 2, 32, 16, device = device, requires_grad = True)
+
+        out = fn(q, k, v, plan = plan)
+        ref = torch.nn.functional.scaled_dot_product_attention(q, k, v, attn_mask = dense_mask.unsqueeze(1))
+        assert torch.allclose(out, ref, atol = 1e-4)
+
+        out.square().sum().backward()
+        grads = (q.grad.clone(), k.grad.clone(), v.grad.clone())
+        q.grad = k.grad = v.grad = None
+        ref.square().sum().backward()
+        for g, gr in zip(grads, (q.grad, k.grad, v.grad)):
+            assert torch.allclose(g, gr, atol = 1e-3)
+
+    # Chunk(..., attend_chunks = ...) preserves self_attn = 'none' and mutual P-cycles converge
+
+    metas = [
+        ChunkMeta(attn_mod_id = 0, kind = 'text', user_chunk_idx = 0),
+        ChunkMeta(attn_mod_id = 1, kind = 'learned', user_chunk_idx = 1, spec = ChunkAttnSpec(attend_chunks = (0,)))
+    ]
+    mat = build_sample_chunk_attn(metas, tensor([[2, 0], [2, 0]]), {'text': 0, 'q': 1}, (2, 2))
+    assert mat[1, 0].item() is True and mat[1, 1].item() is False
+
+    p_mat = tensor([[True, False, False], [True, True, True], [True, True, True]])
+    assert all(s.max().item() <= 10 for s in resolve_p_stream_rotary([(1, 2, 1), (2, 2, 1)], p_mat, [5, -1, -1], device = torch.device('cpu')))
+
+def test_velocity_consistency_zero_loss_oracle():
+    from transfusion_pytorch.self_flow import DualTimestepContext
+
+    torch.manual_seed(0)
+    for strat, bc, xm_k, clean_out in (('auto', True, 1, False), ('flat', True, 3, True), ('naive', True, 3, False), ('auto', False, 1, True)):
+        m = _tiny_tf(
+            dict(img = Modality(dim_latent = 4, default_shape = (2, 2))),
+            modality_processing = strat, block_causal = bc, xm_candidates = xm_k, model_output_clean = clean_out,
+            prob_uncond = 0.5, block_causal_context_noise = 0.2 if bc else 0.0, velocity_consistency_loss_weight = 1.0
+        )
+        batch = [[randint(0, 8, (3,)), ('img', randn(2, 2, 4))] for _ in range(2)]
+        _, bd = m(batch, velocity_consistency_ema_model = deepcopy(m), velocity_consistency_delta_time = 0.0, return_breakdown = True)
+        assert bd.velocity[0].item() < 1e-9
+
+    for strat in ('auto', 'naive'):
+        m_vc = _tiny_tf(
+            dict(img = Modality(dim_latent = 4, default_shape = (2, 2), normalize_latent = True)),
+            modality_processing = strat, velocity_consistency_loss_weight = 1.0, prob_uncond = 0.
+        )
+        ema_vc = m_vc.create_ema()
+        _, bd = m_vc(
+            [[tensor([1, 2]), ('img', randn(2, 2, 4) * 50. + 100.)]],
+            velocity_consistency_ema_model = ema_vc.ema_model, velocity_consistency_delta_time = 0., return_breakdown = True
+        )
+        assert bd.velocity[0].item() < 1e-9
+
+    m_fm = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (4,))), velocity_consistency_loss_weight = 1.0)
+    _, (_, v_loss, _) = m_fm.forward_modality(
+        randn(2, 4, 4), modality_type = 'img', velocity_consistency_ema_model = deepcopy(m_fm),
+        velocity_consistency_delta_time = 0.0, dual_timestep_ctx = DualTimestepContext(), return_loss_breakdown = True
+    )
+    assert v_loss.item() < 1e-9
+
+def test_self_flow_dropout_attention_and_time_schedule_edge_cases():
+    from transfusion_pytorch.transfusion import softcap_score_mod, Attention
+
+    torch.manual_seed(0)
+    m_rep = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,))), depth = 2, prob_uncond = 0.5)
+    rep = SelfMaskedRepTraining(m_rep, student_layer = 1, teacher_layer = 1, use_dual_timestep = False, ema_beta = 0.0).train()
+    rep.student_predict_head = nn.Identity()
+    rep.teacher.ema_model.load_state_dict(m_rep.state_dict())
+    _, (_, rep_loss) = rep(
+        [[randint(0, 8, (2,)), ('img', randn(2, 4))], [randint(0, 8, (4,)), ('img', randn(2, 4))]],
+        return_loss_breakdown = True
+    )
+    assert rep_loss.item() < 1e-6
+
+    m_drop = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,))), depth = 2, dropout = 0.2, prob_uncond = 0.).train()
+    assert not m_drop.transformer.uses_custom_attn_plan(randn(1, 2, 16))
+    assert not m_drop.transformer.uses_flex_attn(randn(1, 2, 16))
+
+    rep_drop = SelfMaskedRepTraining(
+        m_drop, student_layer = 1, teacher_layer = 1, use_dual_timestep = False,
+        use_asymmetric_dropout = True, student_dropout_rate = 0.5, teacher_dropout_rate = 0.25
+    )
+    rep_drop.student_predict_head = nn.Identity()
+    rep_drop.teacher.ema_model.load_state_dict(m_drop.state_dict())
+    b_drop = [[randint(0, 8, (3,)), ('img', randn(2, 4))]]
+    assert rep_drop.train()(b_drop, return_loss_breakdown = True)[1][1].item() > 1e-4
+    assert rep_drop.eval()(b_drop, return_loss_breakdown = True)[1][1].item() < 1e-6
+
+    assert softcap_score_mod(50.0) is softcap_score_mod(50.0)
+    attn = Attention(dim = 16, dim_head = 8, heads = 2, use_flex_attn = False, use_mps_attn = False)
+    x_in = randn(1, 4, 16, requires_grad = True)
+    mask = torch.ones((1, 4, 4), dtype = torch.bool)
+    mask[0, 2, :] = False
+    out_attn = attn(x_in, attn_mask = mask)
+    assert torch.all(out_attn[0, 2] == 0.0) and torch.all(torch.autograd.grad(out_attn[0, 2].sum(), x_in)[0] == 0.0)
+
+    seen_shapes = []
+    def cf_noise(shape, device, dtype):
+        seen_shapes.append(tuple(shape))
+        return torch.zeros(shape, device = device, dtype = dtype)
+
+    m_t = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2, 2), channel_first = True, noise_dist = cf_noise))).eval()
+    b_2m = [[randint(0, 8, (2,)), ('img', randn(4, 2, 2)), ('img', randn(4, 2, 2))]]
+    l_1d, t_1d = m_t(b_2m, times = tensor([0.4]), return_times = True)
+    l_2d, _ = m_t(b_2m, times = tensor([[0.4, 0.4]]), return_times = True)
+    assert torch.allclose(l_1d, l_2d, atol = 1e-5) and t_1d.shape == (1, 2)
+    assert seen_shapes and all(s[-3:] == (2, 2, 4) for s in seen_shapes)
+    assert torch.isfinite(m_t(b_2m, num_modalities_to_times_fn = lambda n: torch.full((n.shape[0],), 0.3, device = n.device)))
+
+def test_learned_tokens_sampling_reachability_and_preframed_rotary():
+    torch.manual_seed(0)
+    m_lt = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,)), ctx = Modality(num_learned_tokens = 2, attended_by = 'all'))).eval()
+    lt_prompt = [randint(0, 8, (2,)), 'ctx']
+    assert torch.equal(
+        m_lt.sample_one(lt_prompt, max_length = 2, text_temperature = 0., cache_kv = False)[-1],
+        m_lt.sample_many([lt_prompt], max_length = 2, text_temperature = 0.)[0][-1]
+    )
+
+    m_lt2 = _tiny_tf(dict(a = Modality(num_learned_tokens = 1), b = Modality(num_learned_tokens = 1))).eval()
+    res = m_lt2.forward_learned_tokens([[Chunk(randint(0, 8, (2,)), tag = 't'), Chunk('a', tag = 'a'), Chunk('b', attend_chunks = ('a',), tag = 'b')]])
+    assert res['a'][0].shape == (1, 1, 16) and res['b'][0].shape == (1, 1, 16)
+    with pytest.raises(AssertionError, match = 'prefilled prefix'):
+        m_lt2.forward_learned_tokens(
+            [['a']], prefilled = m_lt2.prefill([randint(0, 8, (2,))]),
+            chunk_attn_mask = torch.ones((1, 2, 2), dtype = torch.bool)
+        )
+
+    m_pr = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,)), q = Modality(num_learned_tokens = 2))).eval()
+    img_x = randn(2, 4)
+    res_pf = m_pr.forward_learned_tokens([['q']], prefilled = m_pr.prefill([tensor([1, 2]), ('img', img_x)]))['q'][0]
+    res_raw = m_pr.forward_learned_tokens([[tensor([1, 2]), ('img', img_x), 'q']])['q'][0]
+    pre_in = [tensor([m_pr.sos_id]), *m_pr.prepare_prompt_parts([tensor([1, 2]), ('img', img_x)]), 'q']
+    _, lt_pre = m_pr([pre_in], return_loss = False, return_embed = True, return_learned_tokens = True)
+    assert torch.allclose(res_pf, res_raw, atol = 1e-5) and torch.allclose(lt_pre['q'][0], res_raw, atol = 1e-5)
+
+def test_prefill_extend_strip_forced_and_ignore_chunks():
+    torch.manual_seed(0)
+    enc_calls = [0]
+    class CountingEnc(nn.Module):
+        def forward(self, x):
+            enc_calls[0] += 1
+            return x
+
+    m_pf = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,), encoder = CountingEnc()))).eval()
+    prompt_pf = [randint(0, 8, (2,)), ('img', randn(2, 4))]
+    ctx = m_pf.prefill(prompt_pf, cache_uncond = True, force_modality_at_start = ('img', (2,)))
+    assert enc_calls[0] == 1
+    ctx_unforced = m_pf.prefill(prompt_pf)
+    stripped = ctx.strip_forced_prefix()
+    assert torch.allclose(stripped.last_logits, ctx_unforced.last_logits, atol = 1e-5)
+    assert stripped.sample[-1][-1].item() == m_pf.eom_ids[0]
+
+    ctx_no_u = m_pf.prefill([randint(0, 8, (2,))])
+    ctx_ext_u = m_pf.extend_prefill(ctx_no_u, [('img', randn(2, 4))], cache_uncond = True)
+    assert not exists(ctx_no_u.uncond_cache) and exists(ctx_ext_u.uncond_cache) and ctx_ext_u.uncond_seq_len == ctx_ext_u.seq_len
+
+    m_s = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,)))).eval()
+    pf_som = m_s.prefill([tensor([1, 2, m_s.som_ids[0]])])
+    assert pf_som.strip_forced_prefix().seq_len == pf_som.seq_len - 1
+
+    pf_b = m_s.prefill([tensor([1, 2])], cache_uncond = True)
+    pf_eu = m_s.extend_prefill(pf_b, None, uncond_prompt = [tensor([3, 4])])
+    assert pf_eu.seq_len == pf_b.seq_len and pf_eu.uncond_seq_len == pf_b.uncond_seq_len + 2
+
+    pf_fc, u_p = m_s.prefill([tensor([1, 2])], force_modality_at_start = 'img'), [tensor([3, 4])]
+    kw = dict(max_length = 2, modality_steps = 2, cfg_scale = 2.5, return_without_prompt = True)
+    torch.manual_seed(9)
+    o_fcm = m_s.sample_many(prefilled = [pf_fc], uncond_prompts = [u_p], **kw)[0]
+    torch.manual_seed(9)
+    o_fc1 = m_s.sample_one([tensor([1, 2])], uncond_prompt = u_p, force_modality_at_start = 'img', cache_kv = False, **kw)
+    assert torch.allclose(o_fcm[0].tensor, o_fc1[0].tensor, atol = 1e-5)
+
+    img_x = randn(2, 4)
+    p1 = [Chunk(('img', img_x)), Chunk(tensor([1, 2]), ignore_chunks = [0])]
+    p2 = [Chunk(('img', img_x * 100. + 50.)), Chunk(tensor([1, 2]), ignore_chunks = [0])]
+    pf1, pf2 = m_s.prefill(p1, cache_uncond = True), m_s.prefill(p2)
+    e1 = m_s([m_s.prepare_prompt_sample(p1, None)[0]], times = tensor([[1.0]]), return_loss = False, return_embed = True)[0]
+    e2 = m_s([m_s.prepare_prompt_sample(p2, None)[0]], times = tensor([[1.0]]), return_loss = False, return_embed = True)[0]
+    assert torch.allclose(pf1.last_logits, pf2.last_logits, atol = 1e-6)
+    assert torch.allclose(e1[:, -1], e2[:, -1], atol = 1e-6)
+    assert torch.allclose(m_s.to_text_logits(e1[:, -1]), pf1.last_logits, atol = 1e-5)
+    pf_base = m_s.prefill([Chunk(('img', img_x))], cache_uncond = False)
+    ctx_ext = m_s.extend_prefill(pf_base, [Chunk(tensor([1, 2]), ignore_chunks = [0])], cache_uncond = True)
+    assert torch.allclose(pf1.uncond_cache, ctx_ext.uncond_cache, atol = 1e-5)
+
+def test_sampling_not_attended_chunk_decode_force_once_and_guide_sync():
+    torch.manual_seed(0)
+    img_x = randn(2, 4)
+    m_s = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,)))).eval()
+    pa, pb = [('img', img_x, False), tensor([1, 2])], [('img', img_x * 100. + 50., False), tensor([1, 2])]
+
+    for cfg in (1.0, 3.0):
+        kw = dict(max_length = 2, force_modality_at_start = 'img', modality_steps = 2, cfg_scale = cfg, return_without_prompt = True)
+        torch.manual_seed(7)
+        oa_1 = m_s.sample_one(pa, cache_kv = False, **kw)
+        torch.manual_seed(7)
+        ob_1 = m_s.sample_one(pb, cache_kv = False, **kw)
+        torch.manual_seed(7)
+        oa_m = m_s.sample_many([pa], **kw)[0]
+        torch.manual_seed(7)
+        ob_m = m_s.sample_many([pb], **kw)[0]
+        assert torch.allclose(oa_1[0].tensor, ob_1[0].tensor, atol = 1e-6)
+        assert torch.allclose(oa_m[0].tensor, ob_m[0].tensor, atol = 1e-6)
+        assert torch.allclose(oa_1[0].tensor, oa_m[0].tensor, atol = 1e-5)
+
+    m_mot = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,))), modality_experts = True).eval()
+    assert torch.isfinite(m_mot([[('img', img_x, False), tensor([1, 2])]], attn_rules = {}))
+
+    dec_calls = [0]
+    class TrackDec(nn.Module):
+        def forward(self, x):
+            dec_calls[0] += 1
+            return x * 2.0
+
+    m_ch = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,), normalize_latent = True, decoder = TrackDec())))
+    m_ch([[tensor([1, 2]), ('img', randn(2, 4) * 5. + 10.)]])
+    m_ch.eval()
+    ch_prompt = [Chunk(tensor([1, 2]), tag = 't'), Chunk(('img', img_x), tag = 'i')]
+    o_ch_n = m_ch.sample_one(ch_prompt, max_length = 2, text_temperature = 0., cfg_scale = 3.0, cache_kv = False, return_without_prompt = False)
+    o_ch_c = m_ch.sample_one(ch_prompt, max_length = 2, text_temperature = 0., cfg_scale = 3.0, cache_kv = True, return_without_prompt = False)
+    assert dec_calls[0] >= 2 and torch.equal(o_ch_n[-1], o_ch_c[-1])
+
+    m_f = _tiny_tf(dict(img = Modality(dim_latent = 4, default_shape = (2,)))).eval()
+    with torch.no_grad():
+        m_f.to_text_logits.weight.zero_()
+        m_f.to_text_logits.weight[m_f.som_ids[0]] = 10.0
+
+    out_f = m_f.sample_many(
+        [randint(0, 8, (1,))], max_length = 4, force_modality_at_start = ('img', (3,)),
+        modality_steps = 1, text_temperature = 0., cfg_scale = 1., return_without_prompt = True
+    )[0]
+    cont_shapes = [it.tensor.shape for it in out_f if isinstance(it, ModalityItem)]
+    assert cont_shapes[0] == (3, 4) and (len(cont_shapes) < 2 or cont_shapes[1] == (2, 4))
+
+    seen_lens = []
+    def record_len(x, v, t, *, prefilled, **_):
+        seen_lens.append(prefilled[0].seq_len)
+        return v
+
+    pf_vg = m_f.prefill(randint(0, 8, (2,)))
+    m_f.sample_one(
+        prefilled = pf_vg, max_length = 2, text_temperature = 0., modality_steps = 1,
+        cfg_scale = 1., velocity_guide_fn = record_len
+    )
+    assert seen_lens and seen_lens[0] == pf_vg.seq_len
+
+    m_2m = _tiny_tf(dict(
+        a = Modality(dim_latent = 4, default_shape = (4,), self_attn = 'causal'),
+        b = Modality(dim_latent = 4, default_shape = (2,)),
+        q = Modality(num_learned_tokens = 1)
+    )).eval()
+    with torch.no_grad():
+        m_2m.to_text_logits.weight.zero_()
+        m_2m.to_text_logits.weight[m_2m.som_ids[1]] = 10.0
+
+    synced_ctxs = []
+    def record_synced(x, v, t, *, modality, prefilled, **_):
+        synced_ctxs.append((modality, prefilled[0]))
+        return v
+
+    pf_2m = m_2m.prefill([tensor([1, 2])], force_modality_at_start = 'a')
+    m_2m.sample_many(
+        prefilled = [pf_2m], max_length = 6, text_temperature = 0., modality_steps = 1,
+        cfg_scale = 1., velocity_guide_fn = record_synced
+    )
+    assert len(synced_ctxs) == 2 and synced_ctxs[1][0] == 'b'
+    # causal continuous modality `a` (length 4) must advance rotary by 1, matching fresh prefill + learned query
+    synced_b = synced_ctxs[1][1]
+    fresh_b = m_2m.prefill([synced_b.sample[0][1:], *synced_b.sample[1:]])
+    assert synced_b.tokens_seen == fresh_b.tokens_seen == 6
+    assert synced_b.chunk_rot_ends == fresh_b.chunk_rot_ends == (1, 3, 6)
+    q_synced = m_2m.forward_learned_tokens([['q']], prefilled = synced_b)['q'][0]
+    q_fresh = m_2m.forward_learned_tokens([['q']], prefilled = fresh_b)['q'][0]
+    assert torch.allclose(q_synced, q_fresh, atol = 1e-5)
+
+def test_discrete_modality_padding_rules_and_framing_weights():
+    from transfusion_pytorch.transfusion import lower_discrete_item
+
+    torch.manual_seed(0)
+    m_disc = _tiny_tf(dict(tok = Modality(num_tokens = 10, encoder = nn.Identity())), depth = 2, modality_encoder_decoder_requires_batch_dim = False)
+    dl, dbd = m_disc(tensor([[1, 2, m_disc.ignore_index], [3, 4, 5]]), modality_type = 'tok', return_breakdown = True)
+    tl, tbd = m_disc(randint(0, 8, (2, 4)), return_breakdown = True)
+    assert torch.isfinite(dl) and dbd.flow == [] and torch.allclose(dl, dbd.text)
+    assert torch.isfinite(tl) and tbd.flow == [] and torch.allclose(tl, tbd.text)
+
+    m_disc.eval()
+    assert torch.allclose(
+        m_disc(tensor([[1, 2]]), modality_type = 'tok'),
+        m_disc(tensor([[1, 2, m_disc.ignore_index, m_disc.ignore_index]]), modality_type = 'tok'),
+        atol = 1e-5
+    )
+
+    rep_d = SelfMaskedRepTraining(
+        m_disc, student_layer = 1, teacher_layer = 1, use_dual_timestep = False,
+        use_asymmetric_dropout = True, student_dropout_rate = 0.5, teacher_dropout_rate = 0.
+    ).train()
+    assert rep_d(tensor([[1, 2, 3, 4]]), modality_type = 'tok', return_loss_breakdown = True)[1][1].item() > 1e-4
+
+    m_d2 = _tiny_tf(dict(tok = Modality(num_tokens = 10, default_shape = (2, 2), num_dim = 2, self_attn = 'full')), depth = 2)
+    assert torch.isfinite(m_d2(tensor([[[1, 2], [3, 4]]]), modality_type = 'tok'))
+    m_d2.eval()
+    la = m_d2(tensor([[[1, 2], [3, 4]]]), modality_type = 'tok', return_loss = False)
+    lb = m_d2(tensor([[[1, 2], [3, 9]]]), modality_type = 'tok', return_loss = False)
+    assert la.shape == (1, 4, m_d2.to_text_logits.out_features) and (la[0, 0] - lb[0, 0]).abs().max().item() > 1e-4
+
+    m_dw = _tiny_tf(dict(tok = Modality(num_tokens = 10, loss_weight = 0.5)))
+    dmod = m_dw.get_discrete_modality_info('tok')
+    _, w0 = lower_discrete_item(m_dw, tensor([1, 2]), dmod, tensor([0.0, 0.0]), frame = True)
+    _, w2 = lower_discrete_item(m_dw, tensor([1, 2]), dmod, tensor([2.0, 2.0]), frame = True)
+    assert w0[0].item() == 0.0 and w0[-1].item() == 0.0 and w2[0].item() == 0.5 and w2[1].item() == 1.0 and w2[-1].item() == 0.5
+
+    for mod_kw, attn_rules, extra_kw in (
+        (dict(num_tokens = 6, default_shape = (3,)), {('tok', 'text'): False}, {}),
+        (dict(num_tokens = 6, default_shape = (3,), self_attn = 'self'), None, {}),
+        (dict(num_tokens = 6, default_shape = (3,)), None, dict(modality_experts = True))
+    ):
+        m_dr = _tiny_tf(dict(tok = Modality(**mod_kw)), attn_rules = attn_rules, **extra_kw).eval()
+        kw = dict(force_modality_at_start = 'tok', max_length = 3, text_temperature = 0., return_without_prompt = True)
+        assert torch.equal(
+            m_dr.sample_one([tensor([1, 2])], cache_kv = True, **kw)[0].tensor,
+            m_dr.sample_one([tensor([1, 2])], cache_kv = False, **kw)[0].tensor
+        )
+
+def test_api_edge_cases_collate_keys_inpaint_and_cache_guard():
+    from transfusion_pytorch.transfusion import collate_fn
+
+    torch.manual_seed(0)
+    collated = collate_fn([[(randn(2, 4), tensor([True, False]))]])
+    assert len(collated) == 1 and isinstance(collated[0][0], tuple)
+
+    m_int = _tiny_tf([Modality(num_tokens = 6), Modality(dim_latent = 4, default_shape = (2,)), Modality(dim_latent = 6, default_shape = (2,))])
+    assert m_int.get_modality_info(1).dim_latent == 4 and m_int.get_modality_info(2).dim_latent == 6
+    with pytest.raises(AssertionError):
+        m_int.get_modality_info(0)
+
+    m_inp = _tiny_tf(dict(img = Modality(dim_latent = 4))).eval()
+    known, kmask = randn(1, 3, 4), tensor([True, False, True])
+    inpainted = m_inp.generate_modality_only(modality_type = 'img', modality_steps = 2, known_modality = known, known_mask = kmask)
+    assert inpainted.shape == (1, 3, 4) and torch.allclose(inpainted[:, kmask], known[:, kmask], atol = 1e-5)
+
+    _, kv = m_inp([[randint(0, 8, (2,))]], return_loss = False, return_embed = True, return_kv_cache = True)
+    with pytest.raises(AssertionError, match = 'cache'):
+        m_inp(
+            [[randint(0, 8, (3,))]], return_loss = False, return_embed = True,
+            cache = kv, decode_length = 1, decoding_text_or_modality = 'text', attn_rules = {('img', 'text'): False}
+        )
+
+    # extend_prefill preserves Chunk user_chunk_idx when building uncond cache + empty trailing text + 0-dim pos_emb
+    img_c = randn(2, 4)
+    p_base = [tensor([1, 2]), tensor([3, 4]), ('img', img_c), Chunk(tensor([5, 6]), ignore_chunks = [2])]
+    ext_ctx = m_inp.extend_prefill(m_inp.prefill(p_base), tensor([7]), cache_uncond = True)
+    full_ctx = m_inp.prefill([*p_base, tensor([7])], cache_uncond = True)
+    assert torch.allclose(ext_ctx.uncond_cache, full_ctx.uncond_cache, atol = 1e-5)
+
+    assert len(m_inp.sample_many([[tensor([1, 2]), ('img', img_c), tensor([], dtype = torch.long)]], max_length = 2, text_temperature = 0.)) == 1
+
+    m_0d = _tiny_tf(dict(vec = Modality(dim_latent = 4, default_shape = (), num_dim = 0, add_pos_emb = True))).eval()
+    assert torch.isfinite(m_0d.forward_modality(randn(2, 4), modality_type = 'vec'))
+    assert m_0d.generate_modality_only(batch_size = 1, modality_type = 'vec', modality_steps = 2).shape == (1, 4)

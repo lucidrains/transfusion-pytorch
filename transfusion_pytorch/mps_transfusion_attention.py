@@ -10,7 +10,7 @@ from torch import Tensor
 
 from torch_einops_utils.shape import shape, exists, default, divisible_by
 
-from .attn_rules import ROLE_PAD, ROLE_CAUSAL, ROLE_BIDIR, ROLE_NOISY
+from .attn_rules import ROLE_PAD, ROLE_CAUSAL, ROLE_BIDIR, ROLE_PREFIX_FRAME, ROLE_NOISY, ROLE_NOISY_CAUSAL
 from .triton_transfusion_attention import (
     MASK_NONE,
     MASK_CAUSAL,
@@ -304,10 +304,12 @@ constant constexpr uint MODE_CHUNK        = {MASK_CHUNK}u;
 constant constexpr uint MODE_DENSE        = {MASK_DENSE}u;
 
 constant constexpr int  BC_PAD_C          = {BC_PAD_BLOCK};
-constant constexpr int  ROLE_PAD_C        = {ROLE_PAD};
-constant constexpr int  ROLE_CAUSAL_C     = {ROLE_CAUSAL};
-constant constexpr int  ROLE_BIDIR_C      = {ROLE_BIDIR};
-constant constexpr int  ROLE_NOISY_C      = {ROLE_NOISY};
+constant constexpr int  ROLE_PAD_C          = {ROLE_PAD};
+constant constexpr int  ROLE_CAUSAL_C       = {ROLE_CAUSAL};
+constant constexpr int  ROLE_BIDIR_C        = {ROLE_BIDIR};
+constant constexpr int  ROLE_PREFIX_FRAME_C = {ROLE_PREFIX_FRAME};
+constant constexpr int  ROLE_NOISY_C        = {ROLE_NOISY};
+constant constexpr int  ROLE_NOISY_CAUSAL_C = {ROLE_NOISY_CAUSAL};
 
 constant constexpr uint MASK_MODE         = {spec.mask_mode}u;
 constant constexpr bool HAS_EXCLUDED      = {msl_bool(spec.has_excluded)};
@@ -621,7 +623,8 @@ inline bool eval_structured_pair(
     if (qm.ro == ROLE_PAD_C) return (q_g == k_pos);
     if (km.ro == ROLE_PAD_C) return false;
 
-    const bool q_noisy = (qm.ro == ROLE_NOISY_C), k_noisy = (km.ro == ROLE_NOISY_C);
+    const bool q_noisy = (qm.ro == ROLE_NOISY_C) || (qm.ro == ROLE_NOISY_CAUSAL_C);
+    const bool k_noisy = (km.ro == ROLE_NOISY_C) || (km.ro == ROLE_NOISY_CAUSAL_C);
     const bool same = (qm.ci == km.ci);
 
     const uint qi_s = (uint)max(qm.ci, 0), kj_s = (uint)max(km.ci, 0);
@@ -640,8 +643,8 @@ inline bool eval_structured_pair(
     }}
 
     if (q_noisy) {{
-        if (k_noisy) return same && cross;
-        if (same) return (km.ro == ROLE_CAUSAL_C) && cross;
+        if (k_noisy) return same && cross && ((qm.ro == ROLE_NOISY_C) || (k_pos <= q_g));
+        if (same) return (km.ro == ROLE_PREFIX_FRAME_C) && cross;
         return cross;
     }}
     if (k_noisy) return false;
@@ -898,16 +901,17 @@ inline void build_block_table_impl(
                     uint qi_s = (uint)max(qc0, 0), kj_s = (uint)max(kc0, 0);
                     ulong ca_off = (ulong)b * ((ulong)chunk_stride * chunk_stride) + (ulong)qi_s * chunk_stride + kj_s;
                     bool cross = (chunk_attn[ca_off] != 0);
+                    bool q_noisy = (qr0 == ROLE_NOISY_C) || (qr0 == ROLE_NOISY_CAUSAL_C);
+                    bool k_noisy = (kr0 == ROLE_NOISY_C) || (kr0 == ROLE_NOISY_CAUSAL_C);
                     if (qc0 != kc0) {{
-                        state = (kr0 == ROLE_NOISY_C || !cross) ? 0 : (tile_full_in ? 2 : 1);
+                        state = (k_noisy || !cross) ? 0 : (tile_full_in ? 2 : 1);
                     }} else if (!cross) {{
                         state = 0;
-                    }} else if (qr0 == ROLE_NOISY_C) {{
-                        bool ok = (kr0 == ROLE_NOISY_C) || (kr0 == ROLE_CAUSAL_C);
-                        state = ok ? (tile_full_in ? 2 : 1) : 0;
-                    }} else if (kr0 == ROLE_NOISY_C) {{
+                    }} else if (q_noisy && !k_noisy) {{
+                        state = (kr0 == ROLE_PREFIX_FRAME_C) ? (tile_full_in ? 2 : 1) : 0;
+                    }} else if (!q_noisy && k_noisy) {{
                         state = 0;
-                    }} else if (qr0 == ROLE_BIDIR_C && kr0 == ROLE_BIDIR_C) {{
+                    }} else if ((qr0 == ROLE_NOISY_C) || (qr0 == ROLE_BIDIR_C && kr0 == ROLE_BIDIR_C)) {{
                         state = tile_full_in ? 2 : 1;
                     }} else if (k_start > (q_end - 1u + q_offset)) {{
                         state = 0;
