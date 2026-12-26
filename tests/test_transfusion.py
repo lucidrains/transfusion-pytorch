@@ -4530,6 +4530,75 @@ def test_attention_residual_fast_matches_stacked_reference():
     for grad_fast, ref_h in zip(grads_fast, ref_hiddens):
         assert torch.allclose(grad_fast, ref_h.grad, atol = 1e-5)
 
+@pytest.mark.parametrize('dim,heads', ((16, 1), (16, 2), (16, 4), (24, 3), (16, 16)))
+def test_multihead_attention_residual_matches_reference(dim, heads):
+    torch.manual_seed(0)
+
+    attn_res = AttentionResidual(dim = dim, heads = heads)
+    assert attn_res.pseudo_queries.shape == ((dim,) if heads == 1 else (heads, dim))
+
+    # list input (forward_fast) vs vit-pytorch-style einsum reference
+    hiddens = [randn(2, 5, dim, requires_grad = True) for _ in range(4)]
+    dy = randn(2, 5, dim)
+    out_fast = attn_res(hiddens)
+    (out_fast * dy).sum().backward()
+    grads_fast = [h.grad.clone() for h in hiddens]
+    q_grad_fast = attn_res.pseudo_queries.grad.clone()
+    g_grad_fast = attn_res.norm_keys.gamma.grad.clone()
+
+    ref = deepcopy(attn_res)
+    ref.zero_grad()
+    ref_hiddens = [h.detach().clone().requires_grad_(True) for h in hiddens]
+    stacked = torch.stack(ref_hiddens, dim = 2)
+    keys = ref.norm_keys(stacked)
+    q = ref.pseudo_queries.unsqueeze(0) if heads == 1 else ref.pseudo_queries
+    sim = torch.einsum('b n l d, h d -> b n h l', keys, q) * ref.scale
+    vals = stacked.unflatten(-1, (heads, dim // heads))
+    out_ref = torch.einsum('b n h l, b n l h c -> b n h c', sim.softmax(dim = -1), vals).flatten(-2)
+    (out_ref * dy).sum().backward()
+
+    assert torch.allclose(out_fast, out_ref, atol = 1e-5)
+    assert torch.allclose(q_grad_fast, ref.pseudo_queries.grad, atol = 1e-5)
+    assert torch.allclose(g_grad_fast, ref.norm_keys.gamma.grad, atol = 1e-5)
+    for gf, rh in zip(grads_fast, ref_hiddens):
+        assert torch.allclose(gf, rh.grad, atol = 1e-5)
+
+    # stacked tensor input (..., K, D)
+    attn_res.zero_grad()
+    stacked_in = torch.stack([h.detach().clone() for h in hiddens], dim = 2).requires_grad_(True)
+    out_tensor = attn_res(stacked_in)
+    (out_tensor * dy).sum().backward()
+    assert torch.allclose(out_tensor, out_ref, atol = 1e-5)
+    assert torch.allclose(attn_res.pseudo_queries.grad, ref.pseudo_queries.grad, atol = 1e-5)
+    assert torch.allclose(stacked_in.grad, torch.stack([rh.grad for rh in ref_hiddens], dim = 2), atol = 1e-5)
+
+def test_transformer_and_transfusion_multihead_attn_res():
+    with pytest.raises(AssertionError):
+        AttentionResidual(dim = 16, heads = 3)
+    with pytest.raises(AssertionError):
+        Transformer(dim = 16, depth = 2, heads = 2, dim_head = 8, attn_res_heads = 3)
+
+    torch.manual_seed(0)
+    model = Transfusion(
+        num_text_tokens = 12,
+        dim_latent = 8,
+        channel_first_latent = False,
+        modality_default_shape = (2, 2),
+        modality_experts = True,
+        transformer = dict(dim = 32, depth = 3, heads = 4, dim_head = 8, attn_res_heads = 4, flash = False),
+    )
+    assert all(
+        ar.heads == 4 and ar.pseudo_queries.shape == (4, 32)
+        for _, _, _, ar_list in model.transformer.layers
+        for ar in ar_list
+    )
+    batch = [[torch.randint(0, 12, (4,)), randn(2, 2, 8)] for _ in range(2)]
+    loss = model(batch)
+    loss.backward()
+    for _, _, _, ar_list in model.transformer.layers:
+        for ar in ar_list:
+            assert ar.pseudo_queries.grad is not None and ar.pseudo_queries.grad.abs().sum() > 0
+
 def test_transformer_causal_mask_with_kv_cache_blocks_future_leakage():
     torch.manual_seed(0)
 
@@ -5659,3 +5728,146 @@ def test_api_edge_cases_collate_keys_inpaint_and_cache_guard():
     m_0d = _tiny_tf(dict(vec = Modality(dim_latent = 4, default_shape = (), num_dim = 0, add_pos_emb = True))).eval()
     assert torch.isfinite(m_0d.forward_modality(randn(2, 4), modality_type = 'vec'))
     assert m_0d.generate_modality_only(batch_size = 1, modality_type = 'vec', modality_steps = 2).shape == (1, 4)
+
+def test_return_intermediates_e2e():
+    from transfusion_pytorch import LayerIntermediates
+
+    torch.manual_seed(0)
+    depth, dim = 3, 32
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        block_causal = True,
+        prob_uncond = 0.,
+        modality_experts = ('img',),
+        modalities = dict(
+            img = Modality(dim_latent = 8, default_shape = (2, 2), num_dim = 2),
+            aud = Modality(dim_latent = 6, default_shape = (3,), num_dim = 1),
+            ord = Modality(num_tokens = 5, default_shape = (3,)),
+            cls = Modality(num_learned_tokens = 2),
+            reg = Modality(num_learned_tokens = 3, attended_by = 'all'),
+        ),
+        transformer = dict(dim = dim, depth = depth, heads = 4, dim_head = 8, attn_res_heads = 2, flash = False),
+    )
+
+    # B = 2 batch with repeated / variable-shape modalities, discrete tokens, C- & P-stream learned tokens, and a withheld image
+    batch = [
+        [
+            randint(0, 12, (4,)),
+            ('img', randn(2, 2, 8)),
+            'reg',
+            ('ord', randint(0, 5, (3,))),
+            randint(0, 12, (2,)),
+            ('img', randn(2, 3, 8), False),  # withheld -> in clean stream only, not noisy stream
+            'cls',
+        ],
+        [
+            ('aud', randn(5, 6)),
+            randint(0, 12, (3,)),
+            ('img', randn(2, 2, 8)),
+            'cls',
+        ],
+    ]
+
+    # 1. block-causal training with split_intermediates = True (default) vs split_intermediates = False
+    fixed_times = tensor([[0.3, 0.7], [0.4, 0.6]])
+    torch.manual_seed(11)
+    loss_s, inter = model(batch, times = fixed_times, return_intermediates = True)
+    torch.manual_seed(11)
+    loss_u, inter_raw = model(batch, times = fixed_times, return_intermediates = True, split_intermediates = False)
+
+    assert isinstance(inter, LayerIntermediates) and isinstance(inter_raw, LayerIntermediates)
+    assert torch.allclose(loss_s, loss_u, atol = 1e-6)
+    assert len(inter.hiddens) == depth and len(inter.all_hiddens) == depth + 1
+    assert inter_raw.modalities is None and inter_raw.noisy_modalities is None
+    assert torch.allclose(inter.last_hidden, inter_raw.last_hidden, atol = 1e-6)
+    for hs, hu in zip(inter.hiddens, inter_raw.hiddens):
+        assert torch.allclose(hs, hu, atol = 1e-6)
+
+    # verify per-batch, per-modality segmentation, payload lengths (no framing/pad), and pre-norm vs post-norm relation
+    assert len(inter.modalities) == 2 and inter.noisy_modalities is not None and len(inter.noisy_modalities) == 2
+    assert set(inter.modalities[0]) == {'text', 'img', 'reg', 'ord', 'cls'}
+    assert set(inter.modalities[1]) == {'aud', 'text', 'img', 'cls'}
+    assert [occ.last_hidden.shape for occ in inter.modalities[0]['text']] == [(4, dim), (2, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[0]['img']] == [(4, dim), (6, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[0]['ord']] == [(3, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[0]['reg']] == [(3, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[0]['cls']] == [(2, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[1]['aud']] == [(5, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[1]['text']] == [(3, dim)]
+    assert [occ.last_hidden.shape for occ in inter.modalities[1]['img']] == [(4, dim)]
+
+    # withheld img[1] in sample 0 is excluded from noisy stream; non-withheld continuous modalities appear in noisy_modalities
+    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[0]['img']] == [(4, dim)]
+    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[1]['aud']] == [(5, dim)]
+    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[1]['img']] == [(4, dim)]
+
+    # verify last layer before final norm (`hiddens[-1]`) vs after final norm (`last_hidden`) per MoT expert
+    img_exp = model.expert_key_to_id['img']
+    for b in range(2):
+        for key, occs in inter.modalities[b].items():
+            norm_layer = model.transformer.norm[img_exp if key == 'img' else 0]
+            for occ in occs:
+                assert len(occ.hiddens) == depth and len(occ.all_hiddens) == depth + 1
+                assert occ.initial_embeds.shape == occ.last_hidden.shape
+                assert torch.allclose(norm_layer(occ.hiddens[-1]), occ.last_hidden, atol = 1e-5)
+                assert not torch.allclose(occ.hiddens[-1], occ.last_hidden, atol = 1e-4)
+
+    # 2. autograd flows through segmented intermediates
+    model.zero_grad()
+    (inter.modalities[0]['img'][0].hiddens[1].sum() + inter.modalities[1]['aud'][0].last_hidden.sum()).backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.transformer.parameters())
+
+    # 3. compiled vs naive modality processing parity + block_causal = False (no noisy stream; t=1 removes RNG draw-order diff)
+    model.eval()
+    clean_times = torch.ones_like(fixed_times)
+    model.modality_processing = 'auto'
+    _, inter_comp = model(batch, times = clean_times, block_causal = False, return_intermediates = True)
+    model.modality_processing = 'naive'
+    _, inter_naive = model(batch, times = clean_times, block_causal = False, return_intermediates = True)
+    model.modality_processing = 'auto'
+
+    assert inter_comp.noisy_modalities is None and inter_naive.noisy_modalities is None
+    for b in range(2):
+        assert set(inter_comp.modalities[b]) == set(inter_naive.modalities[b])
+        for key in inter_comp.modalities[b]:
+            for oc, on in zip(inter_comp.modalities[b][key], inter_naive.modalities[b][key]):
+                assert torch.allclose(oc.last_hidden, on.last_hidden, atol = 1e-5)
+                assert torch.allclose(oc.hiddens[-1], on.hiddens[-1], atol = 1e-5)
+
+    # 4. return_loss = False, return_embed = True, and stop_at_layer (early exit -> last_hidden is None)
+    logits, inter_infer = model(batch, return_loss = False, return_intermediates = True)
+    assert logits.shape[0] == 2 and inter_infer.noisy_modalities is None
+    assert [occ.last_hidden.shape for occ in inter_infer.modalities[0]['img']] == [(4, dim), (6, dim)]
+
+    (emb, _), inter_emb = model(batch, return_embed = True, return_intermediates = True)
+    assert emb.shape[0] == 2 and [occ.last_hidden.shape for occ in inter_emb.modalities[0]['ord']] == [(3, dim)]
+
+    _, inter_early = model(batch, return_loss = False, stop_at_layer = 1, return_intermediates = True)
+    assert len(inter_early.hiddens) == 2 and inter_early.last_hidden is None
+    assert len(inter_early.modalities[0]['img'][0].hiddens) == 2 and inter_early.modalities[0]['img'][0].last_hidden is None
+
+    # 5. single-tensor fast paths (text, continuous modality, padded discrete) + legacy integer keys + Transformer direct
+    _, inter_txt = model(randint(0, 12, (2, 7)), return_intermediates = True)
+    assert len(inter_txt.modalities) == 2 and inter_txt.modalities[0]['text'][0].last_hidden.shape == (6, dim)
+
+    _, inter_mod = model(randn(2, 2, 2, 8), modality_type = 'img', return_intermediates = True)
+    assert inter_mod.modalities[0]['img'][0].last_hidden.shape == (4, dim)
+
+    disc_in = tensor([[1, 2, 3, model.ignore_index], [0, 4, model.ignore_index, model.ignore_index]])
+    _, inter_disc = model(disc_in, modality_type = 'ord', return_intermediates = True)
+    assert inter_disc.modalities[0]['ord'][0].last_hidden.shape == (3, dim)
+    assert inter_disc.modalities[1]['ord'][0].last_hidden.shape == (2, dim)
+
+    m_leg = Transfusion(
+        num_text_tokens = 10, dim_latent = (4, 6), modality_default_shape = ((2,), (3,)),
+        transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8, flash = False),
+    ).eval()
+    _, inter_leg = m_leg([[randint(0, 10, (3,)), (0, randn(2, 4)), (1, randn(3, 6))]], return_intermediates = True)
+    assert set(inter_leg.modalities[0]) == {'text', 0, 1}
+    assert inter_leg.modalities[0][0][0].last_hidden.shape == (2, 16)
+    assert inter_leg.modalities[0][1][0].last_hidden.shape == (3, 16)
+
+    out_t, inter_t = m_leg.transformer(randn(2, 5, 16), return_intermediates = True)
+    assert len(inter_t.hiddens) == 2 and torch.equal(inter_t.last_hidden, out_t)
+    assert torch.allclose(m_leg.transformer.norm[0](inter_t.hiddens[-1]), inter_t.last_hidden, atol = 1e-6)

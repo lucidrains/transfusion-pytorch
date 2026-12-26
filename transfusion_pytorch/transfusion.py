@@ -69,6 +69,28 @@ from .welford_normalizer import (
 )
 
 from .nim import get_nim_fast_ops, tensor_buffer
+from .slot_adanorm import (
+    SlotTimeCond,
+    ResolvedSlotCond,
+    resolve_slot_time_cond,
+    split_slot_cond_for_experts,
+    slot_adanorm_pre,
+    slot_adanorm_post
+)
+from .mps_fused_ops import (
+    can_use_mps_qk_rope,
+    mps_qk_rmsnorm_rope,
+    mps_rope_qk,
+    can_use_mps_attn_res,
+    mps_attention_residual
+)
+from .triton_fused_ops import (
+    can_use_triton_qk_rope,
+    triton_qk_rmsnorm_rope,
+    triton_rope_qk,
+    can_use_triton_attn_res,
+    triton_attention_residual
+)
 
 from .attn_rules import (
     ATTN_NONE,
@@ -215,6 +237,34 @@ class LossBreakdown(NamedTuple):
     flow: list[Scalar]
     velocity: list[Scalar] | None = None
     recon: list[Scalar] | None = None
+
+@dataclass
+class LayerIntermediates:
+    hiddens: list[Tensor] | None = None                                                 # all layer outputs before final norm (`hiddens[-1]` = last layer pre-norm)
+    last_hidden: Tensor | None = None                                                   # final layer output after final norm
+    initial_embeds: Tensor | None = None                                                # input embeddings before layer 0
+    modalities: list[dict[ModalityKey, list[LayerIntermediates]]] | None = None         # per-batch, grouped by modality -> occurrences
+    noisy_modalities: list[dict[ModalityKey, list[LayerIntermediates]]] | None = None   # block-causal noisy stream segments (when present)
+
+    @property
+    def all_hiddens(self) -> list[Tensor]:
+        return [*(self.hiddens or ()), *((self.last_hidden,) if exists(self.last_hidden) else ())]
+
+    def slice_span(self, b: int, start: int, end: int) -> LayerIntermediates:
+        return LayerIntermediates(
+            hiddens = [h[b, start:end] for h in self.hiddens] if exists(self.hiddens) else None,
+            last_hidden = self.last_hidden[b, start:end] if exists(self.last_hidden) else None,
+            initial_embeds = self.initial_embeds[b, start:end] if exists(self.initial_embeds) else None
+        )
+
+    def group_by_spans(self, spans_per_batch: list[list[tuple[ModalityKey, int, int]]]) -> list[dict[ModalityKey, list[LayerIntermediates]]]:
+        grouped: list[dict[ModalityKey, list[LayerIntermediates]]] = []
+        for b, spans in enumerate(spans_per_batch):
+            by_mod: dict[ModalityKey, list[LayerIntermediates]] = {}
+            for key, s, e in spans:
+                by_mod.setdefault(key, []).append(self.slice_span(b, s, e))
+            grouped.append(by_mod)
+        return grouped
 
 class ModalityInfo(NamedTuple):
     encoder: Module | None
@@ -369,13 +419,14 @@ def pack_optional(out, *optionals: tuple[bool, Any]):
     extras = tuple(val for include, val in optionals if include)
     return (out, *extras) if extras else out
 
-def unpack_transformer_out(out, need_hiddens: bool, return_kv_cache: bool):
-    if not need_hiddens and not return_kv_cache:
-        return out, None, None
+def unpack_transformer_out(out, need_hiddens: bool, return_kv_cache: bool, return_intermediates: bool = False):
+    if not need_hiddens and not return_kv_cache and not return_intermediates:
+        return out, None, None, None
     embed, *rest = out
     hiddens = rest.pop(0) if need_hiddens else None
     kv = rest.pop(0) if return_kv_cache else None
-    return embed, hiddens, kv
+    intermediates = rest.pop(0) if return_intermediates else None
+    return embed, hiddens, kv, intermediates
 
 def unpack_kv_cache(cache: Tensor | tuple[Tensor, int] | None) -> tuple[Tensor | None, int]:
     if is_tensor(cache):
@@ -1611,17 +1662,21 @@ def lower_discrete_item(
     dmod: DiscreteModalityInfo,
     loss_weight,
     *,
-    frame: bool
+    frame: bool,
+    return_frame_lens: bool = False
 ):
     weight, not_attended = normalize_item_spec(loss_weight)
     framed, prefix_len, suffix_len = frame_discrete_tokens(model, tokens, dmod, frame = frame)
 
+    def wrap(item):
+        return (item, prefix_len, suffix_len) if return_frame_lens else item
+
     if not_attended:
-        return (framed, False)
+        return wrap((framed, False))
 
     if not is_tensor(weight):
         eff_weight = weight * dmod.loss_weight
-        return (framed, eff_weight) if eff_weight != 1.0 else framed
+        return wrap((framed, eff_weight) if eff_weight != 1.0 else framed)
 
     payload_len = tokens.numel()
     assert weight.numel() == payload_len, \
@@ -1633,17 +1688,18 @@ def lower_discrete_item(
         frame_w = 0.0 if weight_is_zero(weight) else float(dmod.loss_weight)
         w = cat((torch.full((prefix_len,), frame_w), w, torch.full((suffix_len,), frame_w)))
 
-    return (framed, w)
+    return wrap((framed, w))
 
 def lower_modalities(
     model,
     modalities: list[ModalitySample],
     *,
     run_encoders: bool = True,
-    frame: bool = True
-) -> list[ModalitySample]:
+    frame: bool = True,
+    return_origins: bool = False
+):
     if model._is_legacy_modality_keys or not isinstance(modalities, list):
-        return modalities
+        return (modalities, None) if return_origins else modalities
 
     encoded = encode_discrete_batch(model, modalities) if run_encoders else modalities
 
@@ -1651,28 +1707,33 @@ def lower_modalities(
     #   - continuous: remap external key -> internal continuous slot (0 .. num_modalities - 1)
     #   - discrete: shift into disjoint token ranges and frame with [maybe meta + shape] [sod] ... [eod]
 
-    lowered = []
+    lowered, origins = [], ([] if return_origins else None)
 
     for sample in encoded:
-        new_sample = []
+        new_sample, sample_origins = [], ([] if return_origins else None)
 
         for item in sample:
             kind, tensor_val, target, loss_weight = model.parse_item(item)
 
             if kind == 'text':
-                new_sample.append(item)
-                continue
+                new_item, origin = item, ('text', 'text', 0, 0)
+            elif kind == 'continuous':
+                new_item = (target, tensor_val, loss_weight) if exists(loss_weight) else (target, tensor_val)
+                origin = ('continuous', model.continuous_id_to_key[target], 0, 0)
+            else:
+                dmod = model.get_discrete_modality_info(target)
+                new_item, pref_len, suff_len = lower_discrete_item(model, tensor_val, dmod, loss_weight, frame = frame, return_frame_lens = True)
+                origin = ('discrete', dmod.key, pref_len, suff_len)
 
-            if kind == 'continuous':
-                new_sample.append((target, tensor_val, loss_weight) if exists(loss_weight) else (target, tensor_val))
-                continue
-
-            dmod = model.get_discrete_modality_info(target)
-            new_sample.append(lower_discrete_item(model, tensor_val, dmod, loss_weight, frame = frame))
+            new_sample.append(new_item)
+            if return_origins:
+                sample_origins.append(origin)
 
         lowered.append(new_sample)
+        if return_origins:
+            origins.append(sample_origins)
 
-    return lowered
+    return (lowered, origins) if return_origins else lowered
 
 def get_discrete_modality_shape_from_seq(
     model,
@@ -1745,25 +1806,58 @@ class RandomFourierEmbed(Module):
         out = cat((t32.unsqueeze(-1), freqs.sin(), freqs.cos()), dim = -1)
         return out.to(self.weights.dtype)
 
-# lightweight rotary helpers (precompute paired cos/sin once per Transformer.forward)
+# lightweight rotary helpers (precompute cos/sin once per Transformer.forward)
 
-def _precompute_rotary(freqs: Tensor, seq_len: int) -> tuple[Tensor, Tensor, Tensor, Tensor]:
-    if freqs.ndim == 3:
-        freqs = freqs.unsqueeze(1)
-    if freqs.shape[-2] > seq_len:
-        freqs = freqs[..., -seq_len:, :]
+class _RotaryCache:
+    __slots__ = ('cos_f', 'sin_f', 'cos_flat', 'sin_flat', '_pairs')
 
-    freqs_f = freqs.float()
-    c1, c2 = freqs_f.cos().unflatten(-1, (-1, 2)).unbind(dim = -1)
-    s1, s2 = freqs_f.sin().unflatten(-1, (-1, 2)).unbind(dim = -1)
-    return c1, c2, s1, s2
+    def __init__(self, freqs: Tensor, seq_len: int):
+        if freqs.ndim == 3:
+            freqs = freqs.unsqueeze(1)
+        if freqs.shape[-2] > seq_len:
+            freqs = freqs[..., -seq_len:, :]
+
+        freqs_f = freqs.float()
+        self.cos_f = freqs_f.cos()
+        self.sin_f = freqs_f.sin()
+        self._pairs: tuple[Tensor, Tensor, Tensor, Tensor] | None = None
+
+        if self.cos_f.ndim == 2:
+            self.cos_flat = self.cos_f.unsqueeze(0).contiguous()
+            self.sin_flat = self.sin_f.unsqueeze(0).contiguous()
+        elif self.cos_f.ndim == 4 and self.cos_f.shape[1] == 1:
+            self.cos_flat = self.cos_f.squeeze(1).contiguous()
+            self.sin_flat = self.sin_f.squeeze(1).contiguous()
+        else:
+            self.cos_flat = None
+            self.sin_flat = None
+
+    def pairs(self) -> tuple[Tensor, Tensor, Tensor, Tensor]:
+        if not exists(self._pairs):
+            c1, c2 = self.cos_f.unflatten(-1, (-1, 2)).unbind(dim = -1)
+            s1, s2 = self.sin_f.unflatten(-1, (-1, 2)).unbind(dim = -1)
+            self._pairs = (c1, c2, s1, s2)
+        return self._pairs
+
+    def supports_fused(self, batch: int, seq_len: int, dim_head: int, device: torch.device) -> bool:
+        return (
+            exists(self.cos_flat)
+            and self.cos_flat.device == device
+            and self.cos_flat.shape[0] in (1, batch)
+            and self.cos_flat.shape[1] == seq_len
+            and divisible_by(self.cos_flat.shape[2], 2)
+            and self.cos_flat.shape[2] <= dim_head
+        )
+
+def _precompute_rotary(freqs: Tensor, seq_len: int) -> _RotaryCache:
+    return _RotaryCache(freqs, seq_len)
 
 def _apply_rotary_cos_sin(
-    rot: tuple[Tensor, Tensor, Tensor, Tensor],
+    rot: _RotaryCache | tuple[Tensor, Tensor, Tensor, Tensor],
     t: Tensor,
     out_dtype: torch.dtype
 ) -> Tensor:
-    c1, c2, s1, s2 = rot
+    c1, c2, s1, s2 = rot.pairs() if isinstance(rot, _RotaryCache) else rot
     rot_dim = c1.shape[-1] * 2
     t_rot = t if rot_dim == t.shape[-1] else t[..., :rot_dim]
 
@@ -1786,6 +1880,7 @@ class ExpertRoute(NamedTuple):
     batch_shape: tuple[int, int]
     uniform: bool = False
     is_sorted: bool = False
+    order_cpu: Tensor | None = None
 
     @classmethod
     def for_single(cls, expert_id: int, batch: int, seq_len: int) -> ExpertRoute:
@@ -1804,6 +1899,16 @@ class ExpertRoute(NamedTuple):
         if self.is_sorted:
             return flat.split(self.sizes, dim = 0)
         return flat.index_select(0, self.order).split(self.sizes, dim = 0)
+
+    def split_cpu(self, t: Tensor | None) -> tuple[Tensor | None, ...]:
+        if not exists(t) or (not self.is_sorted and not exists(self.order_cpu)):
+            return (None,) * len(self.active)
+        if self.uniform:
+            ordered = t if self.is_sorted else t.index_select(1, self.order_cpu)
+            return ordered.split(self.sizes, dim = 1)
+        flat = t.reshape(-1, *t.shape[2:])
+        ordered = flat if self.is_sorted else flat.index_select(0, self.order_cpu)
+        return ordered.split(self.sizes, dim = 0)
 
     def merge(self, outs: list[Tensor]) -> Tensor:
         if self.uniform:
@@ -1859,7 +1964,7 @@ def build_expert_route(
                 return ExpertRoute(single_exp, active, sizes, None, None, (b, n), uniform, True)
             if is_sorted:
                 return ExpertRoute(None, active, sizes, None, None, (b, n), uniform, True)
-            return ExpertRoute(None, active, sizes, order_cpu.to(target_device), inv_cpu.to(target_device), (b, n), uniform, False)
+            return ExpertRoute(None, active, sizes, order_cpu.to(target_device), inv_cpu.to(target_device), (b, n), uniform, False, order_cpu)
 
     counts = torch.bincount(src_cpu, minlength = num_experts).tolist()
     active = tuple((idx, c) for idx, c in enumerate(counts) if c > 0)
@@ -1875,7 +1980,7 @@ def build_expert_route(
     order_cpu = src_cpu.argsort(stable = True)
     inv_order_cpu = torch.empty_like(order_cpu)
     inv_order_cpu.scatter_(0, order_cpu, torch.arange(order_cpu.shape[0], dtype = torch.int64))
-    return ExpertRoute(None, active, sizes, order_cpu.to(target_device), inv_order_cpu.to(target_device), (b, n), uniform, False)
+    return ExpertRoute(None, active, sizes, order_cpu.to(target_device), inv_order_cpu.to(target_device), (b, n), uniform, False, order_cpu)
 
 def route_experts(
     x: Tensor,
@@ -1924,8 +2029,14 @@ class AdaNorm(Module):
         is_any_modality: Tensor | None = None,
         *,
         mode: Literal['pre', 'post'] = 'pre',
-        modality_only: bool = False
+        modality_only: bool = False,
+        _slot_cond: ResolvedSlotCond | None = None
     ) -> Tensor:
+        if exists(_slot_cond):
+            if mode == 'pre':
+                return slot_adanorm_pre(x, self.layernorm, self.layernorm_gamma, self.to_film, _slot_cond)
+            return slot_adanorm_post(x, self.layerscale, self.to_ada_ln_zero, _slot_cond)
+
         if mode == 'pre':
             x = self.layernorm(x)
             if not exists(cond):
@@ -1999,11 +2110,15 @@ class AdaptiveWrapper(Module):
         expert_ids: ExpertRoute | Int['b n'] | None = None,
         _cond_chunks: tuple[Tensor | None, ...] | None = None,
         _mod_chunks: tuple[Tensor | None, ...] | None = None,
+        _slot_cond: ResolvedSlotCond | None = None,
+        _slot_cond_chunks: tuple[ResolvedSlotCond, ...] | None = None,
         **kwargs
     ):
-        cond, is_any_modality, modality_only = normalize_adaptive_cond(
-            cond, is_any_modality, modality_only, check_xor = True
-        )
+        has_slot_cond = exists(_slot_cond) or exists(_slot_cond_chunks)
+        if not has_slot_cond:
+            cond, is_any_modality, modality_only = normalize_adaptive_cond(
+                cond, is_any_modality, modality_only, check_xor = True
+            )
 
         # single-expert fast path (no routing overhead or cond expansion)
 
@@ -2019,16 +2134,20 @@ class AdaptiveWrapper(Module):
 
         if not exists(route) or exists(route.single):
             norm = self.ada_norms[route.single if exists(route) else 0]
-            h = norm(x, cond, is_any_modality, mode = 'pre', modality_only = modality_only)
+            h = norm(x, cond, is_any_modality, mode = 'pre', modality_only = modality_only, _slot_cond = _slot_cond)
             out = self.fn(h, expert_ids = route, **kwargs) if exists(route) else self.fn(h, **kwargs)
-            return apply_post(out, lambda t: norm(t, cond, is_any_modality, mode = 'post', modality_only = modality_only))
+            return apply_post(out, lambda t: norm(t, cond, is_any_modality, mode = 'post', modality_only = modality_only, _slot_cond = _slot_cond))
 
-        if exists(_cond_chunks):
-            cond_c, mod_c = _cond_chunks, _mod_chunks
+        empty = (None,) * len(route.active)
+        if exists(_slot_cond_chunks) or exists(_slot_cond):
+            cond_c = mod_c = empty
+            slot_c = _slot_cond_chunks if exists(_slot_cond_chunks) else split_slot_cond_for_experts(_slot_cond, route)
+        elif exists(_cond_chunks):
+            cond_c, mod_c, slot_c = _cond_chunks, _mod_chunks, empty
         else:
             if exists(cond) and cond.shape[:-1] != x.shape[:-1] and not route.uniform:
                 cond = cond.expand(*x.shape[:-1], -1)
-            cond_c, mod_c = route.split(cond), route.split(is_any_modality)
+            cond_c, mod_c, slot_c = route.split(cond), route.split(is_any_modality), empty
 
         # fuse pre-AdaNorm -> FeedForward -> post-AdaNorm into a single expert permute/unpermute
 
@@ -2037,15 +2156,15 @@ class AdaptiveWrapper(Module):
             outs = []
             for i, (idx, _) in enumerate(route.active):
                 norm = self.ada_norms[idx]
-                h = norm(x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only)
+                h = norm(x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i])
                 h = self.fn.experts[idx](h)
-                outs.append(norm(h, cond_c[i], mod_c[i], mode = 'post', modality_only = modality_only))
+                outs.append(norm(h, cond_c[i], mod_c[i], mode = 'post', modality_only = modality_only, _slot_cond = slot_c[i]))
             return route.merge(outs)
 
         def apply_routed_norm(t: Tensor, mode: str) -> Tensor:
             chunks = route.split(t)
             return route.merge([
-                self.ada_norms[idx](chunks[i], cond_c[i], mod_c[i], mode = mode, modality_only = modality_only)
+                self.ada_norms[idx](chunks[i], cond_c[i], mod_c[i], mode = mode, modality_only = modality_only, _slot_cond = slot_c[i])
                 for i, (idx, _) in enumerate(route.active)
             ])
 
@@ -2067,42 +2186,59 @@ class RMSNorm(Module):
         return F.rms_norm(x, (self.dim,), (self.gamma + self.init_scale).to(x.dtype), eps = self.eps) # use unit offset from Ohad Rubin
 
 # attention residual
+# https://arxiv.org/abs/2603.15031 (Attention Residuals, Kimi)
+# https://arxiv.org/abs/2607.27230 (Multi-Head Attention Residuals, Luo et al.)
 
 def _rms_inv(x: Tensor, eps: float = 1e-6) -> Tensor:
     return torch.rsqrt(x.float().square().mean(dim = -1) + eps)
 
 class AttentionResidual(Module):
-    def __init__(self, dim):
+    def __init__(self, dim, heads = 1):
         super().__init__()
+        assert heads >= 1 and divisible_by(dim, heads), 'dim must be divisible by heads'
+        self.heads = heads
         self.scale = dim ** -0.5
         self.norm_keys = RMSNorm(dim)
-        self.pseudo_queries = nn.Parameter(torch.zeros(dim))
+        self.pseudo_queries = nn.Parameter(torch.zeros(dim) if heads == 1 else torch.zeros(heads, dim))
         nn.init.normal_(self.pseudo_queries, std = 0.02)
 
     def _proj_weight(self, dtype: torch.dtype) -> Tensor:
         return ((self.norm_keys.gamma.float() + self.norm_keys.init_scale) * self.pseudo_queries.float() * self.scale).to(dtype)
 
     def forward_fast(self, hiddens: list[Tensor], inv_rms_list: list[Tensor]) -> Tensor:
-        # exact algebraic factorization of AttentionResidual:
-        # dot(RMSNorm(h_k), q) * scale = (h_k @ ((gamma + init_scale) * q * scale)) * inv_rms_k
+        # exact algebraic factorization of (Multi-Head) AttentionResidual:
+        # dot(RMSNorm(h_k), q_r) * scale = (h_k @ ((gamma + init_scale) * q_r * scale)) * inv_rms_k
         # avoids O(L^2 B N D) stack + RMSNorm recomputation across transformer depth
         dtype = hiddens[0].dtype
         w = self._proj_weight(dtype)
-        sims = [torch.matmul(h, w).float() * inv_r for h, inv_r in zip(hiddens, inv_rms_list)]
+        if can_use_triton_attn_res(hiddens, w):
+            return triton_attention_residual(hiddens, inv_rms_list, w)
+        if can_use_mps_attn_res(hiddens, w):
+            return mps_attention_residual(hiddens, inv_rms_list, w)
+
+        lead, dim = hiddens[0].shape[:-1], hiddens[0].shape[-1]
+        w_t = w.reshape(self.heads, dim).transpose(0, 1)
+        sims = [torch.matmul(h, w_t).float() * inv_r.unsqueeze(-1) for h, inv_r in zip(hiddens, inv_rms_list)]
         attn = stack(sims, dim = -1).softmax(dim = -1).to(dtype)
-        out = attn[..., 0:1] * hiddens[0]
+
+        head_dim = dim // self.heads
+        out = attn[..., 0:1] * hiddens[0].view(*lead, self.heads, head_dim)
         for k in range(1, len(hiddens)):
-            out = out + attn[..., k : k + 1] * hiddens[k]
-        return out
+            out = out + attn[..., k : k + 1] * hiddens[k].view(*lead, self.heads, head_dim)
+        return out.reshape(*lead, dim)
 
     def forward(self, hiddens):
         if isinstance(hiddens, list):
             return self.forward_fast(hiddens, [_rms_inv(h, self.norm_keys.eps) for h in hiddens])
 
         dtype = hiddens.dtype
-        sim = torch.matmul(hiddens, self._proj_weight(dtype)).float() * _rms_inv(hiddens, self.norm_keys.eps)
-        attn = sim.softmax(dim = -1).to(dtype)
-        return torch.matmul(attn.unsqueeze(-2), hiddens).squeeze(-2)
+        lead_k, dim = hiddens.shape[:-1], hiddens.shape[-1]
+        w_t = self._proj_weight(dtype).reshape(self.heads, dim).transpose(0, 1)
+        sim = torch.matmul(hiddens, w_t).float() * _rms_inv(hiddens, self.norm_keys.eps).unsqueeze(-1)
+        attn = sim.softmax(dim = -2).to(dtype)
+        h_split = hiddens.view(*lead_k, self.heads, dim // self.heads)
+        out = torch.matmul(attn.transpose(-1, -2).unsqueeze(-2), h_split.transpose(-2, -3)).squeeze(-2)
+        return out.reshape(*lead_k[:-1], dim)
 
 class GEGLU(Module):
     def forward(self, x):
@@ -2131,28 +2267,66 @@ class FeedForward(Module):
 
 AttnBackend = Literal['default', 'flex', 'triton', 'mps', 'flash']
 
+def _auto_flash_flags() -> tuple[bool, bool, bool]:
+    use_triton = HAS_TRITON and (torch.cuda.is_available() or (hasattr(torch, 'xpu') and torch.xpu.is_available()))
+    use_mps = is_mps_transfusion_available()
+    use_flex = (not use_triton) and torch.cuda.is_available() and exists(flex_attention)
+    return use_flex, use_triton, use_mps
+
 def resolve_attn_backend(
     attn_backend: AttnBackend | None = None,
-    use_flex_attn: bool = False,
-    use_triton_attn: bool = False,
-    use_mps_attn: bool = False
+    use_flex_attn: bool | None = None,
+    use_triton_attn: bool | None = None,
+    use_mps_attn: bool | None = None,
+    flash: bool | None = None
 ) -> tuple[bool, bool, bool]:
+    if exists(flash):
+        assert not exists(attn_backend) and not (bool(use_flex_attn) or bool(use_triton_attn) or bool(use_mps_attn)), \
+            'pass either `flash` or `attn_backend`/`use_flex_attn`/`use_triton_attn`/`use_mps_attn`, not both'
+        attn_backend = 'flash' if flash else 'default'
+
     if exists(attn_backend):
         assert attn_backend in ('default', 'flex', 'triton', 'mps', 'flash'), \
             f'unknown attn_backend {attn_backend!r}, expected "default", "flex", "triton", "mps", or "flash"'
-        assert not (use_flex_attn or use_triton_attn or use_mps_attn), \
+        assert not (bool(use_flex_attn) or bool(use_triton_attn) or bool(use_mps_attn)), \
             'pass either `attn_backend` or `use_flex_attn`/`use_triton_attn`/`use_mps_attn`, not both'
         if attn_backend == 'flash':
-            use_flex_attn, use_triton_attn, use_mps_attn = False, HAS_TRITON, is_mps_transfusion_available()
+            use_flex, use_triton, use_mps = _auto_flash_flags()
         else:
-            use_flex_attn, use_triton_attn, use_mps_attn = (attn_backend == 'flex'), (attn_backend == 'triton'), (attn_backend == 'mps')
+            use_flex, use_triton, use_mps = (attn_backend == 'flex'), (attn_backend == 'triton'), (attn_backend == 'mps')
     else:
-        assert not (use_flex_attn and (use_triton_attn or use_mps_attn)), 'cannot enable `use_flex_attn` alongside `use_triton_attn` or `use_mps_attn`'
+        explicit_flex, explicit_triton, explicit_mps = bool(use_flex_attn), bool(use_triton_attn), bool(use_mps_attn)
+        assert not (explicit_flex and (explicit_triton or explicit_mps)), 'cannot enable `use_flex_attn` alongside `use_triton_attn` or `use_mps_attn`'
+        if explicit_flex:
+            use_flex, use_triton, use_mps = True, False, False
+        elif explicit_triton or explicit_mps:
+            use_flex, use_triton, use_mps = False, explicit_triton, explicit_mps
+        else:
+            auto_flex, auto_triton, auto_mps = _auto_flash_flags()
+            use_flex = default(use_flex_attn, auto_flex)
+            use_triton = default(use_triton_attn, auto_triton)
+            use_mps = default(use_mps_attn, auto_mps)
 
-    assert not (use_flex_attn and not exists(flex_attention)), 'flex attention is only available on torch 2.5.0 (nightly) onwards'
-    assert not (use_triton_attn and not HAS_TRITON), 'triton is required when `use_triton_attn = True`'
-    assert not (use_mps_attn and not is_mps_transfusion_available()), 'MPS with torch.mps.compile_shader is required when `use_mps_attn = True`'
-    return use_flex_attn, use_triton_attn, use_mps_attn
+    assert not (use_flex and not exists(flex_attention)), 'flex attention is only available on torch 2.5.0 (nightly) onwards'
+    assert not (use_triton and not HAS_TRITON), 'triton is required when `use_triton_attn = True`'
+    assert not (use_mps and not is_mps_transfusion_available()), 'MPS with torch.mps.compile_shader is required when `use_mps_attn = True`'
+    return use_flex, use_triton, use_mps
+
+def _pick_fused_qk_rope(x: Tensor, dh: int, dtype: torch.dtype):
+    if can_use_triton_qk_rope(x, dh, dtype):
+        return triton_qk_rmsnorm_rope
+    if can_use_mps_qk_rope(x, dh, dtype):
+        return mps_qk_rmsnorm_rope
+    return None
+
+def _pick_fused_rope(q: Tensor, k: Tensor):
+    if k.dtype != q.dtype:
+        return None
+    if can_use_triton_qk_rope(q, q.shape[-1]):
+        return triton_rope_qk
+    if can_use_mps_qk_rope(q, q.shape[-1]):
+        return mps_rope_qk
+    return None
 
 class AttnExpert(Module):
     def __init__(
@@ -2191,6 +2365,16 @@ class AttnExpert(Module):
         q, k, v = self._project_qkv(x)
         return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
+    def qkv_tuple_fused(self, x: Tensor, rot: _RotaryCache | None, qk_rope_fn) -> tuple[Tensor, Tensor, Tensor]:
+        b, n, _ = x.shape
+        q_g = (self.q_norm.gamma + self.q_norm.init_scale) if self.qk_rmsnorm else None
+        k_g = (self.k_norm.gamma + self.k_norm.init_scale) if self.qk_rmsnorm else None
+        eps = self.q_norm.eps if self.qk_rmsnorm else 1e-6
+        cos, sin = (rot.cos_flat, rot.sin_flat) if exists(rot) else (None, None)
+        q, k = qk_rope_fn(self.to_qk(x), q_g, k_g, cos, sin, heads = self.heads, dim_head = self.dim_head, eps = eps)
+        v = self.to_v(x).view(b, n, self.heads, self.dim_head).transpose(1, 2)
+        return q, k, v
+
     def forward(self, x: Tensor, *, mode: Literal['qkv', 'gates', 'val_res', 'out'] = 'qkv') -> Tensor:
         if mode == 'qkv':
             return stack(self._project_qkv(x), dim = -3)
@@ -2208,10 +2392,11 @@ class Attention(Module):
         heads = 8,
         dropout = 0.,
         softcap_value = 50.,
-        use_flex_attn = False,
-        use_triton_attn = False,
-        use_mps_attn = False,
+        use_flex_attn: bool | None = None,
+        use_triton_attn: bool | None = None,
+        use_mps_attn: bool | None = None,
         attn_backend: AttnBackend | None = None,
+        flash: bool | None = None,
         gate_values = True,
         laser = False,
         laser_softclamp_value = 15.,
@@ -2224,7 +2409,7 @@ class Attention(Module):
         self.gate_values = gate_values
         self.learned_value_residual_mix = learned_value_residual_mix
 
-        use_flex_attn, use_triton_attn, use_mps_attn = resolve_attn_backend(attn_backend, use_flex_attn, use_triton_attn, use_mps_attn)
+        use_flex_attn, use_triton_attn, use_mps_attn = resolve_attn_backend(attn_backend, use_flex_attn, use_triton_attn, use_mps_attn, flash = flash)
         self.use_flex_attn = use_flex_attn
         self.use_triton_attn = use_triton_attn
         self.use_mps_attn = use_mps_attn
@@ -2253,7 +2438,7 @@ class Attention(Module):
         self,
         x,
         attn_mask: Tensor | None = None, # for manual masking
-        rotary_emb: Tensor | tuple[Tensor, ...] | None = None,
+        rotary_emb: Tensor | _RotaryCache | tuple[Tensor, ...] | None = None,
         cache: Tensor | None = None,
         causal = False,
         block_mask = None, # only passed in for flex attention
@@ -2293,8 +2478,21 @@ class Attention(Module):
         elif isinstance(expert_ids, ExpertRoute) and exists(expert_ids.single):
             single_expert = self.experts[expert_ids.single]
 
+        rot = None
+        if exists(rotary_emb):
+            rot = rotary_emb if isinstance(rotary_emb, (_RotaryCache, tuple)) else _precompute_rotary(rotary_emb, n)
+
+        used_fused_rope = False
         if exists(single_expert):
-            q, k, v = single_expert.qkv_tuple(x)
+            dh = single_expert.dim_head
+            eff_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else x.dtype
+            rot_ok = not exists(rot) or (isinstance(rot, _RotaryCache) and rot.supports_fused(b, n, dh, device))
+            fused_qk_fn = _pick_fused_qk_rope(x, dh, eff_dtype) if rot_ok else None
+            if exists(fused_qk_fn):
+                q, k, v = single_expert.qkv_tuple_fused(x, rot, fused_qk_fn)
+                used_fused_rope = exists(rot)
+            else:
+                q, k, v = single_expert.qkv_tuple(x)
         else:
             qkv = route_experts(x, self.experts, expert_ids, mode = 'qkv')
             q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(dim = 0)
@@ -2313,10 +2511,15 @@ class Attention(Module):
 
         # rotary embeddings
 
-        if exists(rotary_emb):
-            rot = rotary_emb if isinstance(rotary_emb, tuple) else _precompute_rotary(rotary_emb, q.shape[-2])
-            q = _apply_rotary_cos_sin(rot, q, v.dtype)
-            k = _apply_rotary_cos_sin(rot, k, v.dtype)
+        if exists(rot) and not used_fused_rope:
+            fused_rope_fn = _pick_fused_rope(q, k) if (isinstance(rot, _RotaryCache) and rot.supports_fused(b, q.shape[-2], q.shape[-1], device)) else None
+            if exists(fused_rope_fn):
+                q, k = fused_rope_fn(q, k, rot.cos_flat, rot.sin_flat)
+                if q.dtype != v.dtype:
+                    q, k = q.to(v.dtype), k.to(v.dtype)
+            else:
+                q = _apply_rotary_cos_sin(rot, q, v.dtype)
+                k = _apply_rotary_cos_sin(rot, k, v.dtype)
         elif q.dtype != v.dtype or k.dtype != v.dtype:
             q, k = q.to(v.dtype), k.to(v.dtype)
 
@@ -2473,19 +2676,22 @@ class Transformer(Module):
         ff_kwargs: dict = dict(),
         attn_laser = False,
         unet_skips = True,
-        use_flex_attn = False,
-        use_triton_attn = False,
-        use_mps_attn = False,
+        use_flex_attn: bool | None = None,
+        use_triton_attn: bool | None = None,
+        use_mps_attn: bool | None = None,
         attn_backend: AttnBackend | None = None,
+        flash: bool | None = None,
         qk_rmsnorm = True,
         use_value_residual = False,
+        attn_res_heads: int = 1,
         num_experts: int = 1
     ):
         super().__init__()
 
         assert depth > 0, '`depth` must be > 0'
         assert num_experts >= 1, '`num_experts` must be >= 1'
-        use_flex_attn, use_triton_attn, use_mps_attn = resolve_attn_backend(attn_backend, use_flex_attn, use_triton_attn, use_mps_attn)
+        assert attn_res_heads >= 1 and divisible_by(dim, attn_res_heads), '`dim` must be divisible by `attn_res_heads`'
+        use_flex_attn, use_triton_attn, use_mps_attn = resolve_attn_backend(attn_backend, use_flex_attn, use_triton_attn, use_mps_attn, flash = flash)
         self.use_flex_attn = use_flex_attn
         self.use_triton_attn = use_triton_attn
         self.use_mps_attn = use_mps_attn
@@ -2521,7 +2727,7 @@ class Transformer(Module):
             attn = AdaptiveWrapper(attn, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
             ff = AdaptiveWrapper(ff, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
 
-            attn_res = ModuleList([AttentionResidual(dim = dim) for _ in range(num_experts)])
+            attn_res = ModuleList([AttentionResidual(dim = dim, heads = attn_res_heads) for _ in range(num_experts)])
 
             layers.append(ModuleList([skip_proj, attn, ff, attn_res]))
 
@@ -2608,9 +2814,11 @@ class Transformer(Module):
         causal_mask = False,
         return_hiddens = False,
         return_kv_cache = False,
+        return_intermediates = False,
         stop_at_layer: int | None = None,
         expert_ids: ExpertRoute | Int['b _'] | None = None,
-        _kv_workspace: tuple[Tensor, int] | None = None
+        _kv_workspace: tuple[Tensor, int] | None = None,
+        slot_time_cond: SlotTimeCond | None = None
     ):
         batch, seq_len = x.shape[0], x.shape[1]
         device = x.device
@@ -2655,8 +2863,12 @@ class Transformer(Module):
         # handle time
 
         cond = None
+        resolved_slot_cond = None
+        use_slot_cond = exists(slot_time_cond) and not is_decoding_with_cache and not modality_only
 
-        if exists(times):
+        if use_slot_cond:
+            resolved_slot_cond = resolve_slot_time_cond(slot_time_cond, self.to_time_cond)
+        elif exists(times):
             if times.ndim == 0:
                 times = times.reshape(1, 1)
 
@@ -2740,28 +2952,23 @@ class Transformer(Module):
 
         # normalize & pre-split adaptive conditioning once for multi-expert MoT
 
-        eff_cond, eff_is_mod, eff_mod_only = normalize_adaptive_cond(cond, is_any_modality, modality_only)
-
         multi_expert = exists(expert_route) and not exists(expert_route.single)
-        if multi_expert:
-            split_cond = eff_cond
-            if exists(split_cond) and split_cond.shape[:-1] != x.shape[:-1] and not expert_route.uniform:
-                split_cond = split_cond.expand(*x.shape[:-1], -1)
-            cond_chunks = expert_route.split(split_cond)
-            mod_chunks = expert_route.split(eff_is_mod)
+        adaptive_kwargs = dict(expert_ids = expert_route)
+
+        if exists(resolved_slot_cond):
+            if multi_expert:
+                adaptive_kwargs['_slot_cond_chunks'] = split_slot_cond_for_experts(resolved_slot_cond, expert_route)
+            else:
+                adaptive_kwargs['_slot_cond'] = resolved_slot_cond
         else:
-            cond_chunks = mod_chunks = None
+            eff_cond, eff_is_mod, eff_mod_only = normalize_adaptive_cond(cond, is_any_modality, modality_only)
+            adaptive_kwargs.update(cond = eff_cond, modality_only = eff_mod_only, is_any_modality = eff_is_mod)
 
-        # adaptive layernorm kwargs, which handles text and modality tokens differently
-
-        adaptive_kwargs = dict(
-            cond = eff_cond,
-            modality_only = eff_mod_only,
-            is_any_modality = eff_is_mod,
-            expert_ids = expert_route,
-            _cond_chunks = cond_chunks,
-            _mod_chunks = mod_chunks
-        )
+            if multi_expert:
+                split_cond = eff_cond
+                if exists(split_cond) and split_cond.shape[:-1] != x.shape[:-1] and not expert_route.uniform:
+                    split_cond = split_cond.expand(*x.shape[:-1], -1)
+                adaptive_kwargs.update(_cond_chunks = expert_route.split(split_cond), _mod_chunks = expert_route.split(eff_is_mod))
 
         # handle cache / preallocated workspace
 
@@ -2774,6 +2981,8 @@ class Transformer(Module):
         value_residual = None
 
         new_cache = [] if return_kv_cache else None
+        initial_embeds = x if return_intermediates else None
+        layer_hiddens = [] if return_intermediates else None
         hiddens = [x]
         inv_rms_list = [_rms_inv(x)]
         if multi_expert:
@@ -2834,6 +3043,8 @@ class Transformer(Module):
             hiddens.append(x)
 
             if early_stop and ind == stop_at_layer:
+                if return_intermediates:
+                    layer_hiddens.append(x)
                 break
 
             inv_rms = _rms_inv(x)
@@ -2850,6 +3061,9 @@ class Transformer(Module):
                     outs.append(attn_res[idx].forward_fast(expert_hiddens[i], expert_inv_rms[i]))
                 x = expert_route.merge(outs)
 
+            if return_intermediates:
+                layer_hiddens.append(x)
+
         if not early_stop:
             assert len(skips) == 0
             x = self.norm[single_expert_idx](x) if not multi_expert else route_experts(x, self.norm, expert_route)
@@ -2860,10 +3074,17 @@ class Transformer(Module):
         if return_hiddens:
             hiddens = hiddens[1:]
 
+        intermediates = LayerIntermediates(
+            hiddens = layer_hiddens,
+            last_hidden = None if early_stop else out,
+            initial_embeds = initial_embeds
+        ) if return_intermediates else None
+
         return pack_optional(
             out,
             (return_hiddens, hiddens),
-            (return_kv_cache, stack(new_cache) if return_kv_cache else None)
+            (return_kv_cache, stack(new_cache) if return_kv_cache else None),
+            (return_intermediates, intermediates)
         )
 
 # classes
@@ -3244,7 +3465,8 @@ class Transfusion(Module):
         block_causal_context_noise: float = 0., # uniform context-stream noise range delta in [0, 1): samples t_c ~ U(1 - delta, 1) on past context blocks during training
         block_causal_context_clean_prob: float = 0.5, # fraction of past context blocks kept exact clean (t_c = 1.) when `block_causal_context_noise > 0`
         xm_candidates: int = 1, # explorative modeling (Gladstone et al. https://arxiv.org/abs/2607.27372) - best of K noise candidates per block in block-causal transfusion
-        xm_antithetic_noise: bool = True # antithetic noise pairing (+z, -z) (Jia et al. https://arxiv.org/abs/2506.06185) across XM candidates to remove Gaussian norm bias
+        xm_antithetic_noise: bool = True, # antithetic noise pairing (+z, -z) (Jia et al. https://arxiv.org/abs/2506.06185) across XM candidates to remove Gaussian norm bias
+        flash: bool | None = None # shorthand to auto-select the best flash attention backend (triton / mps / flex) or disable with flash = False
     ):
         super().__init__()
 
@@ -3292,10 +3514,15 @@ class Transfusion(Module):
             if exists(user_num_experts):
                 assert user_num_experts >= self.num_experts, \
                     f'Transformer `num_experts` ({user_num_experts}) must be >= required experts ({self.num_experts}: {self.expert_keys})'
+            if exists(flash):
+                assert 'flash' not in transformer_kwargs, 'pass `flash` either on `Transfusion` or inside `transformer`, not both'
+                transformer_kwargs['flash'] = flash
             transformer = Transformer(num_experts = default(user_num_experts, self.num_experts), **transformer_kwargs)
         else:
             assert transformer.num_experts >= self.num_experts, \
                 f'Transformer has {transformer.num_experts} experts, but modalities require {self.num_experts} ({self.expert_keys})'
+            if exists(flash):
+                transformer.attn_backend = 'flash' if flash else 'default'
 
         self.transformer = transformer
         self.dim = dim
@@ -6166,6 +6393,8 @@ class Transfusion(Module):
         return_kv_cache: bool = False,
         return_times: bool = False,
         return_breakdown: bool = False,
+        return_intermediates: bool = False,
+        inter_spans: list[list[tuple[ModalityKey, int, int]]] | None = None,
         stop_at_layer: int | None = None,
         _only_last_logit: bool = False
     ):
@@ -6175,7 +6404,7 @@ class Transfusion(Module):
 
         seq_len = tokens.shape[1]
         rotary_emb = self.rotary_emb(torch.arange(tokens_seen, tokens_seen + seq_len, device = device))
-        need_hiddens = return_hiddens or exists(stop_at_layer)
+        need_hiddens = return_hiddens or (exists(stop_at_layer) and not return_intermediates)
 
         attn_mask = None
         if exists(key_mask) and not exists(raw_cache):
@@ -6195,15 +6424,23 @@ class Transfusion(Module):
             decode_length = seq_len if exists(raw_cache) else None,
             return_kv_cache = return_kv_cache,
             return_hiddens = need_hiddens,
+            return_intermediates = return_intermediates,
             stop_at_layer = stop_at_layer,
             expert_ids = expert_ids
         )
 
-        embed, hiddens, raw_kv = unpack_transformer_out(transformer_out, need_hiddens, return_kv_cache)
+        embed, hiddens, raw_kv, intermediates = unpack_transformer_out(transformer_out, need_hiddens, return_kv_cache, return_intermediates)
         kv_cache = (raw_kv, tokens_seen + seq_len) if return_kv_cache else None
 
+        if return_intermediates and exists(inter_spans):
+            intermediates.modalities = intermediates.group_by_spans(inter_spans)
+
         if exists(stop_at_layer):
-            return self.zero, hiddens
+            return pack_optional(
+                self.zero,
+                (need_hiddens, hiddens),
+                (return_intermediates, intermediates)
+            )
 
         def project_logits(h: Tensor, slice_vocab: bool) -> Tensor:
             if slice_vocab and exists(vocab_limit):
@@ -6216,7 +6453,8 @@ class Transfusion(Module):
                 out,
                 (return_kv_cache, kv_cache),
                 (return_hiddens, hiddens),
-                (return_times, None)
+                (return_times, None),
+                (return_intermediates, intermediates)
             )
 
         logits = project_logits(embed, True)
@@ -6229,7 +6467,8 @@ class Transfusion(Module):
             loss,
             (return_breakdown, breakdown),
             (return_hiddens, hiddens),
-            (return_times, None)
+            (return_times, None),
+            (return_intermediates, intermediates)
         )
 
     @typecheck
@@ -6242,6 +6481,8 @@ class Transfusion(Module):
         return_hiddens = False,
         return_kv_cache = False,
         return_times = False,
+        return_intermediates = False,
+        split_intermediates = True,
         stop_at_layer: int | None = None,
         _only_last_logit: bool = False,
         return_breakdown = False,
@@ -6257,12 +6498,14 @@ class Transfusion(Module):
             text, labels = text[:, :-1], text[:, 1:]
             record_all_token_align(dual_timestep_ctx, text != self.ignore_index)
 
+        inter_spans = [[('text', 0, text.shape[1])] for _ in range(text.shape[0])] if (return_intermediates and split_intermediates) else None
         return self._forward_ar_tokens(
             text, labels,
             cache = cache, vocab_limit = self.num_text_tokens,
             return_loss = return_loss, return_embed = return_embed,
             return_hiddens = return_hiddens, return_kv_cache = return_kv_cache,
             return_times = return_times, return_breakdown = return_breakdown,
+            return_intermediates = return_intermediates, inter_spans = inter_spans,
             stop_at_layer = stop_at_layer, _only_last_logit = _only_last_logit
         )
 
@@ -6312,6 +6555,8 @@ class Transfusion(Module):
         return_loss_breakdown = False,
         return_hiddens = False,
         return_times = False,
+        return_intermediates = False,
+        split_intermediates = True,
         stop_at_layer: int | None = None,
         dual_timestep_ctx: DualTimestepContext | None = None,
         _cached_axial_pos_emb: Tensor | None = None,
@@ -6448,7 +6693,7 @@ class Transfusion(Module):
 
         # attention (single-expert route built directly on cpu)
 
-        need_hiddens = return_hiddens or exists(stop_at_layer)
+        need_hiddens = return_hiddens or (exists(stop_at_layer) and not return_intermediates)
         if exists(_cached_expert_route):
             mod_expert_route = _cached_expert_route
         elif self.num_experts > 1:
@@ -6465,14 +6710,23 @@ class Transfusion(Module):
             modality_only = True,
             causal_mask = mod_is_causal,
             return_hiddens = need_hiddens,
+            return_intermediates = return_intermediates,
             stop_at_layer = stop_at_layer,
             expert_ids = mod_expert_route
         )
 
-        embed, hiddens, _ = unpack_transformer_out(transformer_out, need_hiddens, False)
+        embed, hiddens, _, intermediates = unpack_transformer_out(transformer_out, need_hiddens, False, return_intermediates)
+
+        if return_intermediates and split_intermediates:
+            ext_key = self.continuous_id_to_key[modality_id]
+            intermediates.modalities = intermediates.group_by_spans([[(ext_key, 0, noised_tokens.shape[1])] for _ in range(batch)])
 
         if exists(stop_at_layer):
-            return self.zero, hiddens
+            return pack_optional(
+                self.zero,
+                (need_hiddens, hiddens),
+                (return_intermediates, intermediates)
+            )
 
         embed = embed.reshape(batch, *axial_dims, embed.shape[-1])
 
@@ -6484,7 +6738,8 @@ class Transfusion(Module):
             return pack_optional(
                 pred_flow,
                 (return_hiddens, hiddens),
-                (return_times, times)
+                (return_times, times),
+                (return_intermediates, intermediates)
             )
 
         # flow loss
@@ -6555,7 +6810,8 @@ class Transfusion(Module):
             total_loss,
             (return_loss_breakdown, (flow_loss, velocity_loss, recon_loss)),
             (return_hiddens, hiddens),
-            (return_times, times)
+            (return_times, times),
+            (return_intermediates, intermediates)
         )
 
     @torch.no_grad()
@@ -6681,6 +6937,8 @@ class Transfusion(Module):
         return_kv_cache = False,
         return_times = False,
         return_breakdown = False,
+        return_intermediates = False,
+        split_intermediates = True,
         stop_at_layer: int | None = None,
         dual_timestep_ctx: DualTimestepContext | None = None
     ) -> (
@@ -6702,29 +6960,34 @@ class Transfusion(Module):
             has_pad = bool((validated == self.ignore_index).any().item())
             tokens = validated.to(device)
 
-        batch = tokens.shape[0]
-        raw_seq = tokens.reshape(batch, -1).long()
+        batch, slen = tokens.shape[0], tokens.shape[1] if tokens.ndim == 2 else math.prod(tokens.shape[1:])
+        raw_seq = tokens.reshape(batch, slen).long()
         is_valid = raw_seq != self.ignore_index
         seq = torch.where(is_valid, raw_seq + dmod.token_offset, self.ignore_index)
-        labels = None
+        labels, plen = None, 0
+        last_valid = torch.where(is_valid, torch.arange(slen, device = device), -1).amax(dim = -1) if has_pad else None
 
         if return_loss:
             shape_str = join([*map(str, tokens.shape[1:])], ',') if needs_discrete_meta(dmod, tokens[0]) else None
             prefix_1d, _ = get_cached_discrete_frame(self, dmod, shape_str)
             prefix = prefix_1d.to(device).unsqueeze(0).expand(batch, -1)
+            plen = prefix.shape[1]
             if not has_pad:
                 eod = torch.full((batch, 1), dmod.eod_id, device = device, dtype = torch.long)
                 full_seq = cat((prefix, seq, eod), dim = -1)
             else:
                 # place [eod] immediately after each row's last valid token so padding never predicts [eod]
-                plen, slen = prefix.shape[1], seq.shape[1]
                 full_seq = torch.full((batch, plen + slen + 1), self.ignore_index, device = device, dtype = torch.long)
                 full_seq[:, :plen] = prefix
                 full_seq[:, plen : plen + slen] = seq
-                last_valid = torch.where(is_valid, torch.arange(slen, device = device), -1).amax(dim = -1)
                 full_seq.scatter_(1, (plen + last_valid + 1).unsqueeze(-1), dmod.eod_id)
             seq, labels = full_seq[:, :-1], full_seq[:, 1:]
             record_all_token_align(dual_timestep_ctx, seq != self.ignore_index)
+
+        inter_spans = None
+        if return_intermediates and split_intermediates:
+            ends = [lv + 1 for lv in last_valid.detach().cpu().tolist()] if exists(last_valid) else [slen] * batch
+            inter_spans = [[(dmod.key, plen, min(seq.shape[1], plen + end))] for end in ends]
 
         disc_is_causal = True if return_loss else (self_attn_rule(self._effective_attn_rules_cpu(), self.attn_mod_key_to_id[dmod.key]) == ATTN_CAUSAL)
         return self._forward_ar_tokens(
@@ -6736,8 +6999,120 @@ class Transfusion(Module):
             return_loss = return_loss, return_embed = return_embed,
             return_hiddens = return_hiddens, return_kv_cache = return_kv_cache,
             return_times = return_times, return_breakdown = return_breakdown,
+            return_intermediates = return_intermediates, inter_spans = inter_spans,
             stop_at_layer = stop_at_layer
         )
+
+    def _build_batch_modality_spans(
+        self,
+        batch: int,
+        clean_seq_len: int,
+        user_spans,
+        mod_pos_per_b,
+        item_origins,
+        chunk_plan: ChunkBatchPlan | None,
+        token_locs_all,
+        z_blocks
+    ) -> tuple[list[list[tuple[ModalityKey, int, int]]], list[list[tuple[ModalityKey, int, int]]] | None]:
+        clean_spans_all: list[list[tuple[ModalityKey, int, int]]] = []
+        noisy_spans_all: list[list[tuple[ModalityKey, int, int]]] | None = [] if exists(z_blocks) else None
+
+        for b in range(batch):
+            clean_off_to_key: dict[int, ModalityKey] = {}
+            c_cids = chunk_plan.c_user_chunk_ids[b] if exists(chunk_plan) else None
+            c_metas = chunk_plan.chunk_metas[b] if exists(chunk_plan) else None
+            origins_b = item_origins[b] if exists(item_origins) else None
+            mpos_b = mod_pos_per_b[b] if exists(mod_pos_per_b) else ()
+            mod_cursor = 0
+            ordered_entries: list[tuple[int, ModalityKey, int, int]] = []
+
+            for idx, (span_kind, _, item_start, scatter_off, item_end, payload_len) in enumerate(user_spans[b]):
+                if exists(c_cids):
+                    meta = c_metas[c_cids[idx]]
+                    if meta.kind in ('sos', 'eos', 'forced', 'learned'):
+                        continue
+                    if span_kind == 'text' and (meta.kind == 'continuous' or (meta.kind == 'discrete' and exists(origins_b) and origins_b[idx][0] == 'text')):
+                        continue
+
+                order_key = c_cids[idx] if exists(c_cids) else idx
+
+                if span_kind == 'modality':
+                    ext_key = origins_b[idx][1] if exists(origins_b) else self.continuous_id_to_key[mpos_b[mod_cursor][0]]
+                    mod_cursor += 1
+                    s, e = min(scatter_off, clean_seq_len), min(scatter_off + payload_len, clean_seq_len)
+                    clean_off_to_key[scatter_off] = ext_key
+                elif exists(origins_b):
+                    _, ext_key, pref_len, suff_len = origins_b[idx]
+                    s = min(item_start + pref_len, clean_seq_len)
+                    e = min(max(s, item_end - suff_len), clean_seq_len)
+                else:
+                    ext_key = 'text'
+                    s, e = min(item_start, clean_seq_len), min(item_end, clean_seq_len)
+
+                ordered_entries.append((order_key, ext_key, s, e))
+
+            if exists(token_locs_all):
+                for cid, s, e, token_key in token_locs_all[b]:
+                    ordered_entries.append((cid, token_key, s, e))
+                ordered_entries.sort(key = lambda entry: entry[0])
+
+            clean_spans_all.append([(key, s, e) for _, key, s, e in ordered_entries])
+
+            if exists(noisy_spans_all):
+                n_spans_b: list[tuple[ModalityKey, int, int]] = []
+                for clean_off, z_off, z_len, _ in z_blocks[b]:
+                    ext_key = clean_off_to_key.get(clean_off)
+                    if exists(ext_key):
+                        zs = clean_seq_len + z_off
+                        n_spans_b.append((ext_key, zs, zs + z_len))
+                noisy_spans_all.append(n_spans_b)
+
+        return clean_spans_all, noisy_spans_all
+
+    def _segment_intermediates(
+        self,
+        intermediates: LayerIntermediates,
+        batch: int,
+        clean_seq_len: int,
+        *,
+        raw_cache,
+        is_mod_decode,
+        has_any_c: bool,
+        use_compiled: bool,
+        has_noisy_stream: bool,
+        strip_sos_eos: bool,
+        plan,
+        naive_item_spans,
+        naive_mod_pos,
+        noisy_blocks,
+        item_origins,
+        chunk_plan: ChunkBatchPlan | None,
+        token_locs_all
+    ):
+        if exists(raw_cache):
+            d_len = intermediates.hiddens[0].shape[1]
+            if is_mod_decode:
+                raw_mp = (plan.modality_positions if (has_any_c and use_compiled) else naive_mod_pos) or [() for _ in range(batch)]
+                decode_spans = [[(self.continuous_id_to_key[mp[-1][0] if mp else 0], 0, d_len)] for mp in raw_mp]
+            else:
+                decode_spans = [[('text', 0, d_len)] for _ in range(batch)]
+            intermediates.modalities = intermediates.group_by_spans(decode_spans)
+            return
+
+        if not has_any_c:
+            user_spans, mod_pos, z_blocks = [[] for _ in range(batch)], [[] for _ in range(batch)], None
+        elif use_compiled:
+            user_spans, mod_pos, z_blocks = plan.sample_item_spans, plan.modality_positions, (plan.bc_noisy_blocks if has_noisy_stream else None)
+        else:
+            user_spans = [s[1:-1] for s in naive_item_spans] if strip_sos_eos else naive_item_spans
+            mod_pos, z_blocks = naive_mod_pos, (noisy_blocks if has_noisy_stream else None)
+
+        clean_spans, noisy_spans = self._build_batch_modality_spans(
+            batch, clean_seq_len, user_spans, mod_pos, item_origins, chunk_plan, token_locs_all, z_blocks
+        )
+        intermediates.modalities = intermediates.group_by_spans(clean_spans)
+        if exists(noisy_spans):
+            intermediates.noisy_modalities = intermediates.group_by_spans(noisy_spans)
 
     def _append_noisy_rotary(self, base_rotary: Tensor, noisy_blocks, noisy_len: int) -> Tensor:
         noisy_rot = torch.zeros((base_rotary.shape[0], noisy_len), device = base_rotary.device, dtype = torch.long)
@@ -6769,6 +7144,8 @@ class Transfusion(Module):
         return_hiddens = False,
         return_kv_cache = False,
         return_times = False,
+        return_intermediates = False,
+        split_intermediates = True,
         prob_uncond: float | None = None,
         block_causal: bool | None = None,
         xm_candidates: int | None = None,
@@ -6828,6 +7205,8 @@ class Transfusion(Module):
                 return_hiddens = return_hiddens,
                 return_kv_cache = return_kv_cache,
                 return_times = return_times,
+                return_intermediates = return_intermediates,
+                split_intermediates = split_intermediates,
                 stop_at_layer = stop_at_layer
             )
 
@@ -6856,6 +7235,8 @@ class Transfusion(Module):
                 return_loss_breakdown = return_breakdown,
                 return_hiddens = return_hiddens,
                 return_times = return_times,
+                return_intermediates = return_intermediates,
+                split_intermediates = split_intermediates,
                 stop_at_layer = stop_at_layer,
                 dual_timestep_ctx = dual_timestep_ctx
             )
@@ -6904,13 +7285,17 @@ class Transfusion(Module):
         # lower unified modality keys: remap external continuous keys -> internal slots 0..C-1
         # and encode / frame discrete modalities into shifted token spans
 
+        item_origins = None
         if isinstance(modalities, list) and not already_lowered and (not use_chunk_attn or chunk_plan.has_any_c):
-            modalities = lower_modalities(
+            track_origins = return_intermediates and split_intermediates and not exists(raw_cache)
+            lowered_res = lower_modalities(
                 self,
                 modalities,
                 run_encoders = should_run_encoders,
-                frame = not return_embed
+                frame = not return_embed,
+                return_origins = track_origins
             )
+            modalities, item_origins = lowered_res if track_origins else (lowered_res, None)
 
         batch = len(modalities)
         device = self.device
@@ -6933,12 +7318,13 @@ class Transfusion(Module):
                 replay_ctx = DualTimestepContext(preserve_times = True, record_align = False)
 
         prep = plan = None
+        slot_time_cond = None
         attn_mask = block_mask = attn_plan = None
         noisy_len = 0
         seq_len = 0
         bc_row_end = bc_block_id = None
         clean_is_any_modality = None
-        naive_item_spans = naive_total_lens = None
+        naive_item_spans = naive_total_lens = naive_mod_pos = None
         noisy_blocks = None
         get_pred_flows = defaultdict(list)
 
@@ -6979,6 +7365,7 @@ class Transfusion(Module):
             tokens = prep.tokens
             times = prep.times
             times_cond = prep.times_cond
+            slot_time_cond = prep.slot_time_cond
             is_any_modality = plan.is_any_modality
             excluded_spans = prep.excluded_spans
             total_tokens = plan.total_tokens
@@ -7153,6 +7540,7 @@ class Transfusion(Module):
                 xm_candidates = xm_k
             )
             text, modality_tokens, modality_positions = naive.text, naive.modality_tokens, naive.modality_positions
+            naive_mod_pos = modality_positions
             modality_pos_emb, flows, get_pred_flows, get_recon_losses = naive.modality_pos_emb, naive.flows, naive.get_pred_flows, naive.get_recon_losses
             pos_emb_max_axial_dims, total_tokens, loss_weights, excluded_spans = naive.pos_emb_max_axial_dims, naive.total_tokens, naive.loss_weights, naive.excluded
             flow_weights, noisy_tokens, noisy_pos_emb, noisy_blocks = naive.flow_weights, naive.noisy_tokens, naive.noisy_pos_emb, naive.noisy_blocks
@@ -7371,6 +7759,8 @@ class Transfusion(Module):
 
             if max_p_len > 0:
                 pad_dual_masks(dual_timestep_ctx, max_p_len)
+                if exists(slot_time_cond):
+                    slot_time_cond = slot_time_cond.pad_right_zero(max_p_len)
 
             if chunk_plan.has_c_learned:
                 next_tokens_seen = stream.max_c_rot_end + tokens_seen
@@ -7445,7 +7835,7 @@ class Transfusion(Module):
         # per-token signal is derived from the modality positions
 
         is_any_modality = default(is_any_modality_when_decoding, is_any_modality)
-        need_hiddens = return_hiddens or exists(stop_at_layer)
+        need_hiddens = return_hiddens or (exists(stop_at_layer) and not return_intermediates)
 
         transformer_out = self.transformer(
             tokens,
@@ -7461,11 +7851,26 @@ class Transfusion(Module):
             decode_length = decode_length,
             return_hiddens = need_hiddens,
             return_kv_cache = return_kv_cache,
+            return_intermediates = return_intermediates,
             stop_at_layer = stop_at_layer,
-            expert_ids = expert_ids
+            expert_ids = expert_ids,
+            slot_time_cond = None if exists(raw_cache) else slot_time_cond
         )
 
-        embed, hiddens, raw_kv = unpack_transformer_out(transformer_out, need_hiddens, return_kv_cache)
+        embed, hiddens, raw_kv, intermediates = unpack_transformer_out(transformer_out, need_hiddens, return_kv_cache, return_intermediates)
+
+        has_noisy_stream = (plan.block_causal and plan.noisy_len > 0) if (has_any_c and use_compiled) else (use_block_causal and noisy_len > 0)
+
+        if return_intermediates and split_intermediates:
+            self._segment_intermediates(
+                intermediates, batch, clean_seq_len,
+                raw_cache = raw_cache, is_mod_decode = is_any_modality_when_decoding,
+                has_any_c = has_any_c, use_compiled = use_compiled, has_noisy_stream = has_noisy_stream,
+                strip_sos_eos = return_loss or need_velocity_matching,
+                plan = plan, naive_item_spans = naive_item_spans, naive_mod_pos = naive_mod_pos,
+                noisy_blocks = noisy_blocks, item_origins = item_origins,
+                chunk_plan = chunk_plan, token_locs_all = token_locs_all
+            )
 
         if return_kv_cache and use_chunk_attn and max_p_len > 0:
             raw_kv = raw_kv[..., :clean_seq_len, :]
@@ -7473,7 +7878,11 @@ class Transfusion(Module):
         kv_cache = (raw_kv, next_tokens_seen) if return_kv_cache else None
 
         if exists(stop_at_layer):
-            return self.zero, hiddens
+            return pack_optional(
+                self.zero,
+                (need_hiddens, hiddens),
+                (return_intermediates, intermediates)
+            )
 
         learned_token_embeds = None
         if return_learned_tokens:
@@ -7493,7 +7902,8 @@ class Transfusion(Module):
                 (return_kv_cache, kv_cache),
                 (return_hiddens, hiddens),
                 (return_times, times),
-                (return_learned_tokens, learned_token_embeds)
+                (return_learned_tokens, learned_token_embeds),
+                (return_intermediates, intermediates)
             )
 
         # early return for text logits without loss
@@ -7505,12 +7915,12 @@ class Transfusion(Module):
                 (return_kv_cache, kv_cache),
                 (return_hiddens, hiddens),
                 (return_times, times),
-                (return_learned_tokens, learned_token_embeds)
+                (return_learned_tokens, learned_token_embeds),
+                (return_intermediates, intermediates)
             )
 
         # compute text and flow losses
 
-        has_noisy_stream = (plan.block_causal and plan.noisy_len > 0) if use_compiled else (use_block_causal and noisy_len > 0)
         clean_embed = embed[:, :clean_seq_len] if (has_noisy_stream or max_p_len > 0) else embed
         noisy_embed = embed[:, clean_seq_len : clean_seq_len + curr_noisy_len] if has_noisy_stream else clean_embed
 
@@ -7741,7 +8151,8 @@ class Transfusion(Module):
             (return_breakdown, breakdown),
             (return_hiddens, hiddens),
             (return_times, times),
-            (return_learned_tokens, learned_token_embeds)
+            (return_learned_tokens, learned_token_embeds),
+            (return_intermediates, intermediates)
         )
 
 # Self-Masked Representation Training
@@ -7872,7 +8283,8 @@ class SelfMaskedRepTraining(Module):
             if k not in (
                 'return_loss', 'return_hiddens', 'return_times', 'stop_at_layer', 'dual_timestep_ctx',
                 'return_breakdown', 'return_loss_breakdown', 'return_learned_tokens',
-                'return_only_pred_flows', 'return_embed', 'return_kv_cache'
+                'return_only_pred_flows', 'return_embed', 'return_kv_cache',
+                'return_intermediates', 'split_intermediates'
             )
         }
 

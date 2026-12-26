@@ -368,6 +368,28 @@ print_modality_sample(sampled)
 
 `modalities` also accepts a positional `list[Modality]` (indexed as `(0, x)`, `(1, x)`, ...), and omitting `modalities` preserves the backwards-compatible default (language + continuous modalities via `dim_latent`, `modality_encoder`, etc.). For an end-to-end runnable training script with held-out evaluation, see `train_multi_discrete.py`.
 
+### Returning intermediates
+
+Pass `return_intermediates = True` to get a `LayerIntermediates` with every layer's hidden states (before final norm) and `last_hidden` (after final norm), segmented and grouped per batch item by modality:
+
+```python
+loss, intermediates = model(batch, return_intermediates = True)
+
+# per-batch -> grouped by modality -> list of occurrences (framing & padding stripped)
+
+first_video = intermediates.modalities[0]['video'][0]
+first_video.hiddens       # list of `depth` tensors (n, dim), last layer before final norm
+first_video.last_hidden   # (n, dim), last layer after final norm
+
+# when block_causal = True during training, noisy flow-stream hiddens live in `noisy_modalities`
+
+noisy_video = intermediates.noisy_modalities[0]['video'][0]
+
+# pass `split_intermediates = False` to skip segmentation and slice the full (b, n, dim) tensors yourself
+
+loss, raw = model(batch, return_intermediates = True, split_intermediates = False)
+```
+
 ## Citations
 
 ```bibtex
@@ -507,6 +529,18 @@ print_modality_sample(sampled)
     archivePrefix = {arXiv},
     primaryClass = {cs.CL},
     url     = {https://arxiv.org/abs/2603.15031},
+}
+```
+
+```bibtex
+@misc{luo2026multiheadattentionresiduals,
+    title   = {Multi-Head Attention Residuals},
+    author  = {Cheng Luo and Zefan Cai and Junjie Hu},
+    year    = {2026},
+    eprint  = {2607.27230},
+    archivePrefix = {arXiv},
+    primaryClass = {cs.AI},
+    url     = {https://arxiv.org/abs/2607.27230},
 }
 ```
 

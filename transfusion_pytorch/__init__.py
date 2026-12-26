@@ -1,6 +1,7 @@
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
+    LayerIntermediates,
     LogitNormal,
     logit_normal_time_dist,
     Chunk,
@@ -25,6 +26,7 @@ from transfusion_pytorch.mps_transfusion_attention import (
 __all__ = (
     'Transfusion',
     'Modality',
+    'LayerIntermediates',
     'LogitNormal',
     'logit_normal_time_dist',
     'Chunk',

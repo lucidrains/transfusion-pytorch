@@ -1508,3 +1508,194 @@ def test_nim_fast_ops_buffer_validation():
             nim_mod.tensor_buffer(torch.zeros((4,), dtype = torch.int64)),
             empty_q, empty_u8, empty_q, empty_q, empty_q, empty_q
         )
+
+def test_compact_slot_time_cond_parity():
+    def _compare(model_fn, batch, times = None):
+        torch.manual_seed(11)
+        m_dense = model_fn()
+        m_slot = deepcopy(m_dense)
+
+        with patch('torch.randn_like', side_effect = torch.zeros_like):
+            with patch.dict(os.environ, {'TRANSFUSION_USE_COMPACT_TIME_COND': '0'}):
+                torch.manual_seed(22)
+                l_dense = m_dense(batch, times = times) if times is not None else m_dense(batch)
+                l_dense.backward()
+            with patch.dict(os.environ, {'TRANSFUSION_USE_COMPACT_TIME_COND': '1'}):
+                torch.manual_seed(22)
+                l_slot = m_slot(batch, times = times) if times is not None else m_slot(batch)
+                l_slot.backward()
+
+        g_dense = {k: p.grad for k, p in m_dense.named_parameters() if p.grad is not None}
+        g_slot = {k: p.grad for k, p in m_slot.named_parameters() if p.grad is not None}
+        assert set(g_dense) == set(g_slot)
+        assert torch.allclose(l_dense, l_slot, atol = 1e-5)
+        for k in g_dense:
+            assert torch.allclose(g_dense[k], g_slot[k], atol = 2e-5), f'grad mismatch on {k}'
+
+    batch_mixed = [
+        [randint(0, 8, (4,)), (0, randn(3, 4, 16)), randint(0, 8, (3,)), (0, randn(4, 3, 16))],
+        [(0, randn(4, 4, 16)), randint(0, 8, (5,))],
+    ]
+    times_mixed = tensor([[0.25, 0.75], [0.5, 0.5]])
+
+    _compare(lambda: build_model(prob_uncond = 0., block_causal = False), batch_mixed, times_mixed)
+    _compare(lambda: build_model(prob_uncond = 0., block_causal = True), batch_mixed, times_mixed)
+    _compare(lambda: build_model(prob_uncond = 0., block_causal = True, block_causal_context_noise = 0.15), batch_mixed, times_mixed)
+    _compare(lambda: build_model(prob_uncond = 0., modality_experts = True), batch_mixed, times_mixed)
+    _compare(lambda: build_model(prob_uncond = 0.), [[randint(0, 8, (6,))], [randint(0, 8, (4,))]])
+
+def test_auto_flash_attn_backend_resolution():
+    from transfusion_pytorch.transfusion import resolve_attn_backend, Transformer
+    from transfusion_pytorch.mps_transfusion_attention import is_mps_transfusion_available
+
+    use_flex, use_triton, use_mps = resolve_attn_backend()
+    assert not use_flex
+    assert use_mps == is_mps_transfusion_available()
+
+    assert resolve_attn_backend(attn_backend = 'default') == (False, False, False)
+    assert resolve_attn_backend(flash = False) == (False, False, False)
+    assert resolve_attn_backend(flash = True) == resolve_attn_backend(attn_backend = 'flash')
+    assert resolve_attn_backend(use_mps_attn = False, use_triton_attn = False) == (False, False, False)
+
+    m_off = Transfusion(num_text_tokens = 8, dim_latent = 4, modality_default_shape = (2,), flash = False, transformer = dict(dim = 16, depth = 1, heads = 2, dim_head = 8))
+    assert m_off.transformer.attn_backend == 'default'
+
+    m_on = Transfusion(num_text_tokens = 8, dim_latent = 4, modality_default_shape = (2,), flash = True, transformer = dict(dim = 16, depth = 1, heads = 2, dim_head = 8))
+    if is_mps_transfusion_available():
+        assert m_on.transformer.use_mps_attn
+
+@pytest.mark.parametrize('backend', ('mps', 'triton'))
+def test_fused_transformer_ops_parity(backend):
+    import torch.nn.functional as F
+    from transfusion_pytorch.transfusion import AttentionResidual, _precompute_rotary, _apply_rotary_cos_sin, _rms_inv
+
+    ar_cases = [(2, (2, 11), 64, 1), (9, (2, 9), 128, 1), (10, (13,), 96, 1), (4, (2, 11), 64, 4), (9, (2, 9), 96, 3), (3, (0, 5), 32, 4), (3, (2, 7), 16, 16)]
+    if backend == 'mps':
+        if not (torch.backends.mps.is_available() and hasattr(torch.mps, 'compile_shader')):
+            pytest.skip('MPS with torch.mps.compile_shader required')
+        from transfusion_pytorch.mps_fused_ops import (
+            mps_qk_rmsnorm_rope as qk_rope_fn,
+            mps_rope_qk as rope_qk_fn,
+            mps_attention_residual as attn_res_fn,
+        )
+        device, amp_dtype, amp_l_tol, amp_g_tol = torch.device('mps'), torch.float16, 5e-3, 5e-2
+        dtype_cases = ((torch.float32, 1e-5, 2e-5), (torch.float16, 1.5e-2, 5e-2))
+    else:
+        from transfusion_pytorch.triton_fused_ops import (
+            HAS_TRITON,
+            triton_qk_rmsnorm_rope as qk_rope_fn,
+            triton_rope_qk as rope_qk_fn,
+            triton_attention_residual as attn_res_fn,
+        )
+        if not (HAS_TRITON and torch.cuda.is_available()):
+            pytest.skip('CUDA with Triton required')
+        device, amp_dtype, amp_l_tol, amp_g_tol = torch.device('cuda'), torch.bfloat16, 5e-2, 2e-1
+        dtype_cases = ((torch.float32, 1e-5, 2e-5), (torch.bfloat16, 8e-2, 2.5e-1))
+        ar_cases += [(3, (2, 7), 1280, 1), (3, (2, 7), 1280, 4)]
+
+    torch.manual_seed(0)
+
+    # 1. fused QK-RMSNorm + RoPE + standalone RoPE
+    for dt, atol_f, atol_g in dtype_cases:
+        b, n, h, dh = 2, 15, 3, 64
+        for use_norm in (True, False):
+            for rot_dim in (0, 32, 64):
+                qk_r = torch.randn(b, n, 2 * h * dh, device = device, dtype = dt, requires_grad = True)
+                qk_f = qk_r.detach().clone().requires_grad_(True)
+                qg_r = torch.randn(dh, device = device, requires_grad = True) if use_norm else None
+                kg_r = torch.randn(dh, device = device, requires_grad = True) if use_norm else None
+                qg_f = qg_r.detach().clone().requires_grad_(True) if use_norm else None
+                kg_f = kg_r.detach().clone().requires_grad_(True) if use_norm else None
+
+                rot = _precompute_rotary(torch.randn(b, 1, n, rot_dim, device = device), n) if rot_dim > 0 else None
+                q_r, k_r = qk_r.view(b, n, 2, h, dh).unbind(dim = -3)
+                if use_norm:
+                    q_r = F.rms_norm(q_r, (dh,), qg_r.to(dt), eps = 1e-6)
+                    k_r = F.rms_norm(k_r, (dh,), kg_r.to(dt), eps = 1e-6)
+                q_r, k_r = q_r.transpose(1, 2), k_r.transpose(1, 2)
+                if rot is not None:
+                    q_r, k_r = _apply_rotary_cos_sin(rot, q_r, dt), _apply_rotary_cos_sin(rot, k_r, dt)
+
+                cos_f, sin_f = (rot.cos_flat, rot.sin_flat) if rot is not None else (None, None)
+                q_f, k_f = qk_rope_fn(qk_f, qg_f, kg_f, cos_f, sin_f, heads = h, dim_head = dh, eps = 1e-6)
+                dq, dk = torch.randn_like(q_r), torch.randn_like(k_r)
+                (q_r * dq + k_r * dk).sum().backward()
+                (q_f * dq + k_f * dk).sum().backward()
+
+                assert (q_r - q_f).abs().max().item() <= atol_f
+                assert (k_r - k_f).abs().max().item() <= atol_f
+                assert (qk_r.grad - qk_f.grad).abs().max().item() <= atol_g
+                if use_norm:
+                    gtol = atol_g * (1.0 if dt == torch.float32 else 10.0)
+                    assert (qg_r.grad - qg_f.grad).abs().max().item() <= gtol
+                    assert (kg_r.grad - kg_f.grad).abs().max().item() <= gtol
+
+        rot = _precompute_rotary(torch.randn(1, 1, n, 32, device = device), n)
+        qr = torch.randn(b, h, n, dh, device = device, dtype = dt, requires_grad = True)
+        kr = torch.randn(b, h, n, dh, device = device, dtype = dt, requires_grad = True)
+        qf, kf = qr.detach().clone().requires_grad_(True), kr.detach().clone().requires_grad_(True)
+        qor, kor = _apply_rotary_cos_sin(rot, qr, dt), _apply_rotary_cos_sin(rot, kr, dt)
+        qof, kof = rope_qk_fn(qf, kf, rot.cos_flat, rot.sin_flat)
+        dq, dk = torch.randn_like(qor), torch.randn_like(kor)
+        (qor * dq + kor * dk).sum().backward()
+        (qof * dq + kof * dk).sum().backward()
+        assert (qor - qof).abs().max().item() <= atol_f
+        assert (qr.grad - qf.grad).abs().max().item() <= atol_f
+
+    # 2. fused AttentionResidual (single- & multi-head, K <= 8 & K > 8, 3D & 2D, empty batch)
+    for k_cnt, lead, dim, res_heads in ar_cases:
+        ar = AttentionResidual(dim, heads = res_heads).to(device = device)
+        hs_r = [torch.randn(*lead, dim, device = device, requires_grad = True) for _ in range(k_cnt)]
+        hs_f = [h.detach().clone().requires_grad_(True) for h in hs_r]
+        w_r = ar._proj_weight(torch.float32).detach().clone().requires_grad_(True)
+        w_f = w_r.detach().clone().requires_grad_(True)
+        invs_r, invs_f = [_rms_inv(h) for h in hs_r], [_rms_inv(h) for h in hs_f]
+        w_t = w_r.reshape(res_heads, dim).transpose(0, 1)
+        sims = [torch.matmul(h, w_t).float() * inv.unsqueeze(-1) for h, inv in zip(hs_r, invs_r)]
+        attn = torch.stack(sims, dim = -1).softmax(dim = -1)
+        out_r = sum(attn[..., k : k + 1] * hs_r[k].view(*lead, res_heads, dim // res_heads) for k in range(k_cnt)).reshape(*lead, dim)
+        out_f = attn_res_fn(hs_f, invs_f, w_f)
+        dy = torch.randn_like(out_r)
+        (out_r * dy).sum().backward()
+        (out_f * dy).sum().backward()
+        if out_r.numel() > 0:
+            assert (out_r - out_f).abs().max().item() <= 1e-5
+            assert max((a.grad - b.grad).abs().max().item() for a, b in zip(hs_r, hs_f)) <= 5e-5
+        assert (w_r.grad - w_f.grad).abs().max().item() <= 1e-4
+
+    # 3. End-to-end Transfusion (depth=9 K>8, autocast, MoT, multi-head attn_res)
+    batch = [
+        [torch.randint(0, 16, (5,), device = device), torch.randn(4, 4, 8, device = device)]
+        for _ in range(2)
+    ]
+    env_keys = ('TRANSFUSION_USE_COMPACT_TIME_COND', 'TRANSFUSION_USE_FUSED_ADANORM', 'TRANSFUSION_USE_FUSED_QK_ROPE', 'TRANSFUSION_USE_FUSED_ATTN_RES')
+    for cfg, use_amp in (
+        (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
+              transformer = dict(dim = 32, depth = 9, heads = 2, dim_head = 16, attn_backend = 'default')), False),
+        (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
+              transformer = dict(dim = 32, depth = 9, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), False),
+        (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
+              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), True),
+        (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
+              modality_experts = True,
+              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), False),
+    ):
+        torch.manual_seed(7)
+        m_ref = Transfusion(**cfg).to(device)
+        m_opt = deepcopy(m_ref)
+        ctx = (lambda: torch.amp.autocast(device.type, dtype = amp_dtype)) if use_amp else torch.enable_grad
+        with patch.dict(os.environ, {k: '0' for k in env_keys}):
+            torch.manual_seed(99)
+            with ctx():
+                l_ref = m_ref(batch)
+            l_ref.backward()
+        with patch.dict(os.environ, {k: '1' for k in env_keys}):
+            torch.manual_seed(99)
+            with ctx():
+                l_opt = m_opt(batch)
+            l_opt.backward()
+        g_ref = {k: p.grad for k, p in m_ref.named_parameters() if p.grad is not None}
+        g_opt = {k: p.grad for k, p in m_opt.named_parameters() if p.grad is not None}
+        assert set(g_ref) == set(g_opt)
+        assert (l_ref - l_opt).abs().item() <= (amp_l_tol if use_amp else 1e-5)
+        assert max((g_ref[k] - g_opt[k]).abs().max().item() for k in g_ref) <= (amp_g_tol if use_amp else 5e-5)

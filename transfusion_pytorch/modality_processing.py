@@ -41,6 +41,7 @@ from torch_einops_utils.shape import exists, default, divisible_by
 from .welford_normalizer import apply_latent_normalizer
 from .attn_rules import Chunk, is_key as is_modality_key
 from .nim import get_nim_fast_ops, tensor_buffer
+from .slot_adanorm import SlotLayout, SlotTimeCond, use_compact_time_cond_enabled
 from .self_flow import (
     append_dims,
     DualTokenMeta,
@@ -2878,6 +2879,7 @@ class PreparedBatch(NamedTuple):
     record_custom_weights: dict[int, tuple[ItemLossWeight, bool]] | None
     text_loss_sel: str | Tensor | None = None
     text_loss_buf_sel: Tensor | None = None
+    slot_time_cond: SlotTimeCond | None = None
 
 @dataclass(eq = False)
 class CompiledPlan:
@@ -2926,6 +2928,8 @@ class CompiledPlan:
     _modality_loss_weights: Tensor | None = None
     _rotary_emb_cache: tuple | None = None
     _pred_flow_closures_cache: tuple[int, GetPredFlows] | None = None
+    slot_layout: SlotLayout | None = None
+    _ctx_slot_layout: SlotLayout | None = None
 
     @property
     def modality_positions_tensor(self) -> Tensor:
@@ -3053,6 +3057,36 @@ class CompiledPlan:
             padded = F.pad(times_aligned.reshape(-1), (0, 1), value = 0.)
             noisy_times = padded.index_select(0, self.noisy_time_cond_map).view(self.batch, self.noisy_len)
         return cat((clean_times, noisy_times), dim = 1)
+
+    def _get_ctx_slot_layout(self) -> SlotLayout | None:
+        if not exists(self._ctx_slot_layout):
+            arena = _DeviceArena()
+            built = _stage_slot_layout(
+                self.batch, self.seq_len, self.noisy_len, self.time_schedule.max_modalities,
+                self.modality_positions, self.bc_noisy_blocks, arena,
+                block_causal = self.block_causal, use_context_times = True
+            )
+            arena.commit(self.device)
+            self._ctx_slot_layout = _finalize_slot_layout(built)
+        return self._ctx_slot_layout
+
+    def compute_slot_time_cond(
+        self,
+        times_aligned: Tensor,
+        context_times: Tensor | None = None,
+        group_outputs: list[GroupOutput] | None = None
+    ) -> SlotTimeCond | None:
+        if not use_compact_time_cond_enabled():
+            return None
+
+        if exists(group_outputs) and any(exists(g.dual) for g in group_outputs):
+            return None
+
+        layout = self._get_ctx_slot_layout() if (self.block_causal and exists(context_times)) else self.slot_layout
+        if not exists(layout):
+            return None
+
+        return layout.build_time_cond(times_aligned, context_times = context_times)
 
     def compute_dual_masks(self, group_outputs: list[GroupOutput]) -> tuple[Tensor | None, Tensor | None]:
         if not self.groups or (self.block_causal and self.noisy_len == 0):
@@ -3973,6 +4007,100 @@ def _is_uniform_batch_slice(
         offsets[0] + rec_len <= total_len
     )
 
+def _stage_slot_layout(
+    batch: int,
+    seq_len: int,
+    noisy_len: int,
+    max_modalities: int,
+    modality_positions: tuple[tuple[tuple[int, int, int], ...], ...],
+    bc_noisy_blocks: tuple[tuple[tuple[int, int, int, int], ...], ...] | None,
+    arena: _DeviceArena,
+    *,
+    block_causal: bool,
+    use_context_times: bool = False
+) -> tuple | None:
+    use_bc = block_causal and noisy_len > 0
+    total_len = seq_len + (noisy_len if use_bc else 0)
+    if batch == 0 or total_len == 0:
+        return None
+
+    slot_grid = torch.zeros((batch, total_len), dtype = torch.int64)
+    include_clean_one = False
+    clean_time_idxs: list[int] = []
+    noisy_time_idxs: list[int] = []
+    next_slot = 1
+
+    if block_causal and not use_context_times:
+        has_any_clean_mod = False
+        for b, mod_pos in enumerate(modality_positions):
+            for _, off, ln in mod_pos:
+                s, e = off, min(off + ln, seq_len)
+                if e > s:
+                    slot_grid[b, s:e] = 1
+                    has_any_clean_mod = True
+        if has_any_clean_mod:
+            include_clean_one = True
+            next_slot = 2
+    else:
+        for b, mod_pos in enumerate(modality_positions):
+            b_off = b * max_modalities
+            for m_i, (_, off, ln) in enumerate(mod_pos):
+                s, e = off, min(off + ln, seq_len)
+                if e > s:
+                    slot_grid[b, s:e] = next_slot
+                    clean_time_idxs.append(b_off + m_i)
+                    next_slot += 1
+
+    if use_bc and exists(bc_noisy_blocks):
+        seen_noisy: dict[int, int] = {}
+        for b, blocks in enumerate(bc_noisy_blocks):
+            b_off = b * max_modalities
+            for _, z_off, ln, m_i in blocks:
+                if ln <= 0:
+                    continue
+                t_key = b_off + m_i
+                slot_id = seen_noisy.get(t_key)
+                if not exists(slot_id):
+                    slot_id = next_slot
+                    next_slot += 1
+                    seen_noisy[t_key] = slot_id
+                    noisy_time_idxs.append(t_key)
+                slot_grid[b, seq_len + z_off : seq_len + z_off + ln] = slot_id
+
+    num_mod_slots = next_slot - 1
+
+    def stage_sel(idxs: list[int]):
+        if not idxs:
+            return None
+        sl = _constant_step_slice(idxs)
+        return sl if exists(sl) else arena.stage(_from_long_array(array.array('q', idxs)))
+
+    return (
+        batch,
+        total_len,
+        num_mod_slots,
+        arena.stage(slot_grid),
+        slot_grid,
+        include_clean_one,
+        stage_sel(clean_time_idxs),
+        stage_sel(noisy_time_idxs)
+    )
+
+def _finalize_slot_layout(staged: tuple | None) -> SlotLayout | None:
+    if not exists(staged):
+        return None
+    batch, total_len, num_mod_slots, slot_idx_slot, slot_grid, include_clean_one, clean_sel, noisy_sel = staged
+    return SlotLayout(
+        batch = batch,
+        total_len = total_len,
+        num_mod_slots = num_mod_slots,
+        slot_idx = slot_idx_slot.tensor,
+        slot_idx_cpu = slot_grid,
+        include_clean_one = include_clean_one,
+        clean_time_sel = clean_sel.tensor if isinstance(clean_sel, _ArenaSlot) else clean_sel,
+        noisy_time_sel = noisy_sel.tensor if isinstance(noisy_sel, _ArenaSlot) else noisy_sel
+    )
+
 def _stage_noisy_selectors(
     groups: list[GroupPlan],
     full_mod_indices: list[tuple[int, ...]],
@@ -4308,9 +4436,16 @@ def _compile_plan(
             text_loss_slot = arena.stage(tl_sel_cpu)
             text_loss_buf_slot = arena.stage(tl_sel_cpu + (tl_sel_cpu // seq_len) + 1)
 
+    slot_layout_staged = _stage_slot_layout(
+        batch, seq_len, noisy_len, max_modalities,
+        layout.modality_positions, masks.bc_noisy_blocks, arena,
+        block_causal = block_causal, use_context_times = False
+    )
+
     # 4. single coalesced H2D commit, then execute static groups
 
     arena.commit(device)
+    slot_layout = _finalize_slot_layout(slot_layout_staged)
 
     if not exists(group_outputs):
         group_outputs, _, _, _ = _execute_groups_batched(
@@ -4390,7 +4525,8 @@ def _compile_plan(
         sample_total_lens = layout.sample_total_lens,
         _valid_text_mask_cpu = valid_text_mask_cpu,
         _rotary_positions_cpu = masks.rotary_positions_cpu,
-        mod_enc_lengths = tuple(enc_len_by_mod)
+        mod_enc_lengths = tuple(enc_len_by_mod),
+        slot_layout = slot_layout
     )
 
     return plan, group_outputs, times, context_times
@@ -4493,6 +4629,7 @@ def run_compiled_forward_prep(
 
     tokens = plan.assemble_tokens(text_buf, group_outputs, model)
     times_cond = plan.compute_times_cond(times, context_times = context_times, group_outputs = group_outputs)
+    slot_time_cond = plan.compute_slot_time_cond(times, context_times = context_times, group_outputs = group_outputs)
 
     if return_loss and is_student_dual(dual_ctx) and dual_ctx.record_align:
         valid_clean = (text_buf[:, :plan.seq_len] != model.ignore_index) | plan.is_any_modality[:, :plan.seq_len]
@@ -4513,5 +4650,6 @@ def run_compiled_forward_prep(
         group_outputs = group_outputs,
         record_custom_weights = record_custom_weights,
         text_loss_sel = text_loss_sel,
-        text_loss_buf_sel = text_loss_buf_sel
+        text_loss_buf_sel = text_loss_buf_sel,
+        slot_time_cond = slot_time_cond
     )

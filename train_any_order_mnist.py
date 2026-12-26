@@ -143,11 +143,12 @@ def build_model(
     dim: int = 128,
     depth: int = 6,
     heads: int = 4,
+    attn_res_heads: int = 1,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
     model_output_clean: bool = False,
     xm_candidates: int = 1,
     xm_antithetic_noise: bool = True,
-    attn_backend: str = 'default',
+    flash: bool = True,
 ) -> Transfusion:
     return Transfusion(
         num_text_tokens = 10,
@@ -155,6 +156,7 @@ def build_model(
         model_output_clean = model_output_clean,
         xm_candidates = xm_candidates,
         xm_antithetic_noise = xm_antithetic_noise,
+        flash = flash,
         prob_uncond = 0.1,
         text_loss_weight = 2.0,
         modality_experts = modality_experts,
@@ -179,7 +181,7 @@ def build_model(
                 normalize_latent = True,
             ),
         ),
-        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim // heads, attn_backend = attn_backend),
+        transformer = dict(dim = dim, depth = depth, heads = heads, dim_head = dim // heads, attn_res_heads = attn_res_heads),
     )
 
 # eval
@@ -302,6 +304,7 @@ def train(
     dim: int = 128,
     depth: int = 6,
     heads: int = 4,
+    attn_res_heads: int = 1,
     prob_order_prefix: float = 0.5,
     prob_pair_subset: float = 0.35,
     modality_experts: bool | tuple[str, ...] | list[str] | dict = False,
@@ -311,7 +314,7 @@ def train(
     self_flow: bool | str | tuple[str, ...] | list[str] | dict[str, float] = False,
     self_flow_mask_ratio: float = 0.25,
     self_flow_weight: float = 0.8,
-    attn_backend: str = 'default',
+    flash: bool = True,
     amp: bool = False,
     seed: int = 42,
     eval_every: int = 0,
@@ -329,11 +332,12 @@ def train(
         dim = dim,
         depth = depth,
         heads = heads,
+        attn_res_heads = attn_res_heads,
         modality_experts = modality_experts,
         model_output_clean = model_output_clean,
         xm_candidates = xm_candidates,
         xm_antithetic_noise = xm_antithetic_noise,
-        attn_backend = attn_backend,
+        flash = flash,
     ).to(device)
 
     sf_cfg = parse_self_flow_config(self_flow, self_flow_mask_ratio)
@@ -351,7 +355,7 @@ def train(
     opt = AdamW(train_params, lr = lr, weight_decay = 1e-4)
     sched = CosineAnnealingLR(opt, T_max = steps, eta_min = 1e-4)
 
-    print(f'[train] device={device} attn_backend={attn_backend} amp={amp} experts={model.expert_keys} xm={xm_candidates} (anti={xm_antithetic_noise}) self_flow={self_flow} pair_prob={prob_pair_subset} params={sum(p.numel() for p in train_params) / 1e6:.2f}M steps={steps}', flush = True)
+    print(f'[train] device={device} flash={flash} (attn={model.transformer.attn_backend}) attn_res_heads={attn_res_heads} amp={amp} experts={model.expert_keys} xm={xm_candidates} (anti={xm_antithetic_noise}) self_flow={self_flow} pair_prob={prob_pair_subset} params={sum(p.numel() for p in train_params) / 1e6:.2f}M steps={steps}', flush = True)
     t0 = time.perf_counter()
 
     for step in range(1, steps + 1):
