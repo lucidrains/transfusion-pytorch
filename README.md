@@ -290,6 +290,14 @@ $ uv run --extra studio train_in_context_dexterity.py
 $ uv run --extra examples train_any_order_mnist.py
 ```
 
+### Joint TTS + STT
+
+[train_tts_stt.py](./train_tts_stt.py) trains a single Transfusion model for both speech-to-text and variable-length text-to-speech on the [Free Spoken Digit Dataset](https://github.com/Jakobovski/free-spoken-digit-dataset) (6 speakers, 10 digits, 8 kHz log-mel spectrograms + Fast Griffin-Lim). Every batch mixes TTS (`order = [0, 1]`), STT (`order = [1, 0]`), and order-free samples together in one forward pass:
+
+```bash
+$ uv run --extra examples train_tts_stt.py
+```
+
 ### Multiple discrete modalities
 
 In addition to language (the default causal discrete stream), you can register any mix of causal discrete (`num_tokens`) and continuous flow (`dim_latent`) modalities via `modalities` using `Modality` - each with its own optional `encoder` / `decoder`:
