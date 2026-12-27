@@ -376,26 +376,164 @@ print_modality_sample(sampled)
 
 `modalities` also accepts a positional `list[Modality]` (indexed as `(0, x)`, `(1, x)`, ...), and omitting `modalities` preserves the backwards-compatible default (language + continuous modalities via `dim_latent`, `modality_encoder`, etc.). For an end-to-end runnable training script with held-out evaluation, see `train_multi_discrete.py`.
 
+## Research
+
 ### Returning intermediates
 
-Pass `return_intermediates = True` to get back `LayerIntermediates` (every layer's hiddens plus `last_hidden` after the final norm), segmented and grouped by modality per batch:
+Pass `return_intermediates = True` on forward to get per-layer hidden states in the exact same structure you passed in, with every modality (`int`, `float`, or `tuple[str, Tensor]`) substituted in-place with its `float` hidden tensor (framing and padding stripped). Under `block_causal = True`, clean and noisy streams live explicitly on `.clean` and `.noisy` (non-diffused or withheld slots are `None` in `.noisy` so indices align 1-to-1).
+
+Block-causal strictly omits the diagonal (each noisy block only attends to strictly preceding clean blocks, never its own clean copy, and `forward_modality` is noisy-only with no clean stream); by default `.clean` still runs the final modality for `<eom> -> <eos>` and last-modality alignment—pass `block_causal_keep_last_clean = False` to omit it (returning `None` in that `.clean` slot) and save compute.
+
+You can pass either a flat list of batched modalities `[text, ('video', video), ...]` or per-sample `list[list[...]]`. Whenever the batch is uniform (including batched lists, or variable-length text with `pad_text_intermediates = True` and `.masks`), the batch dimension is kept; when sequences differ across the batch—or when overridden with `separate_intermediates = True`—each layer returns a per-sample `list[list[Tensor]]` without a batch dimension:
 
 ```python
-loss, intermediates = model(batch, return_intermediates = True)
+import torch.nn.functional as F
+from torch import randint, randn
+from transfusion_pytorch import Transfusion, Modality, to_shapes
 
-# batch -> modality -> list of occurrences (framing & padding stripped)
+model = Transfusion(
+    num_text_tokens = 256,
+    modalities = dict(
+        video = Modality(dim_latent = 32, channel_first = True, default_shape = (2, 4, 4)),
+        actions = Modality(dim_latent = 8, default_shape = (16,)),
+        audio = Modality(dim_latent = 12, default_shape = (8,))
+    ),
+    transformer = dict(
+        dim = 512,
+        depth = 8
+    )
+)
 
-first_video = intermediates.modalities[0]['video'][0]
-first_video.hiddens       # list of `depth` tensors (n, dim)
-first_video.last_hidden   # (n, dim), after final norm
+# 1. list of batched modalities (or uniform list[list[...]]) — keeps batch dim, 1-to-1 mirror
 
-# under block_causal = True, noisy flow hiddens live in `noisy_modalities`
+batched_modalities = [
+    randint(0, 256, (2, 16)),
+    ('video', randn(2, 32, 2, 4, 4)),
+    ('actions', randn(2, 16, 8)),
+    ('actions', randn(2, 16, 8))
+]
 
-noisy_video = intermediates.noisy_modalities[0]['video'][0]
+loss, intermediates = model(batched_modalities, return_intermediates = True)
 
-# or skip splitting and slice the full (b, n, dim) tensors yourself
+assert to_shapes(intermediates.clean.layer(6)) == [
+    (2, 16, 512),
+    (2, 32, 512),
+    (2, 16, 512),
+    (2, 16, 512)
+]
 
-loss, raw = model(batch, return_intermediates = True, split_intermediates = False)
+assert to_shapes(intermediates.noisy.layer(3)) == [
+    None,
+    (2, 32, 512),
+    (2, 16, 512),
+    (2, 16, 512)
+]
+
+clean_text, clean_video, clean_first_actions, clean_second_actions = intermediates.clean.layer(6)
+_, noisy_video, noisy_first_actions, noisy_second_actions = intermediates.noisy.layer(3)
+
+alignment_loss = (1. - F.cosine_similarity(noisy_video, clean_video.detach(), dim = -1)).mean()
+(loss + 0.5 * alignment_loss).backward()
+
+# override to per-sample lists even when passing batched modalities
+
+_, separated = model(batched_modalities, return_intermediates = True, separate_intermediates = True)
+
+assert separated.clean.shape == [
+    [(16, 512), (32, 512), (16, 512), (16, 512)],
+    [(16, 512), (32, 512), (16, 512), (16, 512)]
+]
+
+# variable-length text with matching non-text: pad text with .masks to keep batch dim
+
+variable_text_batch = [
+    [randint(0, 256, (16,)), ('video', randn(32, 2, 4, 4))],
+    [randint(0, 256, (9,)),  ('video', randn(32, 2, 4, 4))]
+]
+
+_, intermediates = model(variable_text_batch, return_intermediates = True, pad_text_intermediates = True)
+
+assert intermediates.clean.shape == [(2, 16, 512), (2, 32, 512)]
+assert to_shapes(intermediates.clean.masks) == [(2, 16), None]
+
+# 2. variable / interspersed batch — exact nested mirror of batch
+
+variable_batch = [
+    [
+        randint(0, 256, (16,)),
+        ('video', randn(32, 2, 4, 4)),
+        ('actions', randn(16, 8)),
+        ('video', randn(32, 2, 4, 4))
+    ],
+    [
+        ('actions', randn(16, 8)),
+        randint(0, 256, (9,)),
+        ('audio', randn(8, 12))
+    ]
+]
+
+_, intermediates = model(variable_batch, return_intermediates = True)
+
+assert to_shapes(intermediates.clean.layer(6)) == [
+    [
+        (16, 512),
+        (32, 512),
+        (16, 512),
+        (32, 512)
+    ],
+    [
+        (16, 512),
+        (9, 512),
+        (8, 512)
+    ]
+]
+
+assert to_shapes(intermediates.noisy.layer(3)) == [
+    [
+        None,
+        (32, 512),
+        (16, 512),
+        (32, 512)
+    ],
+    [
+        (16, 512),
+        None,
+        (8, 512)
+    ]
+]
+
+# 3. researcher helpers layered on top: .select(), .iter_clean_noisy(), .stack_hiddens(), .map()
+
+_, intermediates = model(batched_modalities, return_intermediates = True)
+
+video = intermediates.select('video')
+assert video.clean.shape == (2, 32, 512)
+assert video.noisy.shape == (2, 32, 512)
+assert video.clean.stack_hiddens(dim = 1).shape == (2, 8, 32, 512)
+
+actions = intermediates.clean.select('actions')
+assert actions.shape == (2, 2, 16, 512)
+assert actions.cat().shape == (2, 32, 512)
+assert to_shapes(actions.unbind(dim = 1)) == [(2, 16, 512), (2, 16, 512)]
+
+# 1-to-1 clean/noisy pairing works identically on uniform, interspersed, and withheld batches
+
+_, intermediates = model(variable_batch, return_intermediates = True)
+
+alignment_loss = 0.
+for clean_hidden, noisy_hidden in intermediates.iter_clean_noisy(clean_layer = 6, noisy_layer = 3, modality = 'video'):
+    alignment_loss = alignment_loss + (1. - F.cosine_similarity(noisy_hidden, clean_hidden.detach(), dim = -1)).mean()
+
+# pack all occurrences of a modality across a variable batch via select(..., combine = 'cat')
+
+packed_video = intermediates.select('video', combine = 'cat')
+assert packed_video.clean.shape == (64, 512)
+assert packed_video.noisy.shape == (64, 512)
+
+# apply any transform across every tensor leaf in the tree
+
+pooled = intermediates.clean.map(lambda hidden: hidden.mean(dim = -2))
+assert pooled.shape == [[(512,), (512,), (512,), (512,)], [(512,), (512,), (512,)]]
 ```
 
 ## Citations

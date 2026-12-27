@@ -952,7 +952,8 @@ def scatter_c_learned_and_adjust_rotary(
 
         if noisy_len > 0 and exists(z_blocks):
             for clean_off, z_off, z_len, _ in z_blocks[b]:
-                rot_cpu[b, clean_seq_len + z_off : clean_seq_len + z_off + z_len] = rot_cpu[b, clean_off]
+                rot_val = rot_cpu[b, clean_off] if clean_off < clean_seq_len else (rot_cpu[b, clean_off - 1] + 1 if clean_off > 0 else 0)
+                rot_cpu[b, clean_seq_len + z_off : clean_seq_len + z_off + z_len] = rot_val
 
     return tokens, rot_cpu.to(device), rot_cpu[:, :clean_seq_len]
 
