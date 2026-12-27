@@ -284,15 +284,15 @@ $ uv run --extra studio train_in_context_dexterity.py
 
 ### Multimodal Mnist
 
-[train_any_order_mnist.py](./train_any_order_mnist.py) trains a single model on `order? | text | audio | image` MNIST digits in randomized order, with independent `WelfordNormalizer` statistics (`normalize_latent = True`) for raw-Hz audio and raw-pixel images, where the optional 3-token discrete `order` modality (`0 = text, 1 = audio, 2 = image`) controls decoding order at inference across all 6 permutations:
+Trains a single model across text, audio, and image MNIST digits in any order, with an optional discrete `order` modality to pick the decoding order at inference:
 
 ```bash
 $ uv run --extra examples train_any_order_mnist.py
 ```
 
-### Joint TTS + STT
+### Joint TTS and STT
 
-[train_tts_stt.py](./train_tts_stt.py) trains a single Transfusion model for both speech-to-text and variable-length text-to-speech on the [Free Spoken Digit Dataset](https://github.com/Jakobovski/free-spoken-digit-dataset) (6 speakers, 10 digits, 8 kHz log-mel spectrograms + Fast Griffin-Lim). Every batch mixes TTS (`order = [0, 1]`), STT (`order = [1, 0]`), and order-free samples together in one forward pass:
+Trains a single model for both text-to-speech and speech-to-text (mixed inside the same batch, with optional `order` conditioning) on the [Free Spoken Digit Dataset](https://github.com/Jakobovski/free-spoken-digit-dataset):
 
 ```bash
 $ uv run --extra examples train_tts_stt.py
@@ -378,22 +378,22 @@ print_modality_sample(sampled)
 
 ### Returning intermediates
 
-Pass `return_intermediates = True` to get a `LayerIntermediates` with every layer's hidden states (before final norm) and `last_hidden` (after final norm), segmented and grouped per batch item by modality:
+Pass `return_intermediates = True` to get back `LayerIntermediates` (every layer's hiddens plus `last_hidden` after the final norm), segmented and grouped by modality per batch:
 
 ```python
 loss, intermediates = model(batch, return_intermediates = True)
 
-# per-batch -> grouped by modality -> list of occurrences (framing & padding stripped)
+# batch -> modality -> list of occurrences (framing & padding stripped)
 
 first_video = intermediates.modalities[0]['video'][0]
-first_video.hiddens       # list of `depth` tensors (n, dim), last layer before final norm
-first_video.last_hidden   # (n, dim), last layer after final norm
+first_video.hiddens       # list of `depth` tensors (n, dim)
+first_video.last_hidden   # (n, dim), after final norm
 
-# when block_causal = True during training, noisy flow-stream hiddens live in `noisy_modalities`
+# under block_causal = True, noisy flow hiddens live in `noisy_modalities`
 
 noisy_video = intermediates.noisy_modalities[0]['video'][0]
 
-# pass `split_intermediates = False` to skip segmentation and slice the full (b, n, dim) tensors yourself
+# or skip splitting and slice the full (b, n, dim) tensors yourself
 
 loss, raw = model(batch, return_intermediates = True, split_intermediates = False)
 ```

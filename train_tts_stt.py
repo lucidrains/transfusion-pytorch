@@ -1,14 +1,10 @@
-# joint TTS + STT in a single Transfusion model on Free Spoken Digit Dataset (FSDD)
+# joint TTS + STT in one Transfusion model on Free Spoken Digit Dataset (FSDD)
 #
-#   order:  2-token discrete permutation of {0: text, 1: speech}
-#             [0, 1] -> TTS (text -> speech)
-#             [1, 0] -> STT (speech -> text)
-#   text:   character-level transcript, e.g. "george: seven" (or "seven" with --use_speaker=False)
-#   speech: variable-length 64-bin log-mel spectrogram (8 kHz, hop 128), synthesized to .wav via
-#           non-negative mel inversion + Fast Griffin-Lim (pure PyTorch, no torchaudio / librosa)
+#   order:  2-token discrete permutation — [0, 1] = TTS (text -> speech), [1, 0] = STT (speech -> text)
+#   text:   character transcript, e.g. "george: seven" (or "seven" with --use_speaker=False)
+#   speech: variable-length 64-bin log-mel spectrogram (8 kHz, pure PyTorch + Fast Griffin-Lim)
 #
-# every training batch mixes both TTS and STT samples (and order-prefixed / order-free samples)
-# together in a single forward pass; Transfusion's modality processor handles the mixed layouts.
+# every batch mixes TTS, STT, and order-prefixed / order-free samples together in one forward pass.
 #
 # usage:
 #   uv run --extra examples train_tts_stt.py
@@ -23,14 +19,16 @@ import time
 import urllib.request
 import wave
 import zipfile
+from collections import defaultdict
 from contextlib import nullcontext
 from pathlib import Path
 
 import fire
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
-from torch import Tensor, tensor
+from torch import Tensor, is_tensor, tensor
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import Dataset
@@ -46,8 +44,8 @@ N_FFT = 512
 HOP_LENGTH = 128
 WIN_LENGTH = 400
 N_MELS = 64
-MAX_FRAMES = 64
 MIN_FRAMES = 8
+MAX_FRAMES = 64
 
 DIGIT_WORDS = ('zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine')
 VOCAB = ' abcdefghijklmnopqrstuvwxyz:'
@@ -56,15 +54,27 @@ PERMS = ((0, 1), (1, 0)) # (0, 1) = TTS, (1, 0) = STT
 
 # helpers
 
-def divisible_by(num: int, den: int) -> bool:
+def exists(v):
+    return v is not None
+
+def divisible_by(num, den):
     return (num % den) == 0
 
 def cycle(dl):
     while True:
         yield from dl
 
+def format_label(speaker: str | None, digit: int) -> str:
+    return f'{speaker}: {DIGIT_WORDS[digit]}' if speaker else DIGIT_WORDS[digit]
+
+def parse_label(text: str, use_speaker: bool) -> tuple[str | None, str]:
+    if use_speaker and ':' in text:
+        spk, word = text.split(':', 1)
+        return spk.strip(), word.strip()
+    return None, text.strip()
+
 def encode_text(text: str) -> Tensor:
-    return tensor([CHAR_TO_ID[c] for c in text], dtype = torch.long)
+    return tensor([CHAR_TO_ID[c] for c in text])
 
 def decode_text(ids: list[int]) -> str:
     return ''.join(VOCAB[i] for i in ids if 0 <= i < len(VOCAB))
@@ -81,39 +91,40 @@ def edit_distance(a: str, b: str) -> int:
 
 # pure-pytorch mel spectrogram & fast griffin-lim vocoder
 
-def _make_mel_filterbank(
+def make_mel_filterbank(
     sr: int = SAMPLE_RATE,
     n_fft: int = N_FFT,
     n_mels: int = N_MELS,
-    fmin: float = 40.0,
-    fmax: float = 4000.0
+    fmin: float = 40.,
+    fmax: float = 4000.
 ) -> Tensor:
-    hz_to_mel = lambda hz: 2595.0 * np.log10(1.0 + hz / 700.0)
-    mel_to_hz = lambda m: 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+    hz_to_mel = lambda hz: 2595. * math.log10(1. + hz / 700.)
+    freqs = torch.linspace(0., sr / 2., n_fft // 2 + 1)
+    mels = torch.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2)
+    hz = 700. * (10. ** (mels / 2595.) - 1.)
 
-    fft_freqs = np.linspace(0.0, sr / 2.0, n_fft // 2 + 1)
-    hz_pts = mel_to_hz(np.linspace(hz_to_mel(fmin), hz_to_mel(fmax), n_mels + 2))
-    fb = np.zeros((n_mels, len(fft_freqs)), dtype = np.float32)
+    lo, mid, hi = hz[:-2, None], hz[1:-1, None], hz[2:, None]
+    up = (freqs - lo) / (mid - lo).clamp(min = 1e-8)
+    down = (hi - freqs) / (hi - mid).clamp(min = 1e-8)
+    return torch.minimum(up, down).clamp(min = 0.) * (2. / (hi - lo).clamp(min = 1e-8))
 
-    for i in range(n_mels):
-        lo, mid, hi = hz_pts[i], hz_pts[i + 1], hz_pts[i + 2]
-        fb[i] = np.maximum(0.0, np.minimum((fft_freqs - lo) / max(mid - lo, 1e-8), (hi - fft_freqs) / max(hi - mid, 1e-8)))
-
-    fb *= 2.0 / np.maximum(hz_pts[2:] - hz_pts[:-2], 1e-8)[:, None]
-    return torch.from_numpy(fb)
-
-MEL_FB = _make_mel_filterbank()
+MEL_FB = make_mel_filterbank()
 HANN_WIN = torch.hann_window(WIN_LENGTH)
+
+def stft(wav: Tensor) -> Tensor:
+    return torch.stft(wav, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, return_complex = True)
+
+def istft(spec: Tensor, length: int) -> Tensor:
+    return torch.istft(spec, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, length = length)
 
 def wav_to_logmel(wav: Tensor, trim: bool = True) -> Tensor:
     wav = wav.float()
     wav = wav / wav.abs().max().clamp(min = 1e-6) * 0.9
-    spec = torch.stft(wav, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, return_complex = True).abs()
-    logmel = (MEL_FB @ spec).clamp(min = 1e-5).log().T # (frames, n_mels)
+    logmel = (MEL_FB @ stft(wav).abs()).clamp(min = 1e-5).log().T # (frames, n_mels)
 
     if trim and logmel.shape[0] > MIN_FRAMES:
         energy = logmel.amax(dim = -1)
-        active = torch.nonzero(energy > (energy.max() - 4.0), as_tuple = False).squeeze(-1)
+        active = torch.nonzero(energy > (energy.max() - 4.), as_tuple = False).squeeze(-1)
         if active.numel() > 0:
             s = max(0, int(active[0].item()) - 1)
             e = min(logmel.shape[0], int(active[-1].item()) + 2)
@@ -123,31 +134,28 @@ def wav_to_logmel(wav: Tensor, trim: bool = True) -> Tensor:
     return logmel[:MAX_FRAMES].contiguous()
 
 def logmel_to_wav(logmel: Tensor, n_iter: int = 64) -> Tensor:
-    mel = logmel.detach().cpu().float().T.clamp(-12.0, 4.0).exp().clamp(min = 1e-5) # (n_mels, frames)
+    mel = logmel.detach().cpu().float().T.clamp(-12., 4.).exp().clamp(min = 1e-5) # (n_mels, frames)
     fb_t = MEL_FB.T
     mag = (fb_t @ mel).clamp(min = 1e-6)
 
-    # Lee-Seung non-negative mel inversion avoids negative-sidelobe ringing
+    # Lee-Seung non-negative mel inversion
     for _ in range(30):
         mag = mag * ((fb_t @ mel) / (fb_t @ (MEL_FB @ mag)).clamp(min = 1e-8))
 
-    # Fast Griffin-Lim phase reconstruction (momentum = 0.99)
+    # Fast Griffin-Lim phase reconstruction
     length = max(WIN_LENGTH, (mel.shape[-1] - 1) * HOP_LENGTH)
     gen = torch.Generator().manual_seed(0)
-    angles = torch.exp(2j * math.pi * torch.rand(mag.shape, generator = gen))
-    prev = cur = mag * angles
+    prev = cur = mag * torch.exp(2j * math.pi * torch.rand(mag.shape, generator = gen))
 
     for _ in range(n_iter):
-        y = torch.istft(prev, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, length = length)
-        stft = torch.stft(y, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, return_complex = True)
-        cur = mag * torch.exp(1j * stft.angle())
+        cur = mag * torch.exp(1j * stft(istft(prev, length)).angle())
         prev = cur + 0.99 * (cur - prev)
 
-    y = torch.istft(cur, N_FFT, hop_length = HOP_LENGTH, win_length = WIN_LENGTH, window = HANN_WIN, length = length)
+    y = istft(cur, length)
     return y / y.abs().max().clamp(min = 1e-6) * 0.9
 
 def save_wav(waveform: Tensor, path: Path, sample_rate: int = SAMPLE_RATE):
-    pcm = (waveform.detach().cpu().clamp(-1.0, 1.0) * 32767).to(torch.int16).numpy()
+    pcm = (waveform.detach().cpu().clamp(-1., 1.) * 32767).to(torch.int16).numpy()
     with wave.open(str(path), 'wb') as f:
         f.setnchannels(1)
         f.setsampwidth(2)
@@ -155,29 +163,29 @@ def save_wav(waveform: Tensor, path: Path, sample_rate: int = SAMPLE_RATE):
         f.writeframes(pcm.tobytes())
 
 def save_spectrogram_grid(pairs: list[tuple[Tensor, Tensor]], path: Path):
-    # render real (top row) vs generated (bottom row) log-mel spectrograms side by side
+    # real (top row) vs generated (bottom row) log-mel spectrograms
     h, w, pad = N_MELS, 48, 4
-    n = len(pairs)
-    canvas = np.full((2 * h + 3 * pad, n * w + (n + 1) * pad, 3), 24, dtype = np.uint8)
+    canvas = np.full((2 * h + 3 * pad, len(pairs) * w + (len(pairs) + 1) * pad, 3), 24, dtype = np.uint8)
 
     def to_rgb(lm: Tensor) -> np.ndarray:
-        t = lm.detach().cpu().float().T.flip(0) # high freq on top
-        t = torch.nn.functional.interpolate(t[None, None], size = (h, w), mode = 'bilinear', align_corners = False)[0, 0]
-        v = ((t + 10.0) / 10.5).clamp(0.0, 1.0).numpy()
-        # simple inferno-ish colormap
-        r = np.clip(255 * np.power(v, 0.7), 0, 255)
-        g = np.clip(255 * np.power(np.maximum(v - 0.25, 0.0) / 0.75, 1.2), 0, 255)
-        b = np.clip(255 * np.sin(np.pi * v) * 0.85, 0, 255)
-        return np.stack((r, g, b), axis = -1).astype(np.uint8)
+        t = lm.detach().cpu().float().T.flip(0)
+        t = F.interpolate(t[None, None], size = (h, w), mode = 'bilinear', align_corners = False)[0, 0]
+        v = ((t + 10.) / 10.5).clamp(0., 1.)
+        rgb = torch.stack((
+            v.pow(0.7),
+            ((v - 0.25).clamp(min = 0.) / 0.75).pow(1.2),
+            torch.sin(math.pi * v) * 0.85,
+        ), dim = -1)
+        return rgb.mul(255).clamp(0, 255).byte().numpy()
 
     for i, (real_lm, gen_lm) in enumerate(pairs):
-        x0 = pad + i * (w + pad)
-        canvas[pad : pad + h, x0 : x0 + w] = to_rgb(real_lm)
-        canvas[2 * pad + h : 2 * pad + 2 * h, x0 : x0 + w] = to_rgb(gen_lm)
+        x = pad + i * (w + pad)
+        canvas[pad : pad + h, x : x + w] = to_rgb(real_lm)
+        canvas[2 * pad + h : 2 * pad + 2 * h, x : x + w] = to_rgb(gen_lm)
 
     Image.fromarray(canvas).save(path)
 
-# dataset (FSDD: 3,000 real human recordings, 6 speakers x 10 digits; idx < 5 = held-out test split)
+# dataset (FSDD: 3,000 recordings, 6 speakers x 10 digits; idx < 5 = held-out test split)
 
 def ensure_fsdd_zip(root: Path) -> Path:
     root.mkdir(parents = True, exist_ok = True)
@@ -197,14 +205,13 @@ class SpokenDigitsDataset(Dataset):
             names = sorted(n for n in zf.namelist() if n.endswith('.wav') and '/recordings/' in n)
             for name in names:
                 digit_s, speaker, idx_s = name.rsplit('/', 1)[-1][:-4].split('_')
-                is_test = int(idx_s) < 5
-                if train == is_test:
+                if train == (int(idx_s) < 5):
                     continue
                 digit = int(digit_s)
                 with wave.open(io.BytesIO(zf.read(name)), 'rb') as wf:
-                    raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype = np.int16).astype(np.float32) / 32768.0
+                    raw = np.frombuffer(wf.readframes(wf.getnframes()), dtype = np.int16).astype(np.float32) / 32768.
                 lm = wav_to_logmel(torch.from_numpy(raw), trim = True)
-                label = f'{speaker}: {DIGIT_WORDS[digit]}' if use_speaker else DIGIT_WORDS[digit]
+                label = format_label(speaker if use_speaker else None, digit)
                 self.items.append((label, digit, speaker, lm))
 
     def __len__(self) -> int:
@@ -226,7 +233,7 @@ def extract_decoded_order(items) -> tuple[int, ...]:
             continue
         elif mtype == 'speech':
             order.append(1)
-        elif torch.is_tensor(item) and any(0 <= int(tok) < len(VOCAB) for tok in item.reshape(-1).tolist()):
+        elif is_tensor(item) and any(0 <= int(tok) < len(VOCAB) for tok in item.reshape(-1).tolist()):
             order.append(0)
     return tuple(order)
 
@@ -235,7 +242,7 @@ def extract_decoded_text_after_speech(items) -> str:
     for item in items:
         if getattr(item, 'modality_type', None) == 'speech':
             seen_speech = True
-        elif seen_speech and torch.is_tensor(item):
+        elif seen_speech and is_tensor(item):
             return decode_text(item.reshape(-1).tolist()).strip()
     return ''
 
@@ -244,12 +251,6 @@ def extract_decoded_speech(items) -> Tensor | None:
         if getattr(item, 'modality_type', None) == 'speech':
             return item.tensor.detach().cpu()
     return None
-
-def parse_label(text: str, use_speaker: bool) -> tuple[str | None, str]:
-    if use_speaker and ':' in text:
-        spk, word = text.split(':', 1)
-        return spk.strip(), word.strip()
-    return None, text.strip()
 
 # model
 
@@ -292,10 +293,109 @@ def build_model(
 
 # eval
 
-def _mel_summary(lm: Tensor) -> Tensor:
-    # 8-segment temporal mean-pooled log-mel descriptor for non-circular TTS retrieval check
-    t = lm.detach().cpu().float().T[None] # (1, n_mels, frames)
-    return torch.nn.functional.adaptive_avg_pool1d(t, 8).flatten()
+def mel_summary(lm: Tensor) -> Tensor:
+    # 8-segment temporal mean-pooled log-mel descriptor for non-circular retrieval
+    return F.adaptive_avg_pool1d(lm.detach().cpu().float().T[None], 8).flatten()
+
+def eval_stt(
+    model: Transfusion,
+    items: list[tuple[str, int, str, Tensor]],
+    use_speaker: bool,
+    with_order: bool,
+    eval_batch: int = 60,
+    show: int = 0,
+) -> dict[str, float]:
+    exact = word_ok = spk_ok = ed_sum = char_sum = shown = 0
+    prefix = [('order', tensor([1, 0]))] if with_order else []
+
+    for start in range(0, len(items), eval_batch):
+        chunk = items[start : start + eval_batch]
+        outs = model.sample_many(
+            [prefix + [('speech', lm)] for _, _, _, lm in chunk],
+            max_length = 24,
+            text_temperature = 0.,
+            cfg_scale = 1.,
+            return_without_prompt = False,
+        )
+        for (ref, digit, spk, _), out in zip(chunk, outs):
+            pred = extract_decoded_text_after_speech(out)
+            pred_spk, pred_word = parse_label(pred, use_speaker)
+            exact += int(pred == ref)
+            word_ok += int(pred_word == DIGIT_WORDS[digit])
+            spk_ok += int(pred_spk == spk) if use_speaker else 0
+            ed_sum += edit_distance(pred, ref)
+            char_sum += len(ref)
+            if shown < show:
+                print(f'  [STT] ref={ref!r:18s} pred={pred!r:18s}', flush = True)
+                shown += 1
+
+    n = max(len(items), 1)
+    return dict(exact = exact / n, word = word_ok / n, speaker = spk_ok / n, cer = ed_sum / max(char_sum, 1))
+
+def eval_tts(
+    model: Transfusion,
+    test_ds: SpokenDigitsDataset,
+    out_dir: Path,
+    with_order: bool,
+    cfg_scale: float,
+    modality_steps: int,
+    eval_batch: int,
+):
+    use_speaker = test_ds.use_speaker
+    real_by_d, real_by_sd = defaultdict(list), defaultdict(list)
+    for _, dig, spk, lm in test_ds.items:
+        real_by_d[dig].append(lm)
+        real_by_sd[(spk, dig)].append(lm)
+
+    digit_centroids = {d: torch.stack([mel_summary(lm) for lm in lms]).mean(0) for d, lms in real_by_d.items()}
+    sd_centroids = {k: torch.stack([mel_summary(lm) for lm in lms]).mean(0) for k, lms in real_by_sd.items()}
+
+    specs = [(spk, d) for spk in (('george', 'lucas') if use_speaker else (None,)) for d in range(10)]
+    prefix = [('order', tensor([0, 1]))] if with_order else []
+    outs = model.sample_many(
+        [prefix + [encode_text(format_label(spk, d))] for spk, d in specs],
+        max_length = MAX_FRAMES + 16,
+        modality_steps = modality_steps,
+        text_temperature = 0.,
+        cfg_scale = cfg_scale,
+        return_without_prompt = True,
+    )
+
+    rt_items, spec_pairs, dur_errs = [], [], []
+    nn_d = nn_sd = 0
+
+    for (spk, d), out in zip(specs, outs):
+        lm = extract_decoded_speech(out)
+        if not exists(lm) or lm.shape[0] < 4:
+            continue
+
+        wav = logmel_to_wav(lm)
+        rt_items.append((format_label(spk, d), d, spk or '', wav_to_logmel(wav, trim = False)))
+
+        feat = mel_summary(lm)
+        nn_d += int(min(digit_centroids, key = lambda k: (feat - digit_centroids[k]).pow(2).mean().item()) == d)
+        ref_lms = real_by_sd[(spk, d)] if exists(spk) else real_by_d[d]
+        if exists(spk):
+            nn_sd += int(min(sd_centroids, key = lambda k: (feat - sd_centroids[k]).pow(2).mean().item()) == (spk, d))
+        dur_errs.append(abs(lm.shape[0] - sum(r.shape[0] for r in ref_lms) / len(ref_lms)))
+
+        if with_order:
+            save_wav(wav, out_dir / (f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'))
+            if spk in (None, 'george'):
+                spec_pairs.append((ref_lms[0], lm))
+
+    rt = eval_stt(model, rt_items, use_speaker, with_order = True, eval_batch = eval_batch, show = 6 if with_order else 0)
+    tag = 'order=[0,1]' if with_order else 'unprefixed '
+    nv = max(len(rt_items), 1)
+    sd_s = f' 60-way_mel_NN={nn_sd}/{len(specs)}' if use_speaker else ''
+    rt_spk = f' rt_spk={100. * rt["speaker"]:.0f}%' if use_speaker else ''
+    print(
+        f'[eval:TTS {tag}] valid={len(rt_items)}/{len(specs)} dur_MAE={sum(dur_errs) / nv:.1f}f | '
+        f'10-way_mel_NN={nn_d}/{len(specs)}{sd_s} | wav->STT word={100. * rt["word"]:.0f}%{rt_spk}',
+        flush = True
+    )
+    if with_order and spec_pairs:
+        save_spectrogram_grid(spec_pairs, out_dir / 'tts_spectrograms.png')
 
 @torch.no_grad()
 def evaluate(
@@ -313,144 +413,44 @@ def evaluate(
     snorm = model.modality_normalizers[model.continuous_key_to_id['speech']]
     print(f'[welford] speech log-mel: mean={snorm.mean.mean().item():.2f} std={snorm.std.mean().item():.2f}', flush = True)
 
-    # 1. order-controlled free decode ([0, 1] -> TTS, [1, 0] -> STT)
+    # 1. order-controlled free decode
 
     for perm, name in (((0, 1), 'text -> speech'), ((1, 0), 'speech -> text')):
-        prompts = [[('order', tensor(perm, dtype = torch.long))] for _ in range(10)]
         outs = model.sample_many(
-            prompts, max_length = 96, modality_steps = 16,
-            text_temperature = 0.7, cfg_scale = 1.0, return_without_prompt = False,
+            [[('order', tensor(perm))] for _ in range(10)],
+            max_length = 96, modality_steps = 16, text_temperature = 0.7, cfg_scale = 1., return_without_prompt = False,
         )
         hits = sum(int(extract_decoded_order(o) == perm) for o in outs)
         print(f'[eval:order] {perm} ({name:14s}): {hits}/10 ({100. * hits / 10:.0f}%)', flush = True)
 
-    # 2. STT on ALL 300 held-out test recordings (both order-prefixed and order-free)
-
-    def run_stt(items_subset: list[tuple[str, int, str, Tensor]], with_order: bool, show_samples: int = 0) -> dict[str, float]:
-        exact = word_ok = spk_ok = ed_sum = char_sum = 0
-        shown = 0
-        for start in range(0, len(items_subset), eval_batch):
-            chunk = items_subset[start : start + eval_batch]
-            prompts = [
-                ([('order', tensor([1, 0], dtype = torch.long))] if with_order else []) + [('speech', lm)]
-                for _, _, _, lm in chunk
-            ]
-            outs = model.sample_many(
-                prompts, max_length = 24, text_temperature = 0., cfg_scale = 1.0, return_without_prompt = False,
-            )
-            for (ref_label, digit, spk, _), out in zip(chunk, outs):
-                pred = extract_decoded_text_after_speech(out)
-                pred_spk, pred_word = parse_label(pred, use_speaker)
-                exact += int(pred == ref_label)
-                word_ok += int(pred_word == DIGIT_WORDS[digit])
-                spk_ok += int(pred_spk == spk) if use_speaker else 0
-                ed_sum += edit_distance(pred, ref_label)
-                char_sum += len(ref_label)
-                if shown < show_samples:
-                    print(f'  [STT sample] ref={ref_label!r:18s} pred={pred!r:18s}', flush = True)
-                    shown += 1
-        n = len(items_subset)
-        return dict(exact = exact / n, word = word_ok / n, speaker = spk_ok / n, cer = ed_sum / max(char_sum, 1))
+    # 2. held-out STT (order-prefixed and order-free) + blindfold control
 
     for tag, with_order in (('order=[1,0]', True), ('unprefixed ', False)):
-        m = run_stt(test_ds.items, with_order = with_order, show_samples = 6 if with_order else 0)
-        spk_s = f' spk={100.*m["speaker"]:5.1f}%' if use_speaker else ''
-        print(f'[eval:STT {tag}] exact={100.*m["exact"]:5.1f}% word={100.*m["word"]:5.1f}%{spk_s} CER={100.*m["cer"]:4.1f}% (n={len(test_ds)})', flush = True)
+        m = eval_stt(model, test_ds.items, use_speaker, with_order = with_order, eval_batch = eval_batch, show = 6 if with_order else 0)
+        spk_s = f' spk={100. * m["speaker"]:5.1f}%' if use_speaker else ''
+        print(f'[eval:STT {tag}] exact={100. * m["exact"]:5.1f}% word={100. * m["word"]:5.1f}%{spk_s} CER={100. * m["cer"]:4.1f}% (n={len(test_ds)})', flush = True)
 
-    # 3. blindfold falsification control (replace audio with matched-stats noise -> must drop to ~chance)
-
-    g = torch.Generator().manual_seed(123)
+    gen = torch.Generator().manual_seed(123)
     mean_v, std_v = snorm.mean.detach().cpu(), snorm.std.detach().cpu()
-    blind_items = [
-        (lbl, dig, spk, torch.randn(lm.shape, generator = g) * std_v + mean_v)
-        for lbl, dig, spk, lm in test_ds.items[:60]
-    ]
-    mb = run_stt(blind_items, with_order = True)
-    print(f'[eval:STT blindfold ] word={100.*mb["word"]:5.1f}% (chance=10.0%)', flush = True)
+    blind_items = [(lbl, dig, spk, torch.randn(lm.shape, generator = gen) * std_v + mean_v) for lbl, dig, spk, lm in test_ds.items[:60]]
+    mb = eval_stt(model, blind_items, use_speaker, with_order = True, eval_batch = eval_batch)
+    print(f'[eval:STT blindfold ] word={100. * mb["word"]:5.1f}% (chance=10.0%)', flush = True)
 
-    # 4. TTS: free variable-length synthesis (no forced length) across speakers & all 10 digits
+    # 3. free variable-length TTS (order-prefixed and order-free) + wav -> STT round-trip
 
-    # build non-circular real test-set centroids per (speaker, digit) and per digit
-    real_by_sd: dict[tuple[str, int], list[Tensor]] = {}
-    real_by_d: dict[int, list[Tensor]] = {}
-    for _, dig, spk, lm in test_ds.items:
-        real_by_sd.setdefault((spk, dig), []).append(lm)
-        real_by_d.setdefault(dig, []).append(lm)
-    digit_centroids = {d: torch.stack([_mel_summary(lm) for lm in lms]).mean(dim = 0) for d, lms in real_by_d.items()}
-    sd_centroids = {k: torch.stack([_mel_summary(lm) for lm in lms]).mean(dim = 0) for k, lms in real_by_sd.items()}
-
-    tts_speakers = ('george', 'lucas') if use_speaker else (None,)
-    tts_specs = [(spk, d) for spk in tts_speakers for d in range(10)]
-
-    for tag, with_order in (('order=[0,1]', True), ('unprefixed ', False)):
-        prompts = [
-            ([('order', tensor([0, 1], dtype = torch.long))] if with_order else [])
-            + [encode_text(f'{spk}: {DIGIT_WORDS[d]}' if spk else DIGIT_WORDS[d])]
-            for spk, d in tts_specs
-        ]
-        outs = model.sample_many(
-            prompts, max_length = MAX_FRAMES + 16, modality_steps = modality_steps,
-            text_temperature = 0., cfg_scale = cfg_scale, return_without_prompt = True,
-        )
-
-        gen_mels, valid_specs, spec_pairs, dur_errs = [], [], [], []
-        nn_digit_ok = nn_sd_ok = 0
-
-        for (spk, d), out in zip(tts_specs, outs):
-            lm = extract_decoded_speech(out)
-            if lm is None or lm.shape[0] < 4:
-                continue
-            wav = logmel_to_wav(lm)
-            lm_rt = wav_to_logmel(wav, trim = False)
-            gen_mels.append(lm_rt)
-            valid_specs.append((spk, d))
-
-            # non-circular nearest-centroid match on real held-out test spectrograms
-            feat = _mel_summary(lm)
-            pred_d = min(digit_centroids, key = lambda k: (feat - digit_centroids[k]).pow(2).mean().item())
-            nn_digit_ok += int(pred_d == d)
-            if spk is not None:
-                pred_sd = min(sd_centroids, key = lambda k: (feat - sd_centroids[k]).pow(2).mean().item())
-                nn_sd_ok += int(pred_sd == (spk, d))
-                ref_lms = real_by_sd[(spk, d)]
-            else:
-                ref_lms = real_by_d[d]
-            dur_errs.append(abs(lm.shape[0] - sum(r.shape[0] for r in ref_lms) / len(ref_lms)))
-
-            if with_order:
-                fname = f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'
-                save_wav(wav, out_dir / fname)
-                if spk in (None, 'george'):
-                    spec_pairs.append((ref_lms[0], lm))
-
-        # full waveform round-trip: synthesized .wav -> re-computed log-mel -> same model's STT
-        rt_items = [
-            (f'{spk}: {DIGIT_WORDS[d]}' if spk else DIGIT_WORDS[d], d, spk or '', lm_rt)
-            for (spk, d), lm_rt in zip(valid_specs, gen_mels)
-        ]
-        rt = run_stt(rt_items, with_order = True, show_samples = 6 if with_order else 0) if rt_items else dict(exact = 0., word = 0., speaker = 0., cer = 1.)
-        nv = max(len(valid_specs), 1)
-        sd_s = f' 60-way_mel_NN={nn_sd_ok}/{len(tts_specs)}' if use_speaker else ''
-        rt_spk = f' rt_spk={100.*rt["speaker"]:.0f}%' if use_speaker else ''
-        print(
-            f'[eval:TTS {tag}] valid={len(valid_specs)}/{len(tts_specs)} '
-            f'dur_MAE={sum(dur_errs)/nv:.1f}f | 10-way_mel_NN={nn_digit_ok}/{len(tts_specs)}{sd_s} | '
-            f'wav->STT word={100.*rt["word"]:.0f}%{rt_spk}',
-            flush = True
-        )
-        if with_order and spec_pairs:
-            save_spectrogram_grid(spec_pairs, out_dir / 'tts_spectrograms.png')
+    for with_order in (True, False):
+        eval_tts(model, test_ds, out_dir, with_order, cfg_scale, modality_steps, eval_batch)
 
     print(f'[eval] saved wavs & spectrogram grid -> {out_dir}', flush = True)
 
 # train
 
 def make_mixed_batch(items, step: int, prob_order_prefix: float):
-    # mix TTS ([0, 1]) and STT ([1, 0]) — plus order-prefixed and order-free items — in the same batch
+    # mix TTS ([0, 1]) and STT ([1, 0]) — plus order-prefixed and order-free items — in one batch
     batch = []
     for idx, item in enumerate(items):
         perm = PERMS[(step + idx) & 1]
-        prefix = [('order', tensor(perm, dtype = torch.long))] if random.random() < prob_order_prefix else []
+        prefix = [('order', tensor(perm))] if random.random() < prob_order_prefix else []
         batch.append(prefix + [item[i] for i in perm])
     return batch
 
@@ -500,7 +500,7 @@ def train(
     print(
         f'[train] device={device} flash={flash} (attn={model.transformer.attn_backend}) amp={amp} '
         f'experts={model.expert_keys} attn_res_heads={attn_res_heads} speaker={use_speaker} '
-        f'train={len(train_ds)} test={len(test_ds)} params={sum(p.numel() for p in params)/1e6:.2f}M steps={steps}',
+        f'train={len(train_ds)} test={len(test_ds)} params={sum(p.numel() for p in params) / 1e6:.2f}M steps={steps}',
         flush = True
     )
     t0 = time.perf_counter()

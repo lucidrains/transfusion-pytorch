@@ -5871,3 +5871,312 @@ def test_return_intermediates_e2e():
     out_t, inter_t = m_leg.transformer(randn(2, 5, 16), return_intermediates = True)
     assert len(inter_t.hiddens) == 2 and torch.equal(inter_t.last_hidden, out_t)
     assert torch.allclose(m_leg.transformer.norm[0](inter_t.hiddens[-1]), inter_t.last_hidden, atol = 1e-6)
+
+
+def _rollout_next(model, prompt = None, *, seed = None, max_steps = 80, step_fn = None, **kw):
+    if exists(seed):
+        torch.manual_seed(seed)
+    ctx, acc, steps = None, [], []
+    for i in range(max_steps):
+        call_kw = step_fn(i, ctx) if exists(step_fn) else kw
+        delta, ctx = model.sample_next(prompt if not exists(ctx) else None, prefilled = ctx, **call_kw)
+        steps.append(delta)
+        acc.extend(delta)
+        if ctx.is_done:
+            break
+    return acc, ctx, steps
+
+
+@param('cfg_scale', (1.0, 2.5))
+@param('text_temperature', (0.0, 0.9))
+def test_step_by_step_sampling_parity(cfg_scale: float, text_temperature: float):
+    torch.manual_seed(0)
+
+    model = Transfusion(
+        num_text_tokens = 10,
+        block_causal = True,
+        modalities = dict(
+            img = Modality(dim_latent = 4, channel_first = True, default_shape = (2, 2), add_pos_emb = True),
+            code = Modality(num_tokens = 6, default_shape = (2,)),
+            act = Modality(num_tokens = 5),
+        ),
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8, flash = False),
+    )
+
+    # text -> continuous img -> text -> shaped discrete -> consecutive img -> var discrete -> text -> eos
+    seq = [tensor([1, 2, 3, 4]), ('img', randn(4, 2, 2)), tensor([5, 6]), ('code', tensor([2, 4])), ('img', randn(4, 2, 2)), ('act', tensor([1, 3, 0])), tensor([7, 8])]
+    opt = torch.optim.Adam(model.parameters(), lr = 3e-2)
+    for _ in range(90):
+        opt.zero_grad()
+        model([seq], prob_uncond = 0.).backward()
+        opt.step()
+
+    model.eval()
+    prompt = tensor([1, 2])
+    prefix = [tensor([model.sos_id, 1, 2])]
+    kw = dict(max_length = 64, text_temperature = text_temperature, text_min_p = 0., cfg_scale = cfg_scale, modality_steps = 4)
+
+    torch.manual_seed(123)
+    full_uncached = model.sample_one(prompt, cache_kv = False, show_pbar = False, **kw)
+    torch.manual_seed(123)
+    full_cached = model.sample_one(prompt, cache_kv = True, show_pbar = False, **kw)
+    assert_samples_equal(full_uncached, full_cached)
+
+    mod_types = [it.modality_type for it in full_cached if isinstance(it, ModalityItem)]
+    assert 'img' in mod_types and ('code' in mod_types or 'act' in mod_types)
+    assert torch.is_tensor(full_cached[-1]) and int(full_cached[-1][-1].item()) == model.eos_id
+
+    # one modality at a time vs 1 text token at a time
+    acc_mod, ctx_mod, steps_mod = _rollout_next(model, prompt, seed = 123, max_steps = 30, **kw)
+    acc_tok, ctx_tok, steps_tok = _rollout_next(model, prompt, seed = 123, max_steps = 80, max_text_tokens = 1, **kw)
+
+    assert ctx_mod.is_done and ctx_tok.is_done and len(steps_tok) > len(steps_mod)
+    assert all(sum(isinstance(it, ModalityItem) for it in d) <= 1 for d in steps_mod)
+    assert any(len(d) == 1 and torch.is_tensor(d[0]) and d[0].numel() == 1 for d in steps_tok)
+
+    for acc, ctx in ((acc_mod, ctx_mod), (acc_tok, ctx_tok)):
+        assert_samples_equal(full_cached, tf_mod.concat_contiguous_text([*prefix, *acc]))
+        assert_samples_equal(full_cached, model._finalize_samples(ctx.sample, return_unprocessed_modalities = False))
+
+    assert (ctx_mod.seq_len, ctx_mod.tokens_seen, ctx_mod.chunk_metas, ctx_mod.chunk_rot_ends) == (
+        ctx_tok.seq_len, ctx_tok.tokens_seen, ctx_tok.chunk_metas, ctx_tok.chunk_rot_ends
+    )
+    assert torch.allclose(ctx_mod.cache, ctx_tok.cache, atol = 1e-5)
+    assert torch.allclose(ctx_mod.last_logits, ctx_tok.last_logits, atol = 1e-5)
+
+    # post-EOS no-op + return_prefilled = False + uncached step-limit parity + pre_forced_logits recovery
+    noop, ctx_noop = model.sample_next(prefilled = ctx_mod, **kw)
+    assert noop == [] and ctx_noop.is_done and ctx_noop.seq_len == ctx_mod.seq_len
+
+    for step_kw in (dict(), dict(max_text_tokens = 1)):
+        torch.manual_seed(123)
+        u_step = model.sample_one(prompt, cache_kv = False, show_pbar = False, max_modalities = 1, return_only_generated = True, **step_kw, **kw)
+        torch.manual_seed(123)
+        c_step, c_ctx = model.sample_next(prompt, **step_kw, **kw)
+        torch.manual_seed(123)
+        bare_step = model.sample_next(prompt, return_prefilled = False, **step_kw, **kw)
+        assert_samples_equal(u_step, c_step)
+        assert_samples_equal(c_step, bare_step)
+
+        if text_temperature == 0. and not step_kw and c_ctx.has_forced_tail:
+            stripped = c_ctx.strip_forced_prefix()
+            assert exists(c_ctx.pre_forced_logits) and stripped.seq_len == c_ctx.seq_len - 1
+            resampled, _ = model.sample_next(prefilled = stripped, max_text_tokens = 1, **kw)
+            assert torch.equal(resampled[0], c_step[0][-1:])
+
+    if text_temperature == 0.:
+        torch.manual_seed(77)
+        ref_empty = model.sample_one(None, cache_kv = False, show_pbar = False, **{**kw, 'max_length': 48})
+        acc_empty, _, _ = _rollout_next(model, None, seed = 77, max_steps = 30, **{**kw, 'max_length': 48})
+        assert_samples_equal(ref_empty, tf_mod.concat_contiguous_text([tensor([model.sos_id]), *acc_empty]))
+
+
+@param('cfg_scale', (1.0, 2.5))
+def test_closed_loop_env_rollout(cfg_scale: float):
+    torch.manual_seed(7)
+    dec_calls = [0]
+
+    class TrackDecoder(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.scale = nn.Parameter(torch.full((d,), 2.0))
+        def forward(self, x):
+            dec_calls[0] += 1
+            return x * self.scale
+
+    action_dec = TrackDecoder(5)
+    model = Transfusion(
+        num_text_tokens = 16,
+        block_causal = True,
+        modality_experts = True,
+        modalities = dict(
+            video = Modality(dim_latent = 8, channel_first = True, default_shape = (2, 2, 2)),
+            obs = Modality(dim_latent = 8, channel_first = True, default_shape = (2, 2), encoder = nn.Conv2d(3, 8, 2, stride = 2), normalize_latent = True),
+            actions = Modality(dim_latent = 5, default_shape = (4,), decoder = action_dec, normalize_latent = True, expert = 'action'),
+            q = Modality(num_learned_tokens = 1, attend_to = ('video', 'obs', 'actions'), head = nn.Linear(32, 1), expert = 'q'),
+        ),
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8, flash = False),
+    )
+
+    model([[tensor([1, 2]), ('video', randn(8, 2, 2, 2)), ('obs', randn(3, 4, 4)), ('actions', randn(4, 5) * 3. + 1.)]])
+    model.eval()
+
+    text, demo_video = tensor([3, 7, 11]), randn(8, 2, 2, 2)
+    demo_ctx = model.prefill([text, ('video', demo_video)], cache_uncond = True)
+    obs_seq, noises = [randn(3, 4, 4) for _ in range(4)], [randn(4, 5) for _ in range(4)]
+
+    ctx, saved_ctx_1, history_raw, actions = demo_ctx, None, [text, ('video', demo_video)], []
+    orig_fwd, max_q_lens = model.transformer.forward, []
+    step_kw = dict(force_modality_at_start = ('actions', (4,)), modality_steps = 4, cfg_scale = cfg_scale, return_without_prompt = True)
+
+    for t in range(4):
+        step_max_q, dec_calls[0] = 0, 0
+        def spy(x, *a, **k):
+            nonlocal step_max_q
+            step_max_q = max(step_max_q, x.shape[1])
+            return orig_fwd(x, *a, **k)
+
+        with patch.object(model.transformer, 'forward', side_effect = spy):
+            out_t, ctx = model.sample_next([('obs', obs_seq[t])], prefilled = ctx, init_modality_noise = noises[t], **step_kw)
+
+        max_q_lens.append(step_max_q)
+        assert dec_calls[0] == 1 and len(out_t) == 1 and out_t[0].modality_type == 'actions'
+        actions.append(out_t[0].tensor)
+
+        history_raw.append(('obs', obs_seq[t]))
+        ref_t = model.sample_one(history_raw, init_modality_noise = noises[t], cache_kv = False, max_modalities = 1, show_pbar = False, **step_kw)
+        assert torch.allclose(out_t[0].tensor, ref_t[0].tensor, atol = 1e-4)
+
+        history_raw.append(('actions', out_t[0].tensor / action_dec.scale.detach()))
+        assert torch.allclose(
+            model.forward_learned_tokens(['q'], prefilled = ctx)['q'][0],
+            model.forward_learned_tokens([[*history_raw, 'q']])['q'][0],
+            atol = 1e-4
+        )
+        if t == 1:
+            saved_ctx_1 = ctx
+
+    # strictly O(1) per-step compute for both cond and CFG + immutable branching + batched rollout parity
+    assert max(max_q_lens) < demo_ctx.seq_len
+    if cfg_scale != 1.0:
+        assert exists(ctx.uncond) and ctx.uncond.seq_len == ctx.seq_len
+
+    saved_len, branch_noise = saved_ctx_1.seq_len, randn(4, 5)
+    out_a, _ = model.sample_next([('obs', randn(3, 4, 4))], prefilled = saved_ctx_1, init_modality_noise = branch_noise, **step_kw)
+    out_b, _ = model.sample_next([('obs', randn(3, 4, 4))], prefilled = saved_ctx_1, init_modality_noise = branch_noise, **step_kw)
+    assert saved_ctx_1.seq_len == saved_len and not torch.allclose(out_a[0].tensor, out_b[0].tensor, atol = 1e-4)
+
+    vec_ctxs = [demo_ctx, demo_ctx]
+    for t in range(3):
+        outs, vec_ctxs = model.sample_next_many([[('obs', obs_seq[t])], [('obs', randn(3, 4, 4))]], prefilled = vec_ctxs, init_modality_noise = noises[t], **step_kw)
+        assert torch.allclose(outs[0][0].tensor, actions[t], atol = 1e-4)
+
+    assert model.sample_many([], return_prefilled = True) == ([], [])
+
+
+def test_step_by_step_batched_cfg_rules_and_guidance():
+    torch.manual_seed(3)
+
+    model = Transfusion(
+        num_text_tokens = 12,
+        model_output_clean = True,
+        modality_experts = True,
+        modalities = dict(
+            img = Modality(dim_latent = 4, default_shape = (2,), self_attn = 'causal', attend_to = ('text', 'img'), expert = 'img'),
+            tag = Modality(num_tokens = 5, default_shape = (1,), expert = 'tag'),
+            seq = Modality(num_tokens = 4),
+            q = Modality(num_learned_tokens = 1, attend_to = ('text', 'img'), head = nn.Linear(32, 1)),
+        ),
+        transformer = dict(dim = 32, depth = 2, heads = 4, dim_head = 8, flash = False),
+    )
+
+    batch = [
+        [tensor([1, 2, 3])],                                                        # early EOS
+        [tensor([4, 5]), ('img', randn(2, 4)), tensor([6]), ('tag', tensor([2]))],  # causal img + len-1 shaped discrete
+        [tensor([7]), ('seq', tensor([1, 3])), ('img', randn(2, 4)), tensor([8])],  # var discrete + consecutive img
+    ]
+    opt = torch.optim.Adam(model.parameters(), lr = 3e-2)
+    for _ in range(90):
+        opt.zero_grad()
+        model(batch, prob_uncond = 0.).backward()
+        opt.step()
+    model.eval()
+
+    prompts = [tensor([1]), tensor([4]), tensor([7])]
+    prefixes = [[tensor([model.sos_id, int(p.item())])] for p in prompts]
+    kw = dict(text_temperature = 0., cfg_scale = 2.0, modality_steps = 3, max_length = 48)
+
+    # 1. batched async-EOS parity (1-modality and 1-text-token) with custom attn_rules + MoT + model_output_clean
+    torch.manual_seed(99)
+    full_many = model.sample_many(prompts, show_pbar = False, **kw)
+
+    for step_kw, max_steps in ((dict(), 30), (dict(max_text_tokens = 1), 80)):
+        torch.manual_seed(99)
+        ctxs, acc, saw_async = None, [[] for _ in prompts], False
+        for _ in range(max_steps):
+            deltas, ctxs = model.sample_next_many(prompts if not exists(ctxs) else None, prefilled = ctxs, **step_kw, **kw)
+            for i, d in enumerate(deltas):
+                acc[i].extend(d)
+            saw_async |= any(c.is_done for c in ctxs) and not all(c.is_done for c in ctxs)
+            if all(c.is_done for c in ctxs):
+                break
+        assert all(c.is_done for c in ctxs) and saw_async
+        for i in range(len(prompts)):
+            assert_samples_equal(full_many[i], tf_mod.concat_contiguous_text([*prefixes[i], *acc[i]]))
+
+    # 2. explicit `uncond_prompt` CFG across 1-modality, 1-token, mixed text caps, direct `sample_one`, and post-EOS resume
+    u_prompt = tensor([9, 10, 11])
+    uc_kw = dict(text_temperature = 0., cfg_scale = 2.5, modality_steps = 3, max_length = 48)
+
+    torch.manual_seed(42)
+    ref_uc = model.sample_one(tensor([4]), uncond_prompt = u_prompt, cache_kv = False, show_pbar = False, **uc_kw)
+
+    caps = (1, 2, None, 1, None)
+    schedules = (
+        lambda i, c: dict(uncond_prompt = u_prompt if not exists(c) else None, **uc_kw),
+        lambda i, c: dict(uncond_prompt = u_prompt if not exists(c) else None, max_text_tokens = 1, **uc_kw),
+        lambda i, c: dict(uncond_prompt = u_prompt if not exists(c) else None, max_text_tokens = caps[i % len(caps)], **uc_kw),
+    )
+    for sched in schedules:
+        acc, ctx_u, _ = _rollout_next(model, tensor([4]), seed = 42, max_steps = 60, step_fn = sched)
+        assert ctx_u.is_done
+        assert_samples_equal(ref_uc, tf_mod.concat_contiguous_text([tensor([model.sos_id, 4]), *acc]))
+
+    # direct `sample_one(..., max_modalities = 1, return_prefilled = True)` + extending finished context resets `is_done`
+    torch.manual_seed(42)
+    ctx_d, acc_d = None, []
+    for _ in range(30):
+        d, ctx_d = model.sample_one(
+            tensor([4]) if not exists(ctx_d) else None, prefilled = ctx_d,
+            uncond_prompt = u_prompt if not exists(ctx_d) else None,
+            max_modalities = 1, return_only_generated = True, return_prefilled = True, show_pbar = False, **uc_kw
+        )
+        acc_d.extend(d)
+        if ctx_d.is_done:
+            break
+    assert_samples_equal(ref_uc, tf_mod.concat_contiguous_text([tensor([model.sos_id, 4]), *acc_d]))
+
+    resumed_out, ctx_res = model.sample_next(tensor([1, 2]), prefilled = ctx_d, force_modality_at_start = ('img', (2,)), modality_steps = 2, cfg_scale = 1.0, return_without_prompt = True)
+    assert len(resumed_out) == 1 and resumed_out[0].modality_type == 'img' and not ctx_res.is_done
+
+    # commit_context_time < 1 parity (cached one-shot == 1-token step-by-step)
+    cct_kw = dict(text_temperature = 0., cfg_scale = 2.0, modality_steps = 3, commit_context_time = 0.85, max_length = 48)
+    torch.manual_seed(55)
+    ref_cct = model.sample_one(tensor([4]), cache_kv = True, show_pbar = False, **cct_kw)
+    acc_cct, ctx_cct, _ = _rollout_next(model, tensor([4]), seed = 55, max_steps = 60, max_text_tokens = 1, **cct_kw)
+    assert ctx_cct.is_done
+    assert_samples_equal(ref_cct, tf_mod.concat_contiguous_text([tensor([model.sos_id, 4]), *acc_cct]))
+
+    # 3. prefilled-aware `velocity_guide_fn` parity (step-by-step == one-shot)
+    lens_oneshot, lens_step = [], []
+    def make_guide(log):
+        def guide(x, v, t, *, prefilled, **_):
+            log.append(prefilled[0].seq_len)
+            return v + 0.1 * model.forward_learned_tokens(['q'], prefilled = prefilled)['q'][0].mean()
+        return guide
+
+    vg_kw = dict(text_temperature = 0., cfg_scale = 1.0, modality_steps = 3, max_length = 32)
+    torch.manual_seed(17)
+    ref_vg = model.sample_one(tensor([4]), velocity_guide_fn = make_guide(lens_oneshot), show_pbar = False, **vg_kw)
+    acc_vg, ctx_vg, _ = _rollout_next(model, tensor([4]), seed = 17, max_steps = 30, velocity_guide_fn = make_guide(lens_step), **vg_kw)
+    assert ctx_vg.is_done and len(lens_oneshot) > 0 and lens_oneshot == lens_step
+    assert_samples_equal(ref_vg, tf_mod.concat_contiguous_text([tensor([model.sos_id, 4]), *acc_vg]))
+
+    # 4. different-length explicit `uncond_prompt` multi-step CFG rollout stays O(1) and matches from-scratch
+    u_diff = tensor([1, 2, 3, 4, 5])
+    ctx_diff = model.prefill(tensor([4]), uncond_prompt = u_diff)
+    h_cond, h_uncond = [tensor([4])], [u_diff]
+    for step_i in range(3):
+        n_i, obs_i = randn(2, 4), (('img', randn(2, 4)) if step_i > 0 else None)
+        out_i, ctx_diff = model.sample_next([obs_i] if exists(obs_i) else None, prefilled = ctx_diff, force_modality_at_start = ('img', (2,)), init_modality_noise = n_i, modality_steps = 3, cfg_scale = 2.5, return_without_prompt = True)
+        assert exists(ctx_diff.uncond) and ctx_diff.uncond.seq_len != ctx_diff.seq_len
+        if exists(obs_i):
+            h_cond.append(obs_i)
+            h_uncond.append(obs_i)
+        ref_i = model.sample_one(h_cond, uncond_prompt = h_uncond, force_modality_at_start = ('img', (2,)), init_modality_noise = n_i, modality_steps = 3, cfg_scale = 2.5, cache_kv = False, max_modalities = 1, return_without_prompt = True, show_pbar = False)
+        assert torch.allclose(out_i[0].tensor, ref_i[0].tensor, atol = 1e-4)
+        h_cond.append(('img', out_i[0].tensor))
+        h_uncond.append(('img', out_i[0].tensor))
+
+
+
