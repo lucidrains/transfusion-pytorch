@@ -250,6 +250,44 @@ clean_text = sampled.text
 loss = model([sampled.as_input()])
 ```
 
+### Defining your own modality
+
+Define a custom modality with a `FieldCodec` and pass it straight into `Transfusion`:
+
+```python
+from pathlib import Path
+from torch import tensor, long
+from transfusion_pytorch import Transfusion, FieldCodec, TextCodec
+
+AMINO_ACIDS = 'ACDEFGHIKLMNPQRSTVWY'
+
+fasta = FieldCodec(
+    num_tokens = len(AMINO_ACIDS),
+    encode = lambda s: tensor([AMINO_ACIDS.index(c) for c in s.strip().upper()], dtype = long),
+    decode = lambda t: ''.join(AMINO_ACIDS[i] for i in t.tolist()),
+    file_ext = ('.fasta', '.fa'),
+    load = lambda p: ''.join(l.strip() for l in p.read_text().splitlines() if l.strip() and not l.startswith('>')),
+    save = lambda s, p: p.write_text(f'>seq\n{s}\n'),
+)
+
+model = Transfusion(
+    text_codec = TextCodec(),
+    modalities = dict(protein = fasta),
+    transformer = dict(dim = 512, depth = 8)
+)
+
+schema = model.sample_schema()
+sample = schema.from_dict(dict(text = 'helix', protein = Path('./peptide.fasta')))
+
+loss = model([sample])
+loss.backward()
+
+sampled = model.sample(schema.from_dict(dict(text = 'helix')), force_modality_at_start = 'protein')
+seq = sampled.generated.decode().only('protein')
+```
+
+See [train_fasta.py](./train_fasta.py) for a runnable short-sequence example.
+
 ### `SampleSchema` (files, images, audio, and structured fields)
 
 To convert between external representations (files, strings, PIL images, numpy arrays, `.wav` audio, dicts / dataclasses) and model-ready `ModalitySample`s, attach `FieldCodec`s to a `SampleSchema`:

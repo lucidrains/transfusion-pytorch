@@ -1190,7 +1190,7 @@ class Modality:
     loss_weight: float = 1.0
 
     # continuous
-    channel_first: bool = False
+    channel_first: bool | None = None
     add_pos_emb: bool = False
     pos_emb_norm: bool = True
     pos_emb_init_scale: float | None = None
@@ -1214,10 +1214,34 @@ class Modality:
     # mixture-of-transformers expert routing (`None`/`False` shares default trunk, `True` creates dedicated expert, shared key shares an expert)
     expert: bool | ModalityKey | None = None
 
+    # data codec (representation transforms & file I/O)
+    codec: FieldCodec | None = None
+
     def __post_init__(self):
+        if exists(self.codec):
+            assert isinstance(self.codec, FieldCodec), f'`codec` must be a FieldCodec, received {type(self.codec).__name__}'
+            if not exists(self.encoder):
+                codec = self.codec
+                assert codec.kind != 'text', "Modality cannot use a 'text' codec; pass `text_codec = ...` on Transfusion or set `kind = 'discrete'`"
+                if not any(exists(v) for v in (self.num_tokens, self.dim_latent, self.num_learned_tokens)):
+                    self.num_tokens = codec.num_tokens if codec.kind == 'discrete' else None
+                    self.dim_latent = codec.dim_latent if codec.kind == 'continuous' else None
+                self.num_dim = default(self.num_dim, codec.num_dim)
+                if self.is_continuous:
+                    self.channel_first = default(self.channel_first, codec.channel_first)
+
+        self.channel_first = default(self.channel_first, False)
+
         num_kinds = int(exists(self.num_tokens)) + int(exists(self.dim_latent)) + int(exists(self.num_learned_tokens))
         assert num_kinds == 1, \
             'Modality must specify exactly one of `num_tokens` (discrete), `dim_latent` (continuous), or `num_learned_tokens` (learned token block)'
+
+        if exists(self.codec) and not exists(self.encoder):
+            codec = self.codec
+            assert not exists(codec.kind) or codec.kind == self.kind, f'Modality ({self.kind}) conflicts with codec kind {codec.kind!r}'
+            for attr in ('num_tokens', 'dim_latent', 'num_dim', *(('channel_first',) if self.is_continuous else ())):
+                m_val, c_val = getattr(self, attr), getattr(codec, attr)
+                assert not (exists(m_val) and exists(c_val)) or m_val == c_val, f'Modality `{attr}` ({m_val}) conflicts with codec `{attr}` ({c_val})'
 
         if exists(self.expert) and not isinstance(self.expert, bool):
             assert (isinstance(self.expert, str) and len(self.expert) > 0) or (isinstance(self.expert, int) and self.expert >= 0), \
@@ -1239,6 +1263,10 @@ class Modality:
                 self.pos_width = 0
             assert self.pos_width in (0, 1, self.num_learned_tokens), \
                 f'learned token block `pos_width` must be 0, 1, or num_learned_tokens ({self.num_learned_tokens}), received {self.pos_width}'
+
+    @property
+    def kind(self) -> Literal['discrete', 'continuous', 'learned']:
+        return 'learned' if self.is_learned else ('discrete' if self.is_discrete else 'continuous')
 
     @property
     def is_discrete(self) -> bool:
@@ -1422,7 +1450,7 @@ def legacy_continuous_to_modalities(
     ]
 
 def parse_modalities_config(
-    modalities: dict[ModalityKey, dict | Modality] | list[dict | Modality] | tuple[dict | Modality, ...] | None
+    modalities: dict[ModalityKey, dict | Modality | FieldCodec] | list[dict | Modality | FieldCodec] | tuple[dict | Modality | FieldCodec, ...] | None
 ) -> tuple[list[tuple[ModalityKey, Modality]], list[tuple[ModalityKey, Modality]], list[tuple[ModalityKey, Modality]], list[ModalityKey]]:
     if not exists(modalities):
         return [], [], [], []
@@ -1441,8 +1469,10 @@ def parse_modalities_config(
 
         if isinstance(cfg, dict):
             cfg = Modality(**cfg)
+        elif isinstance(cfg, FieldCodec):
+            cfg = Modality(codec = cfg)
 
-        assert isinstance(cfg, Modality), f'modality {key!r} must be a Modality or dict, received {type(cfg).__name__}'
+        assert isinstance(cfg, Modality), f'modality {key!r} must be a Modality, FieldCodec, or dict, received {type(cfg).__name__}'
 
         ordered_keys.append(key)
         if cfg.is_learned:
@@ -3912,8 +3942,9 @@ class Transfusion(Module):
     def __init__(
         self,
         *,
-        num_text_tokens,
+        num_text_tokens: int | None = None,
         transformer: dict | Transformer,
+        text_codec: FieldCodec | None = None,
         model_output_clean = False, # https://arxiv.org/abs/2511.13720
         dim_latent: int | tuple[int, ...] | None = None,
         channel_first_latent: bool | tuple[bool, ...] = False,
@@ -3926,7 +3957,7 @@ class Transfusion(Module):
         modality_num_dim: int | tuple[int, ...] | None = None,
         to_modality_shape_fn: Callable | tuple[Callable, ...] = default_to_modality_shape_fn,
         modality_time_dist: TimeDistSpec = None,
-        modalities: dict[ModalityKey, dict | Modality] | list[dict | Modality] | tuple[dict | Modality, ...] | None = None,
+        modalities: dict[ModalityKey, dict | Modality | FieldCodec] | list[dict | Modality | FieldCodec] | tuple[dict | Modality | FieldCodec, ...] | None = None,
         modality_experts: bool | Sequence[ModalityKey] | dict[ModalityKey, bool | ModalityKey] | None = None,
         attn_rules: dict[tuple[ModalityKey, ModalityKey], AttnRuleValue] | Tensor | list | tuple | None = None,
         ignore_index = -1,
@@ -4082,9 +4113,23 @@ class Transfusion(Module):
         self.modality_encoder_decoder_requires_batch_dim = modality_encoder_decoder_requires_batch_dim
         self.maybe_add_temp_batch_dim = add_temp_batch_dim if modality_encoder_decoder_requires_batch_dim else identity
 
-        # store number of text tokens
+        # store number of text tokens & attached codecs
+
+        if exists(text_codec):
+            assert not exists(text_codec.kind) or text_codec.kind == 'text', \
+                f'`text_codec` must have kind="text" (or None), received {text_codec.kind!r}'
+            num_text_tokens = default(num_text_tokens, text_codec.num_tokens)
+            assert not exists(text_codec.num_tokens) or num_text_tokens == text_codec.num_tokens, \
+                f'`num_text_tokens` ({num_text_tokens}) conflicts with `text_codec.num_tokens` ({text_codec.num_tokens})'
+
+        assert exists(num_text_tokens), 'pass `num_text_tokens` (or a `text_codec` with `num_tokens`)'
 
         self.num_text_tokens = num_text_tokens
+        self._codecs: dict[ModalityKey, FieldCodec] = {
+            **({TEXT_KEY: text_codec} if exists(text_codec) else {}),
+            **{key: cfg.codec for key, cfg in all_entries if exists(cfg.codec)}
+        }
+        self._cached_default_schema: SampleSchema | None = None
 
         # entire "sentence" start and end id, plus null text id for classifier free guidance
 
@@ -4662,6 +4707,13 @@ class Transfusion(Module):
                     params.extend([exp[0].weight, exp[-1].weight])
 
         return params
+
+    def _default_schema(self) -> SampleSchema | None:
+        if not self._codecs:
+            return None
+        if not exists(self._cached_default_schema):
+            self._cached_default_schema = SampleSchema.from_model(self)
+        return self._cached_default_schema
 
     def sample_schema(self, codecs: dict[ModalityKey, FieldCodec] | None = None, *, strict: bool = True) -> SampleSchema:
         """ Build a `SampleSchema` derived from this model's registered modalities, optionally merging custom codecs. """
@@ -5779,7 +5831,8 @@ class Transfusion(Module):
             eos_id = self.eos_id,
             num_prompt_parts = num_prompt_parts,
             prompt_last_text_len = prompt_last_text_len,
-            is_sampled_output = True
+            is_sampled_output = True,
+            schema = self._default_schema()
         )
 
     def _finalize_samples(
