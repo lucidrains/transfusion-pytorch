@@ -40,6 +40,16 @@ from torch_einops_utils.shape import exists, default, divisible_by
 
 from .welford_normalizer import apply_latent_normalizer
 from .attn_rules import Chunk, is_key as is_modality_key
+from .modality_sample import (
+    ItemLossWeight,
+    ModalityItem,
+    ModalitySample as _ModalitySampleClass,
+    ModalityBatch,
+    TEXT_KEY,
+    validate_continuous_tensor,
+    validate_loss_weight,
+    validate_modality_key
+)
 from .nim import get_nim_fast_ops, tensor_buffer
 from .slot_adanorm import SlotLayout, SlotTimeCond, use_compact_time_cond_enabled
 from .self_flow import (
@@ -72,15 +82,6 @@ Int   = TorchTyping(jaxtyping.Int)
 
 # types
 
-ItemLossWeight = bool | int | float | Tensor | list
-
-class ModalityItem(NamedTuple):
-    # a modality in a sample, with named fields - used by the sampling API for returned samples
-
-    modality_type: int | str
-    tensor: Float['...'] | Int['...']
-    loss_weight: ItemLossWeight | None = None
-
 ModalitySampleItem = (
     Int[''] | Int['_'] | Float['...'] |
     tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem |
@@ -89,7 +90,7 @@ ModalitySampleItem = (
     str | tuple[int] | tuple[str] | Chunk
 )
 
-ModalitySample = list[ModalitySampleItem]
+ModalitySample = _ModalitySampleClass | list[ModalitySampleItem]
 
 BatchedModalitySampleItem = (
     Int['_ _'] | Float['_ ...'] |
@@ -99,7 +100,7 @@ BatchedModalitySampleItem = (
     str | tuple[int] | tuple[str] | Chunk
 )
 
-BatchedModalitySample = list[BatchedModalitySampleItem]
+BatchedModalitySample = ModalityBatch | list[BatchedModalitySampleItem]
 
 class ParsedItem(NamedTuple):
     # one raw batch entry normalized to its kind, tensor, modality type and trailing loss weight spec
@@ -782,28 +783,68 @@ def parse_modality_item(item) -> ParsedItem:
     # normalize one batch item to its kind, tensor (warding a lone zero-dim text token to length 1),
     # modality type and trailing loss weight spec - a number or a per-token tensor / list when given
 
-    def ward_scalar(tensor):
-        return rearrange(tensor, '-> 1') if is_int_tensor(tensor) and tensor.ndim == 0 else tensor
+    def ward_scalar(t):
+        return rearrange(t, '-> 1') if is_int_tensor(t) and t.ndim == 0 else t
+
+    assert exists(item), 'None is not a valid modality sample item'
 
     if isinstance(item, tuple):
         assert len(item) >= 1, 'empty tuple is not a valid modality sample item'
         first, *rest = item
 
+        if isinstance(first, bool):
+            raise AssertionError(
+                f'bool {first!r} is not a valid modality key; modality keys must be str or non-negative int'
+            )
+
         if is_modality_key(first):
             # (modality_key, tensor[, loss_weight])
 
-            assert len(rest) >= 1, f'modality tuple ({first!r},) is missing its tensor'
-            tensor, weight = rest[0], rest[1] if len(rest) > 1 else None
-            return ParsedItem('modality', ward_scalar(tensor), first, weight)
+            validate_modality_key(first)
+            assert len(rest) in (1, 2), (
+                f'modality tuple for {first!r} must have 2 or 3 elements `(key, tensor[, loss_weight])`, '
+                f'received length {len(item)}'
+            )
+            payload, weight = rest[0], rest[1] if len(rest) == 2 else None
+            assert is_tensor(payload), (
+                f'expected torch.Tensor for modality {first!r}, received {type(payload).__name__}'
+            )
+            if first == TEXT_KEY:
+                assert is_int_tensor(payload), (
+                    f'text modality expects int32/int64 tensor, received {payload.dtype}'
+                )
+                return ParsedItem('text', ward_scalar(payload), None, weight)
+            return ParsedItem('modality', ward_scalar(payload), first, weight)
 
         # (tensor[, loss_weight])
 
+        assert is_tensor(first), (
+            f'invalid tuple item: first element must be a modality key (str/int) or Tensor, '
+            f'received {type(first).__name__}: {first!r}'
+        )
+        assert len(rest) <= 1, (
+            f'unkeyed tensor tuple must have at most 2 elements `(tensor, loss_weight)`, received length {len(item)}'
+        )
         weight = rest[0] if rest else None
-        kind = 'text' if is_int_tensor(first) else 'modality'
-        return ParsedItem(kind, ward_scalar(first), 0 if kind == 'modality' else None, weight)
+        if is_int_tensor(first):
+            return ParsedItem('text', ward_scalar(first), None, weight)
+        assert first.is_floating_point(), (
+            f'bare tensor must be int32/int64 (text) or floating-point (continuous modality 0), '
+            f'received dtype {first.dtype}; pass an explicit `(modality_key, tensor)` tuple otherwise'
+        )
+        return ParsedItem('modality', first, 0, weight)
 
-    kind = 'text' if is_int_tensor(item) else 'modality'
-    return ParsedItem(kind, ward_scalar(item), 0 if kind == 'modality' else None, None)
+    assert is_tensor(item), (
+        f'unsupported modality sample item of type {type(item).__name__}: {item!r}; '
+        f'expected Tensor, (key, Tensor[, loss_weight]), ModalityItem, Chunk, or learned token key'
+    )
+    if is_int_tensor(item):
+        return ParsedItem('text', ward_scalar(item), None, None)
+    assert item.is_floating_point(), (
+        f'bare tensor must be int32/int64 (text) or floating-point (continuous modality 0), '
+        f'received dtype {item.dtype}; pass an explicit `(modality_key, tensor)` tuple otherwise'
+    )
+    return ParsedItem('modality', item, 0, None)
 
 def to_named_modality_item(item) -> ModalityItem | None:
     # normalize a modality sample entry into its named `ModalityItem`, or None when it is text -
@@ -824,29 +865,21 @@ def normalize_item_spec(spec) -> tuple[ItemLossWeight, bool]:
     #   Bool / Float tensor or list - per-token loss weights over the item's tokens, any shape
     #   (flattened), length asserted
 
-    if not exists(spec):
-        return 1.0, False
-
-    if spec is True:
+    if not exists(spec) or spec is True:
         return 1.0, False
 
     if spec is False:
         return 0.0, True
 
+    validate_loss_weight(spec, allow_batched = False)
+
     if isinstance(spec, (int, float)):
-        assert not isinstance(spec, bool)
         return float(spec), False
 
     if isinstance(spec, (list, tuple)):
         spec = tensor(spec)
-        if not (spec.dtype == torch.bool or spec.is_floating_point() or spec.is_complex()):
-            spec = spec.float()
 
-    if is_tensor(spec):
-        assert spec.dtype == torch.bool or spec.is_floating_point(), f'per-token loss weights must be Bool or Float, received {spec.dtype}'
-        return spec.float().reshape(-1), False
-
-    raise AssertionError(f'invalid loss weight for a sample item - must be a bool, number, or a Bool / Float tensor or list over the item tokens, received {spec}')
+    return spec.float().reshape(-1), False
 
 def weight_is_zero(weight: ItemLossWeight) -> bool:
     if is_tensor(weight):
@@ -859,15 +892,15 @@ def is_withheld(weight: ItemLossWeight, not_attended: bool) -> bool:
     return not_attended or weight_is_zero(weight)
 
 def validate_modality(modality_tensor: Tensor, modality_type: int, model) -> None:
-    # check the modality sample against the modality info for that type
-
     assert 0 <= modality_type < model.num_modalities, f'received a modality index that is out of range. only {model.num_modalities} modalities specified'
-
     mod = model.get_modality_info_by_slot(modality_type)
-    channel_dim = 0 if mod.channel_first_latent else -1
-
-    assert mod.dim_latent == modality_tensor.shape[channel_dim], f'mismatch for modality latent dimension - expected {mod.dim_latent} but received {modality_tensor.shape[channel_dim]} - modality shape is {tuple(modality_tensor.shape)}, perhaps you need to set `channel_first_latent` to the correct value'
-    assert not exists(mod.num_dim) or mod.num_dim == (len(modality_tensor.shape) - 1), f'mismatch for modality number of dimensions - expected {mod.num_dim} but received {len(modality_tensor.shape) - 1} {modality_tensor.shape}'
+    validate_continuous_tensor(
+        modality_tensor,
+        label = f'continuous modality {modality_type!r}',
+        dim_latent = mod.dim_latent,
+        num_dim = mod.num_dim,
+        channel_first = mod.channel_first_latent
+    )
 
 def model_to_pred_flow(batch_index, start_index, modality_length, unpack_fn):
     # for parsing out the predicted flow from the flattened sequence of tokens coming out of the transformer
@@ -1779,6 +1812,10 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
                     sample_sig.append(-1 if item.ndim == 0 else item.shape[0])
                     user_text.append(item)
                 else:
+                    assert item.is_floating_point(), (
+                        f'bare tensor must be int32/int64 (text) or floating-point (continuous modality 0), '
+                        f'received dtype {item.dtype}; pass an explicit `(modality_key, tensor)` tuple otherwise'
+                    )
                     sample_sig.append((0, item.shape))
                     mod_tensors.append(item)
                     num_mod += 1
@@ -1786,14 +1823,14 @@ def scan_raw_batch(modalities: list[ModalitySample]) -> BatchScan:
 
             # standard (modality_type, tensor) tuple or default-weight ModalityItem
 
-            if type(item) is tuple and len(item) == 2 and type(item[0]) is int:
+            if type(item) is tuple and len(item) == 2 and type(item[0]) is int and item[0] >= 0 and is_tensor(item[1]):
                 mtype, t = item
                 sample_sig.append((mtype, t.shape))
                 mod_tensors.append(t)
                 num_mod += 1
                 continue
 
-            if type(item) is ModalityItem and (not exists(item.loss_weight) or item.loss_weight is True) and type(item.modality_type) is int:
+            if type(item) is ModalityItem and (not exists(item.loss_weight) or item.loss_weight is True) and type(item.modality_type) is int and is_tensor(item.tensor):
                 sample_sig.append((item.modality_type, item.tensor.shape))
                 mod_tensors.append(item.tensor)
                 num_mod += 1

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Literal, NamedTuple
@@ -129,6 +130,27 @@ class Chunk:
     attended_by: ModalitySelector | None = None
     cross_attn: Literal['causal', 'full'] | None = None
 
+    def __post_init__(self):
+        assert exists(self.item), 'Chunk `item` cannot be None'
+        assert not isinstance(self.item, Chunk), (
+            'nested `Chunk(Chunk(...))` is not supported; combine attributes into a single `Chunk`'
+        )
+        if exists(self.tag):
+            assert isinstance(self.tag, str) and len(self.tag) > 0, (
+                f'Chunk `tag` must be a non-empty string, received {self.tag!r}'
+            )
+        if exists(self.cross_attn):
+            parse_cross_attn(self.cross_attn)
+        if exists(self.loss_weight):
+            if isinstance(self.loss_weight, (int, float)) and not isinstance(self.loss_weight, bool):
+                val = float(self.loss_weight)
+                assert math.isfinite(val) and val >= 0., f'Chunk `loss_weight` must be finite and >= 0, received {self.loss_weight!r}'
+            has_inner_lw = isinstance(self.item, tuple) and (
+                (len(self.item) == 3 and is_key(self.item[0]) and exists(self.item[2]))
+                or (len(self.item) == 2 and is_tensor(self.item[0]) and exists(self.item[1]))
+            )
+            assert not has_inner_lw, 'do not specify `loss_weight` on both `Chunk` and its inner item; set it in one place only'
+
 @dataclass
 class ChunkAttnSpec:
     attend_to: ModalitySelector | None = None
@@ -197,6 +219,16 @@ def chunk_to_spec(chunk: Chunk | None) -> ChunkAttnSpec | None:
     spec = ChunkAttnSpec(**{f: getattr(chunk, f, None) for f in SPEC_FIELDS})
     return None if spec.is_empty() else spec
 
+def resolve_learned_loss_weight(outer: Chunk | None, inner: Any, key: ModalityKey) -> bool | None:
+    inner_lw = inner[2] if (isinstance(inner, tuple) and len(inner) == 3) else None
+    eff_lw = outer.loss_weight if (exists(outer) and exists(outer.loss_weight)) else inner_lw
+    if exists(eff_lw):
+        assert isinstance(eff_lw, bool), (
+            f'learned token block {key!r} does not support non-boolean loss_weight (received {eff_lw!r}); '
+            f'only None, True, or False (not attended) are valid'
+        )
+    return eff_lw
+
 def parse_learned_item(model, item) -> tuple[bool, ModalityKey | None, Tensor | None]:
     learned_info = model._learned_token_info
 
@@ -208,7 +240,12 @@ def parse_learned_item(model, item) -> tuple[bool, ModalityKey | None, Tensor | 
         assert item[0] in learned_info, f'1-tuple {item!r} is not a registered learned token block (registered: {model.learned_token_keys})'
         return True, item[0], None
 
-    if isinstance(item, tuple) and len(item) == 2 and is_key(item[0]) and item[0] in learned_info:
+    if isinstance(item, tuple) and len(item) in (2, 3) and is_key(item[0]) and item[0] in learned_info:
+        if len(item) == 3 and exists(item[2]):
+            assert isinstance(item[2], bool), (
+                f'learned token block {item[0]!r} does not support non-boolean loss_weight (received {item[2]!r}); '
+                f'only None, True, or False (not attended) are valid'
+            )
         return True, item[0], item[1]
 
     return False, None, None
@@ -801,8 +838,8 @@ def prepare_chunk_batch(
             cid = len(metas)
 
             if p.is_learned:
-                has_lw = exists(p.outer) and exists(p.outer.loss_weight) and exists(normalize_item_spec_fn)
-                not_att = normalize_item_spec_fn(p.outer.loss_weight)[1] if has_lw else False
+                eff_lw = resolve_learned_loss_weight(p.outer, p.inner, p.token_key)
+                not_att = normalize_item_spec_fn(eff_lw)[1] if (exists(eff_lw) and exists(normalize_item_spec_fn)) else False
                 metas.append(build_chunk_meta(model, p, None, next_u, not_att))
                 next_u += 1
                 continue

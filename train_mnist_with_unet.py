@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 from torch import tensor, nn
 from torch.nn import Module
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 from torch.optim import Adam
 
 from einops import rearrange
@@ -13,9 +13,9 @@ import torchvision
 import torchvision.transforms as T
 from torchvision.utils import save_image
 
-from transfusion_pytorch import Transfusion, print_modality_sample
+from transfusion_pytorch import ModalitySample, Transfusion, print_modality_sample
 
-device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
 rmtree('./results', ignore_errors = True)
 results_folder = Path('./results')
@@ -78,24 +78,14 @@ class MnistDataset(Dataset):
         return len(self.mnist)
 
     def __getitem__(self, idx):
-        pil, labels = self.mnist[idx]
-        digit_tensor = T.PILToTensor()(pil)
-        output =  tensor(labels), (digit_tensor / 255).float()
-
-        if not IMAGE_AFTER_TEXT:
-            return output
-
-        first, second = output
-        return second, first
+        pil, label = self.mnist[idx]
+        img = (T.PILToTensor()(pil) / 255).float()
+        return ModalitySample.of(tensor(label), img) if IMAGE_AFTER_TEXT else ModalitySample.of(img, tensor(label))
 
 def cycle(iter_dl):
     while True:
         for batch in iter_dl:
             yield batch
-
-def collate_fn(data):
-    data = [*map(list, data)]
-    return data
 
 dataset = MnistDataset()
 dataloader = model.create_dataloader(dataset, batch_size = 16, shuffle = True)
@@ -125,20 +115,11 @@ for step in range(1, NUM_TRAIN_STEPS + 1):
 
     if divisible_by(step, SAMPLE_EVERY):
         one_multimodal_sample = ema_model.sample(max_length = 384)
-
         print_modality_sample(one_multimodal_sample)
 
-        if len(one_multimodal_sample) < 2:
+        image = one_multimodal_sample.first(0, default = None)
+        if image is None:
             continue
 
-        if IMAGE_AFTER_TEXT:
-            _, maybe_image, maybe_label = one_multimodal_sample
-        else:
-            maybe_label, maybe_image, *_ = one_multimodal_sample
-
-        filename = f'{step}.{maybe_label[1].item()}.png'
-
-        save_image(
-            maybe_image[1].cpu(),
-            str(results_folder / filename),
-        )
+        label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
+        save_image(image.cpu(), str(results_folder / f'{step}.{label_str}.png'))

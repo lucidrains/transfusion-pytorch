@@ -198,6 +198,126 @@ loss.backward()
 sampled = model.generate_text_only(text[:, :1], 1024)
 ```
 
+### `ModalitySample` and `ModalityBatch`
+
+`sample` / `sample_one` / `sample_many` / `sample_next` return first-class `ModalitySample` objects (backwards-compatible with indexing, slicing, iteration, and `ModalityItem` tuples), while raw lists continue to work everywhere on input. `ModalitySample` and `ModalityBatch` eagerly validate keys, dtypes, shapes, `loss_weight`s, and `Chunk` rules with informative assertions:
+
+```python
+from torch import randint, randn
+from transfusion_pytorch import Transfusion, Modality, ModalitySample, ModalityBatch
+
+model = Transfusion(
+    num_text_tokens = 256,
+    modalities = dict(
+        video = Modality(dim_latent = 32, channel_first = True, default_shape = (2, 4, 4), num_dim = 3),
+        actions = Modality(dim_latent = 8, default_shape = (16,), num_dim = 1)
+    ),
+    transformer = dict(
+        dim = 512,
+        depth = 8
+    )
+)
+
+sample = (
+    ModalitySample()
+    .add('text', randint(0, 256, (16,)))
+    .add('video', randn(32, 2, 4, 4), loss_weight = 0.5)
+    .add('actions', randn(16, 8))
+).validate(model)
+
+# explicit batched container (use list[ModalitySample] for variable-length batches)
+
+batch = ModalityBatch.stack([sample, sample])
+loss = model(batch)
+loss.backward()
+
+# clean extraction on sampled outputs (framing tokens stripped on `.text`, `.order`, `.as_input()`)
+
+sampled = model.sample(
+    sample.as_context(),
+    force_modality_at_start = ('actions', (16,)),
+    max_length = 32,
+    cache_kv = True
+)
+
+actions = sampled.generated.only('actions')
+assert actions.shape == (16, 8)
+
+clean_text = sampled.text
+
+# feed a sampled output safely back into training (passing unstripped `sampled` raises a guard)
+
+loss = model([sampled.as_input()])
+```
+
+### `SampleSchema` (files, images, audio, and structured fields)
+
+To convert between external representations (files, strings, PIL images, numpy arrays, `.wav` audio, dicts / dataclasses) and model-ready `ModalitySample`s, attach `FieldCodec`s to a `SampleSchema`:
+
+```python
+from pathlib import Path
+from torch import randn
+from transfusion_pytorch import (
+    Transfusion,
+    Modality,
+    TextCodec,
+    ImageCodec,
+    AudioCodec,
+    StructCodec
+)
+
+model = Transfusion(
+    num_text_tokens = 256,
+    modalities = dict(
+        image = Modality(dim_latent = 3, channel_first = True, default_shape = (16, 16), num_dim = 2),
+        audio = Modality(dim_latent = 1, default_shape = (256,), num_dim = 1),
+        actions = Modality(dim_latent = 8, default_shape = (16,), num_dim = 1)
+    ),
+    transformer = dict(
+        dim = 512,
+        depth = 8
+    )
+)
+
+schema = model.sample_schema(
+    codecs = dict(
+        text = TextCodec(num_tokens = 256),
+        image = ImageCodec(size = (16, 16)),
+        audio = AudioCodec(sample_rate = 16000),
+        actions = StructCodec(dict(xyz = 3, rot = 3, grip = 2))
+    )
+)
+
+sample = schema.from_dict(
+    dict(
+        text = 'pick up the red block',
+        image = Path('./obs.png'),              # also accepts PIL.Image or np.ndarray
+        audio = Path('./instruction.wav'),      # 16-bit PCM .wav <-> waveform tensor
+        actions = dict(
+            xyz = randn(16, 3),
+            rot = randn(16, 3),
+            grip = randn(16, 2)
+        )
+    )
+)
+
+loss = model([sample])
+loss.backward()
+
+# decode back into strings, PIL images, waveforms, and dicts
+
+decoded = schema.to_dict(sample)
+assert decoded['text'] == 'pick up the red block'
+assert decoded['image'].size == (16, 16)
+assert decoded['audio'].ndim == 1
+assert decoded['actions']['xyz'].shape == (16, 3)
+
+# save & reload a sample as a directory bundle (manifest.json + .txt / .png / .wav / .json)
+
+sample.save(Path('./rollouts/ep_0'), schema)
+reloaded = schema.load(Path('./rollouts/ep_0'))
+```
+
 ## Examples
 
 To run any of the examples `train_{example_name}.py` in the project root, simply install dependencies first as so

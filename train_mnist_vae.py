@@ -8,7 +8,6 @@ import torch.nn.functional as F
 from torch.utils.data import Dataset, DataLoader
 from torch.optim import Adam
 
-from einops import rearrange
 from einops.layers.torch import Rearrange
 
 import torchvision
@@ -17,7 +16,9 @@ from torchvision.utils import save_image
 
 from tqdm import tqdm
 
-from transfusion_pytorch import Transfusion, print_modality_sample
+from transfusion_pytorch import ModalityBatch, ModalitySample, Transfusion, print_modality_sample
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
 rmtree('./results', ignore_errors = True)
 results_folder = Path('./results')
@@ -51,9 +52,9 @@ class MnistDataset(Dataset):
         return len(self.mnist)
 
     def __getitem__(self, idx):
-        pil, labels = self.mnist[idx]
+        pil, label = self.mnist[idx]
         digit_tensor = self.transform(pil)
-        return tensor(labels), (digit_tensor / 255).float()
+        return ModalitySample.of(tensor(label), (digit_tensor / 255).float())
 
 dataset = MnistDataset()
 
@@ -74,7 +75,7 @@ encoder = nn.Sequential(
     nn.Conv2d(8, dim_latent, 1),
     Rearrange('b d ... -> b ... d'),
     Normalize()
-).cuda()
+).to(device)
 
 decoder = nn.Sequential(
     Rearrange('b ... d -> b d ...'),
@@ -82,12 +83,12 @@ decoder = nn.Sequential(
     nn.ReLU(),
     nn.ConvTranspose2d(8, 4, 4, 2, 1),
     nn.Conv2d(4, 1, 3, padding = 1),
-).cuda()
+).to(device)
 
 # train autoencoder
 
 autoencoder_optimizer = Adam([*encoder.parameters(), *decoder.parameters()], lr = 3e-4)
-autoencoder_dataloader = DataLoader(dataset, batch_size = 32, shuffle = True)
+autoencoder_dataloader = DataLoader(dataset, batch_size = 32, shuffle = True, collate_fn = ModalityBatch.stack)
 
 autoencoder_iter_dl = cycle(autoencoder_dataloader)
 
@@ -95,8 +96,7 @@ print('training autoencoder')
 
 with tqdm(total = autoencoder_train_steps) as pbar:
     for _ in range(autoencoder_train_steps):
-        _, images = next(autoencoder_iter_dl)
-        images = images.cuda()
+        images = next(autoencoder_iter_dl).only(0).to(device)
 
         latents = encoder(images)
         latents = latents.lerp(torch.randn_like(latents), torch.rand_like(latents) * 0.2) # add a bit of noise to latents
@@ -129,11 +129,11 @@ model = Transfusion(
         dim_head = 32,
         heads = 8,
     )
-).cuda()
+).to(device)
 
 # training transfusion
 
-dataloader = model.create_dataloader(dataset, batch_size = 16, shuffle = True)
+dataloader = DataLoader(dataset, batch_size = 16, shuffle = True, collate_fn = ModalityBatch.stack)
 iter_dl = cycle(dataloader)
 
 optimizer = Adam(model.parameters_without_encoder_decoder(), lr = 3e-4)
@@ -166,17 +166,11 @@ with tqdm(total = transfusion_train_steps) as pbar:
 
         if divisible_by(step, 500):
             one_multimodal_sample = model.sample(max_length = 10)
-
             print_modality_sample(one_multimodal_sample)
 
-            if len(one_multimodal_sample) < 2:
+            image = one_multimodal_sample.first(0, default = None)
+            if image is None:
                 continue
 
-            maybe_label, maybe_image, *_ = one_multimodal_sample
-
-            filename = f'{step}.{maybe_label[1].item()}.png'
-
-            save_image(
-                maybe_image[1].cpu().clamp(min = 0., max = 1.),
-                str(results_folder / filename),
-            )
+            label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
+            save_image(image.cpu().clamp(min = 0., max = 1.), str(results_folder / f'{step}.{label_str}.png'))

@@ -28,12 +28,12 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from PIL import Image
-from torch import Tensor, is_tensor, tensor
+from torch import Tensor, tensor
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 from torch.utils.data import Dataset
 
-from transfusion_pytorch import Modality, Transfusion
+from transfusion_pytorch import AudioCodec, Modality, ModalitySample, TextCodec, Transfusion
 
 # constants
 
@@ -72,12 +72,6 @@ def parse_label(text: str, use_speaker: bool) -> tuple[str | None, str]:
         spk, word = text.split(':', 1)
         return spk.strip(), word.strip()
     return None, text.strip()
-
-def encode_text(text: str) -> Tensor:
-    return tensor([CHAR_TO_ID[c] for c in text])
-
-def decode_text(ids: list[int]) -> str:
-    return ''.join(VOCAB[i] for i in ids if 0 <= i < len(VOCAB))
 
 def edit_distance(a: str, b: str) -> int:
     dp = list(range(len(b) + 1))
@@ -154,13 +148,17 @@ def logmel_to_wav(logmel: Tensor, n_iter: int = 64) -> Tensor:
     y = istft(cur, length)
     return y / y.abs().max().clamp(min = 1e-6) * 0.9
 
-def save_wav(waveform: Tensor, path: Path, sample_rate: int = SAMPLE_RATE):
-    pcm = (waveform.detach().cpu().clamp(-1., 1.) * 32767).to(torch.int16).numpy()
-    with wave.open(str(path), 'wb') as f:
-        f.setnchannels(1)
-        f.setsampwidth(2)
-        f.setframerate(sample_rate)
-        f.writeframes(pcm.tobytes())
+TEXT_CODEC = TextCodec(
+    encode = lambda text: [CHAR_TO_ID[c] for c in text],
+    decode = lambda ids: ''.join(VOCAB[i] for i in ids.tolist() if 0 <= i < len(VOCAB)),
+    num_tokens = len(VOCAB),
+)
+
+SPEECH_CODEC = AudioCodec(
+    sample_rate = SAMPLE_RATE,
+    to_features = wav_to_logmel,
+    from_features = logmel_to_wav,
+)
 
 def save_spectrogram_grid(pairs: list[tuple[Tensor, Tensor]], path: Path):
     # real (top row) vs generated (bottom row) log-mel spectrograms
@@ -217,40 +215,9 @@ class SpokenDigitsDataset(Dataset):
     def __len__(self) -> int:
         return len(self.items)
 
-    def __getitem__(self, idx: int):
+    def __getitem__(self, idx: int) -> ModalitySample:
         label, _, _, lm = self.items[idx]
-        return [encode_text(label), ('speech', lm)]
-
-# decoding helpers
-
-def extract_decoded_order(items) -> tuple[int, ...]:
-    seen_order, order = False, []
-    for item in items:
-        mtype = getattr(item, 'modality_type', None)
-        if mtype == 'order':
-            seen_order = True
-        elif not seen_order:
-            continue
-        elif mtype == 'speech':
-            order.append(1)
-        elif is_tensor(item) and any(0 <= int(tok) < len(VOCAB) for tok in item.reshape(-1).tolist()):
-            order.append(0)
-    return tuple(order)
-
-def extract_decoded_text_after_speech(items) -> str:
-    seen_speech = False
-    for item in items:
-        if getattr(item, 'modality_type', None) == 'speech':
-            seen_speech = True
-        elif seen_speech and is_tensor(item):
-            return decode_text(item.reshape(-1).tolist()).strip()
-    return ''
-
-def extract_decoded_speech(items) -> Tensor | None:
-    for item in items:
-        if getattr(item, 'modality_type', None) == 'speech':
-            return item.tensor.detach().cpu()
-    return None
+        return ModalitySample.of(TEXT_CODEC.encode(label), ('speech', lm))
 
 # model
 
@@ -306,19 +273,19 @@ def eval_stt(
     show: int = 0,
 ) -> dict[str, float]:
     exact = word_ok = spk_ok = ed_sum = char_sum = shown = 0
-    prefix = [('order', tensor([1, 0]))] if with_order else []
+    prefix = ModalitySample.of(('order', tensor([1, 0]))) if with_order else ModalitySample()
 
     for start in range(0, len(items), eval_batch):
         chunk = items[start : start + eval_batch]
         outs = model.sample_many(
-            [prefix + [('speech', lm)] for _, _, _, lm in chunk],
+            [prefix.add('speech', lm) for _, _, _, lm in chunk],
             max_length = 24,
             text_temperature = 0.,
             cfg_scale = 1.,
             return_without_prompt = False,
         )
         for (ref, digit, spk, _), out in zip(chunk, outs):
-            pred = extract_decoded_text_after_speech(out)
+            pred = TEXT_CODEC.decode(out.after('speech').text).strip()
             pred_spk, pred_word = parse_label(pred, use_speaker)
             exact += int(pred == ref)
             word_ok += int(pred_word == DIGIT_WORDS[digit])
@@ -351,9 +318,9 @@ def eval_tts(
     sd_centroids = {k: torch.stack([mel_summary(lm) for lm in lms]).mean(0) for k, lms in real_by_sd.items()}
 
     specs = [(spk, d) for spk in (('george', 'lucas') if use_speaker else (None,)) for d in range(10)]
-    prefix = [('order', tensor([0, 1]))] if with_order else []
+    prefix = ModalitySample.of(('order', tensor([0, 1]))) if with_order else ModalitySample()
     outs = model.sample_many(
-        [prefix + [encode_text(format_label(spk, d))] for spk, d in specs],
+        [prefix.add('text', TEXT_CODEC.encode(format_label(spk, d))) for spk, d in specs],
         max_length = MAX_FRAMES + 16,
         modality_steps = modality_steps,
         text_temperature = 0.,
@@ -365,11 +332,11 @@ def eval_tts(
     nn_d = nn_sd = 0
 
     for (spk, d), out in zip(specs, outs):
-        lm = extract_decoded_speech(out)
+        lm = out.cpu().first('speech', default = None)
         if not exists(lm) or lm.shape[0] < 4:
             continue
 
-        wav = logmel_to_wav(lm)
+        wav = SPEECH_CODEC.decode(lm)
         rt_items.append((format_label(spk, d), d, spk or '', wav_to_logmel(wav, trim = False)))
 
         feat = mel_summary(lm)
@@ -380,7 +347,7 @@ def eval_tts(
         dur_errs.append(abs(lm.shape[0] - sum(r.shape[0] for r in ref_lms) / len(ref_lms)))
 
         if with_order:
-            save_wav(wav, out_dir / (f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'))
+            SPEECH_CODEC.save_file(wav, out_dir / (f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'), src = 'wav')
             if spk in (None, 'george'):
                 spec_pairs.append((ref_lms[0], lm))
 
@@ -415,12 +382,15 @@ def evaluate(
 
     # 1. order-controlled free decode
 
-    for perm, name in (((0, 1), 'text -> speech'), ((1, 0), 'speech -> text')):
+    for perm, expected, name in (
+        ((0, 1), ('text', 'speech'), 'text -> speech'),
+        ((1, 0), ('speech', 'text'), 'speech -> text'),
+    ):
         outs = model.sample_many(
-            [[('order', tensor(perm))] for _ in range(10)],
+            [ModalitySample.of(('order', tensor(perm))) for _ in range(10)],
             max_length = 96, modality_steps = 16, text_temperature = 0.7, cfg_scale = 1., return_without_prompt = False,
         )
-        hits = sum(int(extract_decoded_order(o) == perm) for o in outs)
+        hits = sum(int(o.after('order').order == expected) for o in outs)
         print(f'[eval:order] {perm} ({name:14s}): {hits}/10 ({100. * hits / 10:.0f}%)', flush = True)
 
     # 2. held-out STT (order-prefixed and order-free) + blindfold control
@@ -445,13 +415,15 @@ def evaluate(
 
 # train
 
-def make_mixed_batch(items, step: int, prob_order_prefix: float):
+def make_mixed_batch(samples: list[ModalitySample], step: int, prob_order_prefix: float) -> list[ModalitySample]:
     # mix TTS ([0, 1]) and STT ([1, 0]) — plus order-prefixed and order-free items — in one batch
     batch = []
-    for idx, item in enumerate(items):
+    for idx, sample in enumerate(samples):
         perm = PERMS[(step + idx) & 1]
-        prefix = [('order', tensor(perm))] if random.random() < prob_order_prefix else []
-        batch.append(prefix + [item[i] for i in perm])
+        ordered = ModalitySample([sample[i] for i in perm])
+        if random.random() < prob_order_prefix:
+            ordered = ModalitySample.of(('order', tensor(perm))) + ordered
+        batch.append(ordered)
     return batch
 
 def train(

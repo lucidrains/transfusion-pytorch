@@ -43,6 +43,8 @@ def to_shapes(tree: Any) -> Any:
         return tuple(tree.shape)
     if isinstance(tree, LayerIntermediates):
         return tree.shape
+    if hasattr(tree, 'shapes') and not isinstance(tree, (list, tuple, dict)):
+        return tree.shapes
     if isinstance(tree, list):
         return [to_shapes(item) for item in tree]
     if isinstance(tree, tuple):

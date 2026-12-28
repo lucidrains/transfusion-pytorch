@@ -60,7 +60,7 @@ from torch_einops_utils import (
 from torch_einops_utils.device import module_device
 from torch_einops_utils.shape import divisible_by, exists
 
-from transfusion_pytorch import Modality, Transfusion
+from transfusion_pytorch import Modality, ModalityBatch, Transfusion
 
 # helpers
 
@@ -183,11 +183,11 @@ class TransfusionAdvAgent(Module):
 
         with torch.no_grad(), temp_eval(self.ema):
             next_s = rearrange(batch.last_next_state, 'b d -> b 1 d')
-            next_v_logits = rearrange(stack(self.ema.ema_model.forward_learned_tokens([[('state', s), 'v'] for s in next_s])['v']), 'b 1 1 k -> b k')
+            next_v_logits = rearrange(stack(self.ema.ema_model.forward_learned_tokens(ModalityBatch([('state', next_s), 'v']))['v']), 'b 1 1 k -> b k')
             target_q = n_returns + (1. - batch.last_done) * discounts * self.hl_gauss(next_v_logits)
 
         s_in, a_in = rearrange(states, 'b d -> b 1 d'), rearrange(actions, 'b d -> b 1 d')
-        toks = self.model.forward_learned_tokens([[('state', s), 'v', ('q_action', a), 'q'] for s, a in zip(s_in, a_in)])
+        toks = self.model.forward_learned_tokens(ModalityBatch([('state', s_in), 'v', ('q_action', a_in), 'q']))
         v_logits = rearrange(stack(toks['v']), 'b 1 1 k -> b k')
         q_logits = rearrange(stack(toks['q']), 'b 1 1 k -> b k')
 
@@ -212,7 +212,7 @@ class TransfusionAdvAgent(Module):
         nn.utils.clip_grad_norm_(self.critic_params, 1.0)
         nn.utils.clip_grad_norm_(self.trunk_params, 1.0)
 
-        flow_loss = self.model([[('state', s, 0.), ('adv', q, 0.), ('action', a)] for s, q, a in zip(s_in, q_in, a_in)])
+        flow_loss = self.model(ModalityBatch([('state', s_in, 0.), ('adv', q_in, 0.), ('action', a_in)]))
         flow_loss.backward()
         nn.utils.clip_grad_norm_(self.actor_params, 1.0)
         nn.utils.clip_grad_norm_(self.trunk_params, 1.0)
@@ -237,30 +237,30 @@ class TransfusionAdvAgent(Module):
         q_null = torch.full_like(q_cond, -1.0)
 
         net = self.ema.ema_model
-        state_ctx = net.prefill_many([[('state', s)] for s in states])
+        state_ctx = net.prefill_many(ModalityBatch([('state', states)]).unbind())
 
         def qgf_guide(x: Tensor, v: Tensor, t: Tensor, *, batch_indices: tuple[int, ...]) -> Tensor:
             clean_a = (x + (1. - t) * v).detach().requires_grad_(True)
             ctx_sub = [state_ctx[i] for i in batch_indices] if len(batch_indices) != batch else state_ctx
-            q_logits = rearrange(stack(net.forward_learned_tokens([[('q_action', a), 'q'] for a in clean_a], prefilled = ctx_sub)['q']), 'b 1 1 k -> b k')
+            q_logits = rearrange(stack(net.forward_learned_tokens(ModalityBatch([('q_action', clean_a), 'q']), prefilled = ctx_sub)['q']), 'b 1 1 k -> b k')
             return v + qgf_scale * torch_grad(self.hl_gauss(q_logits).sum(), clean_a)[0]
 
         with frozen(self.ema, eval = True) if qgf_scale > 0. else nullcontext():
             sampled = net.sample_many(
-                [[('adv', q)] for q in q_cond],
+                ModalityBatch([('adv', q_cond)]).unbind(),
                 prefilled = state_ctx,
                 max_length = 0,
                 force_modality_at_start = ('action', (1,)),
                 modality_steps = self.flow_steps + 1,
                 cfg_scale = cfg_scale if use_cfg else 1.0,
-                uncond_prompts = [[('adv', q)] for q in q_null] if use_cfg else None,
+                uncond_prompts = ModalityBatch([('adv', q_null)]).unbind() if use_cfg else None,
                 velocity_guide_fn = qgf_guide if qgf_scale > 0. else None,
                 return_without_prompt = True,
                 return_unprocessed_modalities = True,
                 show_pbar = False,
             )
 
-        chunks = rearrange(clamp(stack([out[0].tensor for out in sampled]), -1., 1.), 'b 1 (c a) -> b c a', c = self.chunk_size)
+        chunks = rearrange(clamp(stack([out.only('action') for out in sampled]), -1., 1.), 'b 1 (c a) -> b c a', c = self.chunk_size)
         return unpack(chunks, '* c a')
 
 # evaluation & video recording
