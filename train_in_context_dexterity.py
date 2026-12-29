@@ -22,6 +22,8 @@ from einops import rearrange
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import CosineAnnealingLR
 
+from transfusion_pytorch import ModalitySample
+
 from examples.dexterity_studio.studio import (
     ACTION_DIM,
     DEFAULT_CHUNK_LEN,
@@ -163,29 +165,34 @@ def augment_obs(obs: np.ndarray, rng: random.Random) -> torch.Tensor:
         arr = np.clip(arr * rng.uniform(0.94, 1.06) + rng.uniform(-0.04, 0.04), -1., 1.)
     return rearrange(torch.from_numpy(arr), 'h w c -> c h w').contiguous()
 
-def sample_batch(demos_by_task, scenes, batch_size: int, rng: random.Random):
+def sample_batch(demos_by_task, scenes, batch_size: int, rng: random.Random) -> list[ModalitySample]:
     comp_scenes = [s for s in scenes if s['comp_trajs']]
     batch = []
     for _ in range(batch_size):
         if comp_scenes and rng.random() < 0.12:
             scene = rng.choice(comp_scenes)
             task_a, task_b = rng.choice(list(scene['comp_trajs']))
-            batch.append([
-                ('video', augment_video(rng.choice(demos_by_task[task_a])[0], rng), 0.),
-                ('video', augment_video(rng.choice(demos_by_task[task_b])[0], rng), 0.),
-                ('obs', augment_obs(scene['obs'], rng), 0.),
-                ('actions', torch.from_numpy(scene['comp_trajs'][(task_a, task_b)])),
-            ])
+            batch.append(
+                ModalitySample()
+                .add('video', augment_video(rng.choice(demos_by_task[task_a])[0], rng))
+                .add('video', augment_video(rng.choice(demos_by_task[task_b])[0], rng))
+                .add('obs', augment_obs(scene['obs'], rng))
+                .as_context()
+                .add('actions', torch.from_numpy(scene['comp_trajs'][(task_a, task_b)]))
+            )
             continue
 
         scene, task = rng.choice(scenes), rng.choice(TASK_NAMES)
-        prefix = [(encode_ascii_prompt(rng.choice(TASK_TEXT_HINTS[task])), 0.)] if rng.random() < 0.2 else []
-        batch.append([
-            *prefix,
-            ('video', augment_video(rng.choice(demos_by_task[task])[0], rng), 0.),
-            ('obs', augment_obs(scene['obs'], rng), 0.),
-            ('actions', torch.from_numpy(scene['trajs'][task])),
-        ])
+        ctx = ModalitySample()
+        if rng.random() < 0.2:
+            ctx = ctx.add('text', encode_ascii_prompt(rng.choice(TASK_TEXT_HINTS[task])))
+        batch.append(
+            ctx
+            .add('video', augment_video(rng.choice(demos_by_task[task])[0], rng))
+            .add('obs', augment_obs(scene['obs'], rng))
+            .as_context()
+            .add('actions', torch.from_numpy(scene['trajs'][task]))
+        )
     return batch
 
 # held-out evaluation

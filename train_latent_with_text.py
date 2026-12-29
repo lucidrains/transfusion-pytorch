@@ -2,23 +2,19 @@ from shutil import rmtree
 from pathlib import Path
 
 import torch
-from torch import nn, tensor, Tensor
+from torch import nn
 from torch.nn import Module
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 from torch.optim import Adam
 
-from einops import rearrange
-
-import torchvision
-import torchvision.transforms as T
-from torchvision.utils import save_image
-
-from transfusion_pytorch import Transfusion, print_modality_sample
+from transfusion_pytorch import ImageCodec, TextCodec, Transfusion, print_modality_sample
 
 # hf related
 
 from datasets import load_dataset
 from diffusers.models import AutoencoderKL
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
 vae = AutoencoderKL.from_pretrained("./path/to/your/autoencoder", subfolder = "vae")
 
@@ -66,14 +62,8 @@ LABELS_TEXT = content.split('\n')
 def divisible_by(num, den):
     return (num % den) == 0
 
-def decode_token(token):
-    return str(chr(max(32, token)))
-
-def decode_tokens(tokens: Tensor) -> str:
-    return "".join(list(map(decode_token, tokens.tolist())))
-
-def encode_tokens(str: str) -> Tensor:
-    return tensor([*bytes(str, 'UTF-8')])
+def safe_filename(text: str) -> str:
+    return ''.join(c if c.isprintable() and c not in '/\\' else '_' for c in text).strip() or 'uncond'
 
 # encoder / decoder
 
@@ -97,39 +87,34 @@ model = Transfusion(
         dim_head = 64,
         heads = 8,
     )
-).cuda()
+).to(device)
 
 ema_model = model.create_ema(0.9)
 
-class FlowersDataset(Dataset):
-    def __init__(self, image_size):
-        self.ds = load_dataset("nelorth/oxford-flowers")['train']
+schema = model.sample_schema(
+    codecs = {
+        'text': TextCodec(num_tokens = 256),
+        0: ImageCodec(size = (128, 128))
+    }
+)
 
-        self.transform = T.Compose([
-            T.Resize((image_size, image_size)),
-            T.PILToTensor(),
-            T.Lambda(lambda t: t / 255.)
-        ])
+class FlowersDataset(Dataset):
+    def __init__(self):
+        self.ds = load_dataset("nelorth/oxford-flowers")['train']
 
     def __len__(self):
         return len(self.ds)
 
     def __getitem__(self, idx):
-        sample = self.ds[idx]
-        pil = sample['image']
-
-        labels_int = sample['label']
-        labels_text = LABELS_TEXT[labels_int]
-
-        tensor = self.transform(pil)
-        return encode_tokens(labels_text), tensor
+        row = self.ds[idx]
+        return schema.from_dict({'text': LABELS_TEXT[row['label']], 0: row['image']})
 
 def cycle(iter_dl):
     while True:
         for batch in iter_dl:
             yield batch
 
-dataset = FlowersDataset(128)
+dataset = FlowersDataset()
 
 dataloader = model.create_dataloader(dataset, batch_size = 4, shuffle = True)
 
@@ -156,24 +141,11 @@ for step in range(1, 100_000 + 1):
 
     if divisible_by(step, SAMPLE_EVERY):
         sample = ema_model.sample()
-
         print_modality_sample(sample)
 
-        if len(sample) < 3:
+        image = sample.first(0, default = None)
+        if image is None:
             continue
 
-        text_tensor, maybe_image, *_ = sample
-
-        if not isinstance(maybe_image, tuple):
-            continue
-
-        _, image, *_ = maybe_image
-        text_tensor = text_tensor[text_tensor < 256] # todo: offer a utility function for removing meta tags and special tokens
-
-        text = decode_tokens(text_tensor)
-        filename = str(results_folder / f'{step}.{text}.png')
-
-        save_image(
-            image.detach().cpu(),
-            filename
-        )
+        text = safe_filename(schema.fields['text'].decode(sample.text))
+        schema.fields[0].save_file(image, results_folder / f'{step}.{text}.png')

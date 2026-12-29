@@ -26,7 +26,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from einops import rearrange
 from loguru import logger
 
-from transfusion_pytorch import Transfusion
+from transfusion_pytorch import ModalitySample, Transfusion
 
 logger.disable('transfusion_pytorch')  # quiet per-sample logs during batched eval
 
@@ -70,12 +70,8 @@ def number_to_image(bank, n: int):
     # 0..9 -> (1, 16, 16); 10..18 -> two MNIST digits side-by-side (1, 16, 32)
     return torch.cat([random_digit(bank, int(c)) for c in str(n)], dim = -1)
 
-def make_prompt(img_a, img_b, mode_id: int):
-    return [img_a, tensor([PLUS_ID]), img_b, tensor([EQ_ID, mode_id])]
-
-def generated_tokens(sample):
-    tail = sample[-1].tolist() if torch.is_tensor(sample[-1]) else []
-    return tail[tail.index(TEXT_ID) + 1:] if TEXT_ID in tail else []
+def make_prompt(img_a, img_b, mode_id: int) -> ModalitySample:
+    return ModalitySample.of(img_a, tensor([PLUS_ID]), img_b, tensor([EQ_ID, mode_id]))
 
 # mnist loading (reads ./data/MNIST/raw directly so torchvision is not required)
 
@@ -126,15 +122,9 @@ class MnistAdditionDataset(Dataset):
         mode = IMAGE_ID if want_image else TEXT_ID
         answer = number_to_image(self.bank, a + b) if want_image else number_to_tokens(a + b)
 
-        # (item, 0.) keeps prompt items clean and attended, with loss only on the answer
+        # `.as_context()` keeps prompt items clean and attended, with loss only on the answer
 
-        return [
-            (img_a, 0.),
-            (tensor([PLUS_ID]), 0.),
-            (img_b, 0.),
-            (tensor([EQ_ID, mode]), 0.),
-            answer,
-        ]
+        return make_prompt(img_a, img_b, mode).as_context().with_item(answer)
 
 # 4x4 patch encoder / decoder (1x16x16 <-> 16x4x4, and 1x16x32 <-> 16x4x8)
 
@@ -214,12 +204,12 @@ def evaluate(step):
     text_prompts = [make_prompt(img_a, img_b, TEXT_ID) for _, _, img_a, img_b in eval_items]
     text_samples = ema_model.sample_many(text_prompts, max_length = 4, text_temperature = 0., cfg_scale = 1.)
 
-    answers = [generated_tokens(s) for s in text_samples]
-    targets = [[*number_to_tokens(a + b).tolist(), model.eos_id] for a, b, *_ in eval_items]
+    answers = [(s.generated.order == ('text',), s.generated.text.tolist(), s.has_eos) for s in text_samples]
+    targets = [number_to_tokens(a + b).tolist() for a, b, *_ in eval_items]
 
-    correct_1d = [ans == tgt for (a, b, *_), ans, tgt in zip(eval_items, answers, targets) if a + b < 10]
-    correct_2d = [ans == tgt for (a, b, *_), ans, tgt in zip(eval_items, answers, targets) if a + b >= 10]
-    has_eos    = [ans[-1:] == [model.eos_id] for ans in answers]
+    correct_1d = [ok and toks == tgt and eos for (a, b, *_), (ok, toks, eos), tgt in zip(eval_items, answers, targets) if a + b < 10]
+    correct_2d = [ok and toks == tgt and eos for (a, b, *_), (ok, toks, eos), tgt in zip(eval_items, answers, targets) if a + b >= 10]
+    has_eos    = [eos for _, _, eos in answers]
 
     print(
         f'\n=== step {step} | held-out MNIST text: {sum(correct_1d) + sum(correct_2d)}/{len(eval_items)}'
@@ -242,12 +232,13 @@ def evaluate(step):
 
     sep = torch.full((1, IMAGE_SIZE, 1), 0.25)
 
-    for (a, b, img_a, img_b), items in zip(showcase_items, image_samples):
-        if not items:
+    for (a, b, img_a, img_b), sample in zip(showcase_items, image_samples):
+        gen_img = sample.first(0, default = None)
+        if gen_img is None:
             print(f'  {a} + {b} = {a + b}  (no image)')
             continue
 
-        gen_img = items[0].tensor.cpu()
+        gen_img = gen_img.cpu()
         strip = torch.cat((img_a, sep, img_b, sep, gen_img), dim = -1) if gen_img.shape[-2] == IMAGE_SIZE else gen_img
 
         print(f'\n  {a} + {b} = {a + b}  (image output, {gen_img.shape[-2]}x{gen_img.shape[-1]})')

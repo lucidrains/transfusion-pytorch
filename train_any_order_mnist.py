@@ -19,7 +19,6 @@ from contextlib import nullcontext
 import itertools
 import random
 import time
-import wave
 from pathlib import Path
 
 import fire
@@ -34,7 +33,7 @@ import torchvision
 import torchvision.transforms as T
 from torchvision.utils import save_image
 
-from transfusion_pytorch import Modality, SelfMaskedRepTraining, Transfusion
+from transfusion_pytorch import AudioCodec, Modality, ModalitySample, SelfMaskedRepTraining, Transfusion
 
 # constants
 
@@ -61,46 +60,23 @@ def digit_to_audio(digit: int, jitter_hz: float = 0.) -> Tensor:
     vibrato = 2. * torch.sin(2. * torch.pi * torch.linspace(0., 1., AUDIO_FRAMES))
     return torch.stack((f0 + vibrato, 2. * f0 + vibrato), dim = -1)
 
-def save_contour_wav(contour_hz: Tensor, path: Path):
+def contour_to_wav(contour_hz: Tensor) -> Tensor:
     f0 = float(contour_hz[:, 0].mean().clamp(100., 2000.))
     f1 = float(contour_hz[:, 1].mean().clamp(200., 3500.))
     t = torch.arange(AUDIO_SAMPLES, dtype = torch.float32) / SAMPLE_RATE
     env = torch.ones(AUDIO_SAMPLES)
     env[:128] = torch.linspace(0., 1., 128)
     env[-128:] = torch.linspace(1., 0., 128)
-    sig = (0.65 * torch.sin(2. * torch.pi * f0 * t) + 0.30 * torch.sin(2. * torch.pi * f1 * t)) * env * 0.7
+    return (0.65 * torch.sin(2. * torch.pi * f0 * t) + 0.30 * torch.sin(2. * torch.pi * f1 * t)) * env * 0.7
 
-    pcm = (sig.clamp(-1., 1.) * 32767).to(torch.int16).cpu().numpy()
-    with wave.open(str(path), 'wb') as f:
-        f.setnchannels(1)
-        f.setsampwidth(2)
-        f.setframerate(SAMPLE_RATE)
-        f.writeframes(pcm.tobytes())
+AUDIO_CODEC = AudioCodec(sample_rate = SAMPLE_RATE, from_features = contour_to_wav)
 
 def nearest_digit(freq_hz: float) -> int:
     return min(range(10), key = lambda d: abs(DIGIT_FREQS[d] - freq_hz))
 
-def extract_decoded_order(items) -> tuple[int, ...]:
-    seen_order, order = False, []
-    for item in items:
-        mtype = getattr(item, 'modality_type', None)
-        if mtype == 'order':
-            seen_order = True
-        elif not seen_order:
-            continue
-        elif mtype == 'audio':
-            order.append(1)
-        elif mtype == 'image':
-            order.append(2)
-        elif torch.is_tensor(item) and any(0 <= int(tok) < 10 for tok in item.reshape(-1).tolist()):
-            order.append(0)
-    return tuple(order)
-
-def extract_tail_digit(items) -> int:
-    last = items[-1]
-    toks = (last if torch.is_tensor(last) else last.tensor).reshape(-1).tolist()
-    # skip leading [eom] delimiter attached to the previous modality
-    return next((int(tok) for tok in toks[1:] if 0 <= int(tok) < 10), -1)
+def first_digit(sample: ModalitySample) -> int:
+    toks = sample.generated.text
+    return int(toks[0].item()) if toks.numel() > 0 else -1
 
 def parse_self_flow_config(spec, mask_ratio: float) -> dict | None:
     if not spec or spec == 'none':
@@ -131,13 +107,13 @@ class AnyOrderMnistDataset(Dataset):
     def __len__(self) -> int:
         return len(self.mnist)
 
-    def __getitem__(self, idx: int):
+    def __getitem__(self, idx: int) -> ModalitySample:
         pil, label = self.mnist[idx]
-        return [
+        return ModalitySample.of(
             tensor([label], dtype = torch.long),
             ('audio', digit_to_audio(label, jitter_hz = 2. if self.train else 0.)),
             ('image', T.PILToTensor()(pil).float()),
-        ]
+        )
 
 def build_model(
     dim: int = 128,
@@ -201,10 +177,11 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
     for label, perms, trials in (('triples', ALL_PERMUTATIONS, 3), ('pairs', PAIR_PERMUTATIONS, 2)):
         order_hits, total = 0, len(perms) * trials
         for perm in perms:
+            expected = tuple(MODALITY_NAMES[i] for i in perm)
             hits = 0
             for trial in range(trials):
                 out = model.sample_one(
-                    [('order', tensor(perm, dtype = torch.long))],
+                    ModalitySample.of(('order', tensor(perm, dtype = torch.long))),
                     max_length = 128,
                     text_temperature = 0.7 if trial > 0 else 0.,
                     modality_steps = 16,
@@ -212,9 +189,9 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
                     cache_kv = True,
                     return_without_prompt = False,
                 )
-                hits += int(extract_decoded_order(out) == perm)
+                hits += int(out.after('order').order == expected)
             order_hits += hits
-            names = ' -> '.join(MODALITY_NAMES[i] for i in perm)
+            names = ' -> '.join(expected)
             print(f'[order:{label:7s}] {str(perm):9s} ({names:24s}): {hits}/{trials}')
 
         print(f'[eval] order-controlled free decode ({label}): {order_hits}/{total} ({100. * order_hits / total:.0f}%)')
@@ -226,35 +203,35 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
 
     for d in range(10):
         t2i = model.sample_one(
-            [('order', tensor([0, 2, 1])), tensor([d], dtype = torch.long)],
+            ModalitySample.of(('order', tensor([0, 2, 1])), tensor([d], dtype = torch.long)),
             force_modality_at_start = ('image', (7, 7)),
             max_length = 49, modality_steps = 16, cfg_scale = 2.0, cache_kv = True, return_without_prompt = True,
-        )[0].tensor.cpu()
+        ).only('image').cpu()
         t2i_imgs.append(t2i)
 
         aud = model.sample_one(
-            [('order', tensor([0, 1, 2])), tensor([d], dtype = torch.long)],
+            ModalitySample.of(('order', tensor([0, 1, 2])), tensor([d], dtype = torch.long)),
             force_modality_at_start = ('audio', (AUDIO_FRAMES,)),
             max_length = AUDIO_FRAMES, modality_steps = 16, cfg_scale = 2.0, cache_kv = True, return_without_prompt = True,
-        )[0].tensor.cpu()
+        ).only('audio').cpu()
         hz = float(aud[:, 0].mean())
         t2a_hits += int(nearest_digit(hz) == d)
         t2a_err.append(abs(hz - DIGIT_FREQS[d]))
-        save_contour_wav(aud, out_dir / f'text_to_audio_{d}.wav')
+        AUDIO_CODEC.save_file(aud, out_dir / f'text_to_audio_{d}.wav')
 
         aud_prompt = ('audio', digit_to_audio(d))
         out = model.sample_one(
-            [('order', tensor([1, 0, 2])), aud_prompt],
+            ModalitySample.of(('order', tensor([1, 0, 2])), aud_prompt),
             max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False,
         )
-        a2t_hits += int(extract_tail_digit(out) == d)
+        a2t_hits += int(first_digit(out) == d)
 
         for order_perm, dest in (([1, 2, 0], a2i_imgs), ([1, 2], a2i_pair_imgs)):
             a2i = model.sample_one(
-                [('order', tensor(order_perm)), aud_prompt],
+                ModalitySample.of(('order', tensor(order_perm)), aud_prompt),
                 force_modality_at_start = ('image', (7, 7)),
                 max_length = 49, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
-            )[0].tensor.cpu()
+            ).only('image').cpu()
             dest.append(a2i)
 
     save_image(torch.stack(t2i_imgs), out_dir / 'text_to_image.png', nrow = 10)
@@ -266,27 +243,27 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
     i2a_err = []
 
     for i in range(num_eval):
-        label_t, (_, raw_aud), (_, raw_img) = test_ds[i]
-        d = int(label_t.item())
+        sample = test_ds[i]
+        d, raw_aud, raw_img = int(sample.text.item()), sample.only('audio'), sample.only('image')
 
         out = model.sample_one(
-            [('order', tensor([2, 0, 1])), ('image', raw_img)],
+            ModalitySample.of(('order', tensor([2, 0, 1])), ('image', raw_img)),
             max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False,
         )
-        i2t_hits += int(extract_tail_digit(out) == d)
+        i2t_hits += int(first_digit(out) == d)
 
         aud = model.sample_one(
-            [('order', tensor([2, 1, 0])), ('image', raw_img)],
+            ModalitySample.of(('order', tensor([2, 1, 0])), ('image', raw_img)),
             force_modality_at_start = ('audio', (AUDIO_FRAMES,)),
             max_length = AUDIO_FRAMES, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
-        )[0].tensor.cpu()
+        ).only('audio').cpu()
         hz = float(aud[:, 0].mean())
         i2a_hits += int(nearest_digit(hz) == d)
         i2a_err.append(abs(hz - DIGIT_FREQS[d]))
 
-        prompt = [('audio', raw_aud), ('image', raw_img)] if divisible_by(i, 2) else [('image', raw_img), ('audio', raw_aud)]
+        prompt = ModalitySample.of(('audio', raw_aud), ('image', raw_img)) if divisible_by(i, 2) else ModalitySample.of(('image', raw_img), ('audio', raw_aud))
         out = model.sample_one(prompt, max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False)
-        ai2t_hits += int(extract_tail_digit(out) == d)
+        ai2t_hits += int(first_digit(out) == d)
 
     print(f'[eval] text  -> audio:      {t2a_hits}/10 ({sum(t2a_err) / len(t2a_err):.1f} Hz MAE)')
     print(f'[eval] audio -> text:       {a2t_hits}/10')
@@ -363,8 +340,8 @@ def train(
         opt.zero_grad()
 
         perm = random.choice(PAIR_PERMUTATIONS if random.random() < prob_pair_subset else ALL_PERMUTATIONS)
-        prefix = [('order', tensor(perm, dtype = torch.long))] if random.random() < prob_order_prefix else []
-        batch = [prefix + [item[i] for i in perm] for item in next(iter_dl)]
+        prefix = ModalitySample.of(('order', tensor(perm, dtype = torch.long))) if random.random() < prob_order_prefix else ModalitySample()
+        batch = [prefix + [sample[i] for i in perm] for sample in next(iter_dl)]
 
         with amp_ctx():
             loss, extra_losses = wrapper(batch) if wrapper else (model(batch), None)

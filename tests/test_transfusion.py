@@ -1,5 +1,6 @@
 import pytest
 param = pytest.mark.parametrize
+from beartype.roar import BeartypeCallHintParamViolation
 
 from functools import partial
 from copy import deepcopy
@@ -34,6 +35,12 @@ from transfusion_pytorch.transfusion import (
     apply_fn_modality_type,
     print_modality_sample,
     SelfMaskedRepTraining
+)
+from transfusion_pytorch import (
+    LayerIntermediates,
+    stack_intermediates,
+    cat_intermediates,
+    to_shapes,
 )
 from transfusion_pytorch.welford_normalizer import welford_combine
 from transfusion_pytorch.attn_rules import (
@@ -5729,148 +5736,862 @@ def test_api_edge_cases_collate_keys_inpaint_and_cache_guard():
     assert torch.isfinite(m_0d.forward_modality(randn(2, 4), modality_type = 'vec'))
     assert m_0d.generate_modality_only(batch_size = 1, modality_type = 'vec', modality_steps = 2).shape == (1, 4)
 
-def test_return_intermediates_e2e():
-    from transfusion_pytorch import LayerIntermediates
+def _assert_trees_close(first_tree, second_tree, *, atol = 1e-5):
+    if first_tree is None:
+        assert second_tree is None
+        return
 
-    torch.manual_seed(0)
-    depth, dim = 3, 32
+    if torch.is_tensor(first_tree):
+        assert torch.is_tensor(second_tree)
+        assert first_tree.shape == second_tree.shape
+        assert torch.allclose(first_tree, second_tree, atol = atol)
+        return
 
-    model = Transfusion(
+    assert type(first_tree) is type(second_tree) and len(first_tree) == len(second_tree)
+    for first_child, second_child in zip(first_tree, second_tree):
+        _assert_trees_close(first_child, second_child, atol = atol)
+
+
+def _make_intermediates_model(dim = 24, depth = 2, *, include_extras = False):
+    modalities = dict(
+        image = Modality(dim_latent = 8, default_shape = (2, 2), num_dim = 2),
+        audio = Modality(dim_latent = 6, default_shape = (3,), num_dim = 1),
+    )
+    extra_kwargs = {}
+
+    if include_extras:
+        modalities.update(
+            discrete = Modality(num_tokens = 5, default_shape = (3,)),
+            class_token = Modality(num_learned_tokens = 2),
+            register = Modality(num_learned_tokens = 3, attended_by = 'all'),
+        )
+        extra_kwargs['modality_experts'] = ('image',)
+
+    transformer_kwargs = dict(dim = dim, depth = depth, heads = 4, dim_head = dim // 4, flash = False)
+    if include_extras:
+        transformer_kwargs['attn_res_heads'] = 2
+
+    return Transfusion(
         num_text_tokens = 12,
         block_causal = True,
         prob_uncond = 0.,
-        modality_experts = ('img',),
-        modalities = dict(
-            img = Modality(dim_latent = 8, default_shape = (2, 2), num_dim = 2),
-            aud = Modality(dim_latent = 6, default_shape = (3,), num_dim = 1),
-            ord = Modality(num_tokens = 5, default_shape = (3,)),
-            cls = Modality(num_learned_tokens = 2),
-            reg = Modality(num_learned_tokens = 3, attended_by = 'all'),
-        ),
-        transformer = dict(dim = dim, depth = depth, heads = 4, dim_head = 8, attn_res_heads = 2, flash = False),
+        modalities = modalities,
+        transformer = transformer_kwargs,
+        **extra_kwargs
     )
 
-    # B = 2 batch with repeated / variable-shape modalities, discrete tokens, C- & P-stream learned tokens, and a withheld image
-    batch = [
+
+def test_return_intermediates_uniform_and_block_causal():
+    torch.manual_seed(0)
+    depth, dim = 2, 24
+    model = _make_intermediates_model(dim = dim, depth = depth).eval()
+
+    first_text, second_text = randint(0, 12, (4,)), randint(0, 12, (4,))
+    uniform_batch = [
+        [first_text,  ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+        [second_text, ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+    ]
+
+    # uniform batch keeps batch dim; clean and noisy mirror each sample 1-to-1 (text is None in .noisy)
+
+    fixed_times = tensor([[0.2, 0.5], [0.3, 0.7]])
+    torch.manual_seed(11)
+    split_loss, intermediates = model(uniform_batch, times = fixed_times, return_intermediates = True)
+    torch.manual_seed(11)
+    unsplit_loss, unsplit_intermediates = model(uniform_batch, times = fixed_times, return_intermediates = True, split_intermediates = False)
+
+    assert torch.allclose(split_loss, unsplit_loss, atol = 1e-6)
+    assert len(intermediates.hiddens) == depth and len(intermediates.all_hiddens) == depth + 1
+    assert isinstance(unsplit_intermediates.clean.last_hidden, torch.Tensor)
+    assert isinstance(unsplit_intermediates.noisy.last_hidden, torch.Tensor)
+    assert torch.allclose(intermediates.last_hidden, unsplit_intermediates.last_hidden, atol = 1e-6)
+
+    assert intermediates.clean.keys == ['text', 'image', 'image']
+    assert intermediates.clean.masks is None
+    assert intermediates.clean.shape == [(2, 4, dim), (2, 4, dim), (2, 4, dim)]
+    assert intermediates.noisy.shape == [None, (2, 4, dim), (2, 4, dim)]
+    assert to_shapes(intermediates.clean.layer(0)) == intermediates.clean.shape
+    assert to_shapes(intermediates.noisy.layer(0)) == intermediates.noisy.shape
+    assert not torch.allclose(intermediates.clean.last_hidden[1], intermediates.noisy.last_hidden[1], atol = 1e-4)
+
+    # at t = 1 (zero noise), clean and noisy streams match identically
+
+    _, clean_time_intermediates = model(uniform_batch, times = torch.ones((2, 2)), return_intermediates = True)
+    assert torch.allclose(clean_time_intermediates.clean.last_hidden[1], clean_time_intermediates.noisy.last_hidden[1], atol = 1e-5)
+    assert torch.allclose(clean_time_intermediates.clean.layer(0)[2], clean_time_intermediates.noisy.layer(0)[2], atol = 1e-5)
+
+    # strict diagonal omission proof across compiled, naive, and chunk attn_rules:
+    # at t = 0.0, noisy inputs are pure noise, so any grad into clean inputs comes solely via attention
+
+    def assert_no_diagonal_leak(**forward_kwargs):
+        first_image = randn(2, 2, 8, requires_grad = True)
+        second_image = randn(2, 2, 8, requires_grad = True)
+        torch.manual_seed(7)
+
+        _, leak_intermediates = model(
+            [[first_text, ('image', first_image), ('image', second_image)]],
+            times = tensor([[0.0, 0.0]]),
+            return_intermediates = True,
+            **forward_kwargs
+        )
+        _, noisy_first, noisy_second = leak_intermediates.noisy.last_hidden
+
+        grad_first_to_first, grad_first_to_second = torch.autograd.grad(
+            noisy_first.sum(), (first_image, second_image), retain_graph = True, allow_unused = True
+        )
+        grad_second_to_first, grad_second_to_second = torch.autograd.grad(
+            noisy_second.sum(), (first_image, second_image), allow_unused = True
+        )
+
+        assert grad_first_to_first is None or grad_first_to_first.abs().max().item() == 0.
+        assert grad_first_to_second is None or grad_first_to_second.abs().max().item() == 0.
+        assert grad_second_to_first is not None and grad_second_to_first.abs().max().item() > 0.
+        assert grad_second_to_second is None or grad_second_to_second.abs().max().item() == 0.
+
+    for processing_strategy in ('auto', 'naive'):
+        model.modality_processing = processing_strategy
+        assert_no_diagonal_leak()
+
+    model.modality_processing = 'auto'
+    assert_no_diagonal_leak(attn_rules = {('image', 'text'): 'causal'})
+
+    # early exit (stop_at_layer), text-only uniform batch (noisy is None), and xm_candidates = 3
+
+    _, early_intermediates = model(uniform_batch, times = fixed_times, stop_at_layer = 0, return_intermediates = True)
+    assert len(early_intermediates.clean.hiddens) == 1 and early_intermediates.clean.last_hidden is None
+    assert early_intermediates.noisy.shape == [None, (2, 4, dim), (2, 4, dim)]
+
+    _, text_only_intermediates = model([[first_text], [second_text]], return_intermediates = True)
+    assert text_only_intermediates.noisy is None
+    assert text_only_intermediates.clean.shape == [(2, 4, dim)]
+    assert list(text_only_intermediates.iter_clean_noisy()) == []
+
+    single_image_batch = [[first_text, ('image', randn(2, 2, 8))], [second_text, ('image', randn(2, 2, 8))]]
+    _, cross_modal_intermediates = model(single_image_batch, times = tensor([[0.4], [0.6]]), xm_candidates = 3, return_intermediates = True)
+    assert cross_modal_intermediates.clean.shape == [(2, 4, dim), (2, 4, dim)]
+    assert cross_modal_intermediates.noisy.shape == [None, (2, 3, 4, dim)]
+    assert to_shapes(list(cross_modal_intermediates.iter_clean_noisy())) == [((2, 4, dim), (2, 3, 4, dim))]
+
+
+def test_return_intermediates_variable_and_interspersed():
+    torch.manual_seed(0)
+    depth, dim = 3, 32
+    model = _make_intermediates_model(dim = dim, depth = depth, include_extras = True)
+
+    variable_batch = [
         [
             randint(0, 12, (4,)),
-            ('img', randn(2, 2, 8)),
-            'reg',
-            ('ord', randint(0, 5, (3,))),
+            ('image', randn(2, 2, 8)),
+            'register',
+            ('discrete', randint(0, 5, (3,))),
             randint(0, 12, (2,)),
-            ('img', randn(2, 3, 8), False),  # withheld -> in clean stream only, not noisy stream
-            'cls',
+            ('image', randn(2, 3, 8), False),  # withheld -> present in clean, None in noisy
+            'class_token',
         ],
         [
-            ('aud', randn(5, 6)),
+            ('audio', randn(5, 6)),
             randint(0, 12, (3,)),
-            ('img', randn(2, 2, 8)),
-            'cls',
+            ('image', randn(2, 2, 8)),
+            'class_token',
         ],
     ]
 
-    # 1. block-causal training with split_intermediates = True (default) vs split_intermediates = False
     fixed_times = tensor([[0.3, 0.7], [0.4, 0.6]])
-    torch.manual_seed(11)
-    loss_s, inter = model(batch, times = fixed_times, return_intermediates = True)
-    torch.manual_seed(11)
-    loss_u, inter_raw = model(batch, times = fixed_times, return_intermediates = True, split_intermediates = False)
+    _, intermediates = model(variable_batch, times = fixed_times, return_intermediates = True)
 
-    assert isinstance(inter, LayerIntermediates) and isinstance(inter_raw, LayerIntermediates)
-    assert torch.allclose(loss_s, loss_u, atol = 1e-6)
-    assert len(inter.hiddens) == depth and len(inter.all_hiddens) == depth + 1
-    assert inter_raw.modalities is None and inter_raw.noisy_modalities is None
-    assert torch.allclose(inter.last_hidden, inter_raw.last_hidden, atol = 1e-6)
-    for hs, hu in zip(inter.hiddens, inter_raw.hiddens):
-        assert torch.allclose(hs, hu, atol = 1e-6)
+    assert intermediates.clean.keys == [
+        ['text', 'image', 'register', 'discrete', 'text', 'image', 'class_token'],
+        ['audio', 'text', 'image', 'class_token'],
+    ]
+    assert intermediates.noisy.keys == intermediates.clean.keys
 
-    # verify per-batch, per-modality segmentation, payload lengths (no framing/pad), and pre-norm vs post-norm relation
-    assert len(inter.modalities) == 2 and inter.noisy_modalities is not None and len(inter.noisy_modalities) == 2
-    assert set(inter.modalities[0]) == {'text', 'img', 'reg', 'ord', 'cls'}
-    assert set(inter.modalities[1]) == {'aud', 'text', 'img', 'cls'}
-    assert [occ.last_hidden.shape for occ in inter.modalities[0]['text']] == [(4, dim), (2, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[0]['img']] == [(4, dim), (6, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[0]['ord']] == [(3, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[0]['reg']] == [(3, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[0]['cls']] == [(2, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[1]['aud']] == [(5, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[1]['text']] == [(3, dim)]
-    assert [occ.last_hidden.shape for occ in inter.modalities[1]['img']] == [(4, dim)]
+    assert intermediates.clean.shape == [
+        [(4, dim), (4, dim), (3, dim), (3, dim), (2, dim), (6, dim), (2, dim)],
+        [(5, dim), (3, dim), (4, dim), (2, dim)],
+    ]
+    assert intermediates.noisy.shape == [
+        [None, (4, dim), None, None, None, None, None],
+        [(5, dim), None, (4, dim), None],
+    ]
+    assert to_shapes(intermediates.clean.layer(1)) == intermediates.clean.shape
+    assert to_shapes(intermediates.noisy.layer(1)) == intermediates.noisy.shape
 
-    # withheld img[1] in sample 0 is excluded from noisy stream; non-withheld continuous modalities appear in noisy_modalities
-    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[0]['img']] == [(4, dim)]
-    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[1]['aud']] == [(5, dim)]
-    assert [occ.last_hidden.shape for occ in inter.noisy_modalities[1]['img']] == [(4, dim)]
+    # verify pre-norm (`hiddens[-1]`) vs post-norm (`last_hidden`) per MoT expert across clean & noisy
 
-    # verify last layer before final norm (`hiddens[-1]`) vs after final norm (`last_hidden`) per MoT expert
-    img_exp = model.expert_key_to_id['img']
-    for b in range(2):
-        for key, occs in inter.modalities[b].items():
-            norm_layer = model.transformer.norm[img_exp if key == 'img' else 0]
-            for occ in occs:
-                assert len(occ.hiddens) == depth and len(occ.all_hiddens) == depth + 1
-                assert occ.initial_embeds.shape == occ.last_hidden.shape
-                assert torch.allclose(norm_layer(occ.hiddens[-1]), occ.last_hidden, atol = 1e-5)
-                assert not torch.allclose(occ.hiddens[-1], occ.last_hidden, atol = 1e-4)
+    image_expert_id = model.expert_key_to_id['image']
+    for stream in (intermediates.clean, intermediates.noisy):
+        for keys_row, pre_norm_row, post_norm_row, initial_row in zip(
+            stream.keys, stream.hiddens[-1], stream.last_hidden, stream.initial_embeds
+        ):
+            for key, pre_norm, post_norm, initial in zip(keys_row, pre_norm_row, post_norm_row, initial_row):
+                if post_norm is None:
+                    assert pre_norm is None and initial is None
+                    continue
 
-    # 2. autograd flows through segmented intermediates
+                norm_layer = model.transformer.norm[image_expert_id if key == 'image' else 0]
+                assert initial.shape == post_norm.shape
+                assert torch.allclose(norm_layer(pre_norm), post_norm, atol = 1e-5)
+                assert not torch.allclose(pre_norm, post_norm, atol = 1e-4)
+
+    # autograd flows through both clean and noisy mirrored intermediates
+
     model.zero_grad()
-    (inter.modalities[0]['img'][0].hiddens[1].sum() + inter.modalities[1]['aud'][0].last_hidden.sum()).backward()
-    assert any(p.grad is not None and p.grad.abs().sum() > 0 for p in model.transformer.parameters())
+    (
+        intermediates.clean.layer(1)[0][1].sum()
+        + intermediates.noisy.last_hidden[0][1].sum()
+        + intermediates.clean.last_hidden[1][0].sum()
+    ).backward()
+    assert any(param.grad is not None and param.grad.abs().sum() > 0 for param in model.transformer.parameters())
 
-    # 3. compiled vs naive modality processing parity + block_causal = False (no noisy stream; t=1 removes RNG draw-order diff)
+    # compiled vs naive parity for both block_causal = False and block_causal = True
+
     model.eval()
     clean_times = torch.ones_like(fixed_times)
-    model.modality_processing = 'auto'
-    _, inter_comp = model(batch, times = clean_times, block_causal = False, return_intermediates = True)
-    model.modality_processing = 'naive'
-    _, inter_naive = model(batch, times = clean_times, block_causal = False, return_intermediates = True)
-    model.modality_processing = 'auto'
 
-    assert inter_comp.noisy_modalities is None and inter_naive.noisy_modalities is None
-    for b in range(2):
-        assert set(inter_comp.modalities[b]) == set(inter_naive.modalities[b])
-        for key in inter_comp.modalities[b]:
-            for oc, on in zip(inter_comp.modalities[b][key], inter_naive.modalities[b][key]):
-                assert torch.allclose(oc.last_hidden, on.last_hidden, atol = 1e-5)
-                assert torch.allclose(oc.hiddens[-1], on.hiddens[-1], atol = 1e-5)
+    for block_causal in (False, True):
+        model.modality_processing = 'auto'
+        _, compiled_intermediates = model(variable_batch, times = clean_times, block_causal = block_causal, return_intermediates = True)
+        model.modality_processing = 'naive'
+        _, naive_intermediates = model(variable_batch, times = clean_times, block_causal = block_causal, return_intermediates = True)
+        model.modality_processing = 'auto'
 
-    # 4. return_loss = False, return_embed = True, and stop_at_layer (early exit -> last_hidden is None)
-    logits, inter_infer = model(batch, return_loss = False, return_intermediates = True)
-    assert logits.shape[0] == 2 and inter_infer.noisy_modalities is None
-    assert [occ.last_hidden.shape for occ in inter_infer.modalities[0]['img']] == [(4, dim), (6, dim)]
+        if not block_causal:
+            assert compiled_intermediates.clean is None and compiled_intermediates.noisy is None
+            _assert_trees_close(compiled_intermediates.last_hidden, naive_intermediates.last_hidden)
+            _assert_trees_close(compiled_intermediates.layer(-1), naive_intermediates.layer(-1))
+        else:
+            _assert_trees_close(compiled_intermediates.clean.last_hidden, naive_intermediates.clean.last_hidden)
+            _assert_trees_close(compiled_intermediates.noisy.last_hidden, naive_intermediates.noisy.last_hidden)
 
-    (emb, _), inter_emb = model(batch, return_embed = True, return_intermediates = True)
-    assert emb.shape[0] == 2 and [occ.last_hidden.shape for occ in inter_emb.modalities[0]['ord']] == [(3, dim)]
+    # return_loss = False, return_embed = True, stop_at_layer
 
-    _, inter_early = model(batch, return_loss = False, stop_at_layer = 1, return_intermediates = True)
-    assert len(inter_early.hiddens) == 2 and inter_early.last_hidden is None
-    assert len(inter_early.modalities[0]['img'][0].hiddens) == 2 and inter_early.modalities[0]['img'][0].last_hidden is None
+    logits, inference_intermediates = model(variable_batch, return_loss = False, return_intermediates = True)
+    assert logits.shape[0] == 2 and inference_intermediates.clean is None and inference_intermediates.noisy is None
+    assert inference_intermediates.shape == intermediates.clean.shape
+    assert inference_intermediates.select('class_token').shape == (2, 2, dim)
 
-    # 5. single-tensor fast paths (text, continuous modality, padded discrete) + legacy integer keys + Transformer direct
-    _, inter_txt = model(randint(0, 12, (2, 7)), return_intermediates = True)
-    assert len(inter_txt.modalities) == 2 and inter_txt.modalities[0]['text'][0].last_hidden.shape == (6, dim)
+    (embeddings, _), embed_intermediates = model(variable_batch, return_embed = True, return_intermediates = True)
+    assert embeddings.shape[0] == 2 and embed_intermediates.clean is None and embed_intermediates.noisy is None
+    assert embed_intermediates.select('discrete', combine = 'cat').shape == (3, dim)
 
-    _, inter_mod = model(randn(2, 2, 2, 8), modality_type = 'img', return_intermediates = True)
-    assert inter_mod.modalities[0]['img'][0].last_hidden.shape == (4, dim)
+    _, early_inference = model(variable_batch, return_loss = False, stop_at_layer = 1, return_intermediates = True)
+    assert len(early_inference.hiddens) == 2 and early_inference.last_hidden is None
+    assert early_inference.layer(1)[0][1].shape == (4, dim)
 
-    disc_in = tensor([[1, 2, 3, model.ignore_index], [0, 4, model.ignore_index, model.ignore_index]])
-    _, inter_disc = model(disc_in, modality_type = 'ord', return_intermediates = True)
-    assert inter_disc.modalities[0]['ord'][0].last_hidden.shape == (3, dim)
-    assert inter_disc.modalities[1]['ord'][0].last_hidden.shape == (2, dim)
+    # reordered sequences, mixed text-only sample, withheld mismatch, and separate_intermediates = True
 
-    m_leg = Transfusion(
+    first_text, second_text = randint(0, 12, (4,)), randint(0, 12, (4,))
+    reordered_batch = [
+        [first_text, ('image', randn(2, 2, 8)), ('audio', randn(3, 6))],
+        [('audio', randn(3, 6)), second_text, ('image', randn(2, 2, 8))],
+    ]
+    _, reordered = model(reordered_batch, return_intermediates = True, pad_text_intermediates = True)
+    assert reordered.clean.shape == [[(4, dim), (4, dim), (3, dim)], [(3, dim), (4, dim), (4, dim)]]
+    assert reordered.select('image').shape == {'clean': (2, 4, dim), 'noisy': (2, 4, dim)}
+
+    mixed_text_only_batch = [[randint(0, 12, (3,)), ('image', randn(2, 2, 8))], [randint(0, 12, (5,))]]
+    _, mixed_text_only = model(mixed_text_only_batch, return_intermediates = True)
+    assert mixed_text_only.noisy.shape == [[None, (4, dim)], [None]]
+    assert len(list(mixed_text_only.iter_clean_noisy())) == 1
+
+    withheld_mismatch_batch = [
+        [first_text, ('image', randn(2, 2, 8), False)],
+        [second_text, ('image', randn(2, 2, 8))],
+    ]
+    _, withheld_mismatch = model(withheld_mismatch_batch, return_intermediates = True)
+    assert withheld_mismatch.noisy.shape == [[None, None], [None, (4, dim)]]
+    assert len(list(withheld_mismatch.iter_clean_noisy(modality = 'image'))) == 1
+
+    uniform_batch = [
+        [first_text, ('image', randn(2, 2, 8))],
+        [second_text, ('image', randn(2, 2, 8))],
+    ]
+    _, forced_separate = model(uniform_batch, return_intermediates = True, separate_intermediates = True)
+    assert forced_separate.clean.shape == [[(4, dim), (4, dim)], [(4, dim), (4, dim)]]
+    assert forced_separate.noisy.shape == [[None, (4, dim)], [None, (4, dim)]]
+
+
+def test_return_intermediates_pad_text_masks():
+    torch.manual_seed(0)
+    dim = 24
+    model = _make_intermediates_model(dim = dim, depth = 2)
+
+    short_text, long_text = randint(0, 12, (3,)), randint(0, 12, (6,))
+    variable_text_batch = [
+        [short_text, ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+        [long_text,  ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+    ]
+
+    # default (pad_text_intermediates = False) -> per-sample list without batch dim
+
+    _, unpadded = model(variable_text_batch, return_intermediates = True)
+    assert unpadded.clean.shape == [[(3, dim), (4, dim), (4, dim)], [(6, dim), (4, dim), (4, dim)]]
+    assert unpadded.noisy.shape == [[None, (4, dim), (4, dim)], [None, (4, dim), (4, dim)]]
+
+    # pad_text_intermediates = True -> keeps batch dim, zero-pads text with boolean .masks
+
+    _, padded = model(variable_text_batch, return_intermediates = True, pad_text_intermediates = True)
+    padded_text, _, _ = padded.clean.last_hidden
+    text_mask, first_image_mask, second_image_mask = padded.clean.masks
+
+    assert padded.clean.shape == [(2, 6, dim), (2, 4, dim), (2, 4, dim)]
+    assert to_shapes(padded.clean.masks) == [(2, 6), None, None]
+    assert padded.noisy.masks is None
+    assert first_image_mask is None and second_image_mask is None
+    assert text_mask.dtype == torch.bool
+    assert text_mask[0].tolist() == [True, True, True, False, False, False]
+    assert text_mask[1].tolist() == [True] * 6
+    assert torch.all(padded_text[0, 3:] == 0.)
+    assert torch.all(padded.clean.layer(0)[0][0, 3:] == 0.)
+
+    # padded positions produce zero gradients into model weights
+
+    model.zero_grad()
+    padded_text[0, 3:].sum().backward()
+    assert all(param.grad is None or param.grad.abs().max().item() == 0. for param in model.parameters())
+
+    # select('text') preserves .mask across stack / cat / unbind / to(dtype = float64)
+
+    selected_text = padded.clean.select('text')
+    assert selected_text.shape == (2, 6, dim) and torch.equal(selected_text.mask, text_mask)
+    assert selected_text.stack().mask.shape == (2, 1, 6)
+    assert selected_text.stack().cat().mask.shape == (2, 6)
+    assert selected_text.unbind(dim = 0)[0].mask.tolist() == [True, True, True, False, False, False]
+
+    cast_padded = padded.detach().clone().to(dtype = torch.float64).cpu()
+    assert cast_padded.clean.last_hidden[0].dtype == torch.float64
+    assert cast_padded.clean.masks[0].dtype == torch.bool
+
+    # multi-occurrence variable text + mixed padded/unpadded text keep exact 1-to-1 mask alignment
+
+    multi_text_batch = [
+        [randint(0, 12, (3,)), ('image', randn(2, 2, 8)), randint(0, 12, (4,))],
+        [randint(0, 12, (5,)), ('image', randn(2, 2, 8)), randint(0, 12, (1,))],
+    ]
+    _, multi_text = model(multi_text_batch, return_intermediates = True, pad_text_intermediates = True)
+    assert multi_text.clean.shape == [(2, 5, dim), (2, 4, dim), (2, 4, dim)]
+    assert to_shapes(multi_text.clean.masks) == [(2, 5), None, (2, 4)]
+
+    concat_multi_text = multi_text.clean.select('text', combine = 'cat')
+    assert concat_multi_text.shape == (2, 9, dim)
+    assert concat_multi_text.mask[0].tolist() == [True, True, True, False, False, True, True, True, True]
+    assert concat_multi_text.mask[1].tolist() == [True, True, True, True, True, True, False, False, False]
+
+    mixed_pad_batch = [
+        [randint(0, 12, (3,)), ('image', randn(2, 2, 8)), randint(0, 12, (2,))],
+        [randint(0, 12, (5,)), ('image', randn(2, 2, 8)), randint(0, 12, (2,))],
+    ]
+    _, mixed_pad = model(mixed_pad_batch, return_intermediates = True, pad_text_intermediates = True)
+    assert to_shapes(mixed_pad.clean.masks) == [(2, 5), None, None]
+
+    mixed_text_cat = mixed_pad.clean.select('text', combine = 'cat')
+    assert mixed_text_cat.shape == (2, 7, dim)
+    assert mixed_text_cat.mask[0].tolist() == [True, True, True, False, False, True, True]
+    assert mixed_text_cat.mask[1].tolist() == [True] * 7
+
+
+def test_return_intermediates_researcher_helpers():
+    torch.manual_seed(0)
+    depth, dim = 2, 24
+    model = _make_intermediates_model(dim = dim, depth = depth).eval()
+
+    first_text, second_text = randint(0, 12, (4,)), randint(0, 12, (4,))
+    uniform_batch = [
+        [first_text,  ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+        [second_text, ('image', randn(2, 2, 8)), ('image', randn(2, 2, 8))],
+    ]
+    _, intermediates = model(uniform_batch, times = tensor([[0.2, 0.5], [0.3, 0.7]]), return_intermediates = True)
+
+    # .select() across stream pairs and single streams (auto / stack / cat / list)
+
+    image_pair = intermediates.select('image')
+    assert image_pair.shape == {'clean': (2, 2, 4, dim), 'noisy': (2, 2, 4, dim)}
+    assert to_shapes(image_pair.layer(0)) == {'clean': (2, 2, 4, dim), 'noisy': (2, 2, 4, dim)}
+    assert to_shapes(image_pair.stack_hiddens(dim = 1)) == {'clean': (2, depth, 2, 4, dim), 'noisy': (2, depth, 2, 4, dim)}
+    assert image_pair.cat().shape == {'clean': (2, 8, dim), 'noisy': (2, 8, dim)}
+    assert to_shapes(image_pair.unbind(dim = 1)) == [
+        {'clean': (2, 4, dim), 'noisy': (2, 4, dim)},
+        {'clean': (2, 4, dim), 'noisy': (2, 4, dim)},
+    ]
+    assert stack_intermediates(image_pair.unbind(dim = 1), dim = 1).shape == {'clean': (2, 2, 4, dim), 'noisy': (2, 2, 4, dim)}
+    assert intermediates.clean.select('image', combine = 'cat').shape == (2, 8, dim)
+    assert intermediates.clean.select('text', combine = 'stack').shape == (2, 1, 4, dim)
+    assert intermediates.select('text').noisy is None
+
+    image_listed = intermediates.clean.select('image', combine = 'list')
+    assert image_listed.shape == [(2, 4, dim), (2, 4, dim)]
+    assert torch.allclose(image_listed.stack().last_hidden, image_pair.clean.last_hidden, atol = 1e-6)
+    assert torch.allclose(image_listed.cat().last_hidden, image_pair.clean.cat().last_hidden, atol = 1e-6)
+
+    unbound_clean = image_pair.clean.unbind(dim = 1)
+    assert torch.allclose(stack_intermediates(unbound_clean, dim = 1).last_hidden, image_pair.clean.last_hidden, atol = 1e-6)
+    assert torch.allclose(cat_intermediates(unbound_clean, dim = -2).last_hidden, image_pair.clean.cat().last_hidden, atol = 1e-6)
+
+    # .modality_keys, .by_modality(), and .noisy.stack() skip all-None slots cleanly
+
+    assert intermediates.noisy.modality_keys == ('image',)
+    assert set(intermediates.noisy.by_modality()) == {'image'}
+    assert intermediates.noisy.stack().shape == (2, 2, 4, dim)
+
+    by_modality = intermediates.by_modality()
+    assert set(by_modality) == {'text', 'image'}
+    assert by_modality['image'].shape == {'clean': (2, 2, 4, dim), 'noisy': (2, 2, 4, dim)}
+
+    # .iter_clean_noisy() yields 1-to-1 diffused pairs (with optional modality filter & return_keys = True)
+
+    keyed_pairs = list(intermediates.iter_clean_noisy(clean_layer = 0, noisy_layer = 0, return_keys = True))
+    assert to_shapes(keyed_pairs) == [
+        ('image', (2, 4, dim), (2, 4, dim)),
+        ('image', (2, 4, dim), (2, 4, dim)),
+    ]
+
+    # .stack_hiddens() and .map() preserve exact nested structure
+
+    assert to_shapes(intermediates.clean.stack_hiddens(dim = 1)) == [(2, depth, 4, dim), (2, depth, 4, dim), (2, depth, 4, dim)]
+    assert to_shapes(intermediates.noisy.stack_hiddens(dim = 1, layers = (0,), include_initial = True, include_last = True)) == [
+        None, (2, 3, 4, dim), (2, 3, 4, dim)
+    ]
+    assert image_pair.clean.stack_hiddens(dim = 1).shape == (2, depth, 2, 4, dim)
+
+    pooled = intermediates.map(lambda hidden: hidden.mean(dim = -2))
+    assert pooled.clean.shape == [(2, dim), (2, dim), (2, dim)]
+    assert pooled.noisy.shape == [None, (2, dim), (2, dim)]
+
+    # variable & unequal occurrence shapes: auto list / cat packing / strict stack asserts
+
+    unequal_batch = [
+        [first_text,  ('image', randn(2, 2, 8)), ('image', randn(2, 3, 8))],
+        [second_text, ('image', randn(2, 2, 8)), ('image', randn(2, 3, 8))],
+    ]
+    _, unequal = model(unequal_batch, return_intermediates = True)
+    assert unequal.clean.select('image').shape == [(2, 4, dim), (2, 6, dim)]
+    assert unequal.clean.select('image', combine = 'cat').shape == (2, 10, dim)
+
+    ragged_batch = [[first_text, ('image', randn(2, 2, 8))], [randint(0, 12, (6,))]]
+    _, ragged = model(ragged_batch, return_intermediates = True)
+    assert ragged.select('image', combine = 'cat').shape == {'clean': (4, dim), 'noisy': (4, dim)}
+    assert to_shapes(ragged.clean.stack_hiddens(dim = 0)) == [[(depth, 4, dim), (depth, 4, dim)], [(depth, 6, dim)]]
+
+    # strict asserts on invalid operations & feature-dim cat guard
+
+    single_image = intermediates.clean.select('image').unbind(dim = 1)[0]
+    for invalid_call in (
+        lambda: intermediates.select('nonexistent'),
+        lambda: intermediates.select('image', combine = 'invalid'),
+        lambda: unequal.clean.select('image', combine = 'stack'),
+        lambda: ragged.clean.select('image', combine = 'stack'),
+        lambda: LayerIntermediates().stack(),
+        lambda: LayerIntermediates().cat(),
+        lambda: LayerIntermediates().unbind(),
+        lambda: LayerIntermediates().layer(0),
+        lambda: single_image.cat(dim = 1),
+        lambda: single_image.cat(dim = -1),
+        lambda: image_pair.clean.cat(dim = 2),
+        lambda: LayerIntermediates(hiddens = [randn(2, 4, dim)]).stack_hiddens(include_last = True),
+        lambda: LayerIntermediates(hiddens = [randn(2, 4, dim)]).stack_hiddens(include_initial = True),
+    ):
+        with pytest.raises(AssertionError):
+            invalid_call()
+
+
+def test_return_intermediates_fast_paths_and_kv_decode():
+    torch.manual_seed(0)
+    depth, dim = 2, 24
+    model = _make_intermediates_model(dim = dim, depth = depth, include_extras = True).eval()
+
+    # single-tensor fast paths: bare Tensor when uniform, list[Tensor] when ragged or separated
+
+    _, text_intermediates = model(randint(0, 12, (2, 7)), return_intermediates = True)
+    assert text_intermediates.clean is None and text_intermediates.noisy is None
+    assert isinstance(text_intermediates.last_hidden, torch.Tensor)
+    assert text_intermediates.shape == (2, 6, dim)
+    assert text_intermediates.select('text').shape == (2, 6, dim)
+
+    _, modality_intermediates = model(randn(2, 2, 2, 8), modality_type = 'image', return_intermediates = True)
+    assert modality_intermediates.clean is None and modality_intermediates.noisy is None
+    assert isinstance(modality_intermediates.last_hidden, torch.Tensor)
+    assert modality_intermediates.shape == (2, 4, dim)
+
+    _, separated_modality = model(randn(2, 2, 2, 8), modality_type = 'image', return_intermediates = True, separate_intermediates = True)
+    assert separated_modality.shape == [(4, dim), (4, dim)]
+    assert separated_modality.select('image').shape == (2, 4, dim)
+
+    _, discrete_unpadded = model(randint(0, 5, (2, 3)), modality_type = 'discrete', return_intermediates = True)
+    assert discrete_unpadded.shape == (2, 3, dim)
+
+    discrete_padded_ragged = tensor([[1, 2, 3, model.ignore_index], [0, 4, model.ignore_index, model.ignore_index]])
+    _, discrete_ragged = model(discrete_padded_ragged, modality_type = 'discrete', return_intermediates = True)
+    assert discrete_ragged.shape == [(3, dim), (2, dim)]
+
+    discrete_padded_uniform = tensor([[1, 2, model.ignore_index], [0, 4, model.ignore_index]])
+    _, discrete_uniform = model(discrete_padded_uniform, modality_type = 'discrete', return_intermediates = True)
+    assert discrete_uniform.shape == (2, 2, dim)
+
+    # KV-cache decode (text and modality)
+
+    _, kv_cache = model([[randint(0, 12, (3,))]], return_loss = False, return_kv_cache = True)
+
+    _, kv_text = model(
+        [[randint(0, 12, (1,))]], cache = kv_cache, decode_length = 1,
+        decoding_text_or_modality = 'text', return_intermediates = True
+    )
+    assert kv_text.clean is None and kv_text.noisy is None
+    assert kv_text.shape == [(1, 1, dim)]
+    assert kv_text.select('text').shape == (1, 1, dim)
+
+    _, kv_modality = model(
+        [[('image', randn(2, 2, 8))]], times = tensor([[0.5]]), cache = kv_cache, decode_length = 4,
+        decoding_text_or_modality = 'modality', return_embed = True, return_intermediates = True
+    )
+    assert kv_modality.clean is None and kv_modality.noisy is None
+    assert kv_modality.shape == [(1, 4, dim)]
+    assert kv_modality.select('image').shape == (1, 4, dim)
+
+    # legacy integer modality keys + direct Transformer forward
+
+    legacy_model = Transfusion(
         num_text_tokens = 10, dim_latent = (4, 6), modality_default_shape = ((2,), (3,)),
         transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8, flash = False),
     ).eval()
-    _, inter_leg = m_leg([[randint(0, 10, (3,)), (0, randn(2, 4)), (1, randn(3, 6))]], return_intermediates = True)
-    assert set(inter_leg.modalities[0]) == {'text', 0, 1}
-    assert inter_leg.modalities[0][0][0].last_hidden.shape == (2, 16)
-    assert inter_leg.modalities[0][1][0].last_hidden.shape == (3, 16)
+    _, legacy = legacy_model([[randint(0, 10, (3,)), (0, randn(2, 4)), (1, randn(3, 6))]], return_intermediates = True)
+    assert legacy.clean.keys == ['text', 0, 1]
+    assert legacy.clean.shape == [(1, 3, 16), (1, 2, 16), (1, 3, 16)]
+    assert legacy.noisy.shape == [None, (1, 2, 16), (1, 3, 16)]
+    assert legacy.select(0).shape == {'clean': (1, 2, 16), 'noisy': (1, 2, 16)}
+    assert legacy.select('text').noisy is None
 
-    out_t, inter_t = m_leg.transformer(randn(2, 5, 16), return_intermediates = True)
-    assert len(inter_t.hiddens) == 2 and torch.equal(inter_t.last_hidden, out_t)
-    assert torch.allclose(m_leg.transformer.norm[0](inter_t.hiddens[-1]), inter_t.last_hidden, atol = 1e-6)
+    transformer_output, transformer_intermediates = legacy_model.transformer(randn(2, 5, 16), return_intermediates = True)
+    assert len(transformer_intermediates.hiddens) == 2 and torch.equal(transformer_intermediates.last_hidden, transformer_output)
+    assert torch.allclose(legacy_model.transformer.norm[0](transformer_intermediates.hiddens[-1]), transformer_intermediates.last_hidden, atol = 1e-6)
+
+    # stride-2 encoder/decoder + block_causal_context_noise + prob_uncond + SelfMaskedRepTraining
+
+    patched_model = Transfusion(
+        num_text_tokens = 12,
+        block_causal = True,
+        block_causal_context_noise = 0.2,
+        prob_uncond = 1.0,
+        modalities = dict(
+            image = Modality(
+                dim_latent = 4,
+                channel_first = True,
+                default_shape = (4, 4),
+                pre_post_enc_dec = (
+                    nn.Conv2d(4, dim, kernel_size = 2, stride = 2),
+                    nn.ConvTranspose2d(dim, 4, kernel_size = 2, stride = 2),
+                ),
+            )
+        ),
+        transformer = dict(dim = dim, depth = 2, heads = 4, dim_head = 6, flash = False),
+    )
+    first_text, second_text = randint(0, 12, (4,)), randint(0, 12, (4,))
+    _, patched = patched_model(
+        [[first_text, ('image', randn(4, 4, 4))], [second_text, ('image', randn(4, 4, 4))]],
+        return_intermediates = True
+    )
+    assert patched.clean.shape == [(2, 4, dim), (2, 4, dim)]
+    assert patched.noisy.shape == [None, (2, 4, dim)]
+
+    self_supervised = SelfMaskedRepTraining(model, student_layer = 0, teacher_layer = 1)
+    self_supervised_loss, _ = self_supervised(
+        [[first_text, ('image', randn(2, 2, 8))], [second_text, ('image', randn(2, 2, 8))]],
+        return_intermediates = True,
+        pad_text_intermediates = True,
+        separate_intermediates = True
+    )
+    assert self_supervised_loss.ndim == 0
+
+
+def test_batched_modality_list_input_and_intermediates():
+    torch.manual_seed(0)
+    depth, dim = 2, 24
+    model = _make_intermediates_model(dim = dim, depth = depth, include_extras = True).eval()
+
+    batched_text = randint(0, 12, (2, 4))
+    first_images = randn(2, 2, 2, 8)
+    second_images = randn(2, 2, 2, 8)
+    batched_discrete = randint(0, 5, (2, 3))
+    custom_class_embeds = randn(2, 2, dim)
+
+    batched_input = [
+        batched_text,
+        ('image', first_images),
+        'register',
+        ('discrete', batched_discrete),
+        ModalityItem('image', second_images, 0.5),
+        ('class_token', custom_class_embeds),
+    ]
+    per_sample_input = [
+        [
+            batched_text[index],
+            ('image', first_images[index]),
+            'register',
+            ('discrete', batched_discrete[index]),
+            ModalityItem('image', second_images[index], 0.5),
+            ('class_token', custom_class_embeds[index]),
+        ]
+        for index in range(2)
+    ]
+
+    # exact numerical parity between batched-list input and per-sample list[list[...]]
+
+    fixed_times = tensor([[0.2, 0.5], [0.3, 0.7]])
+    torch.manual_seed(17)
+    batched_loss, batched_intermediates = model(batched_input, times = fixed_times, return_intermediates = True)
+    torch.manual_seed(17)
+    per_sample_loss, per_sample_intermediates = model(per_sample_input, times = fixed_times, return_intermediates = True)
+
+    assert torch.allclose(batched_loss, per_sample_loss, atol = 1e-6)
+    _assert_trees_close(batched_intermediates.clean.last_hidden, per_sample_intermediates.clean.last_hidden, atol = 1e-6)
+    _assert_trees_close(batched_intermediates.noisy.last_hidden, per_sample_intermediates.noisy.last_hidden, atol = 1e-6)
+
+    # default intermediates mirror the batched modality list 1-to-1
+
+    assert batched_intermediates.clean.keys == ['text', 'image', 'register', 'discrete', 'image', 'class_token']
+    assert batched_intermediates.clean.shape == [(2, 4, dim), (2, 4, dim), (2, 3, dim), (2, 3, dim), (2, 4, dim), (2, 2, dim)]
+    assert batched_intermediates.noisy.shape == [None, (2, 4, dim), None, None, (2, 4, dim), None]
+    assert batched_intermediates.select('image').shape == {'clean': (2, 2, 4, dim), 'noisy': (2, 2, 4, dim)}
+
+    # overrides work as usual: separate_intermediates = True, split_intermediates = False
+
+    _, separated = model(batched_input, times = fixed_times, return_intermediates = True, separate_intermediates = True)
+    assert separated.clean.shape == [
+        [(4, dim), (4, dim), (3, dim), (3, dim), (4, dim), (2, dim)],
+        [(4, dim), (4, dim), (3, dim), (3, dim), (4, dim), (2, dim)],
+    ]
+    assert separated.noisy.shape == [
+        [None, (4, dim), None, None, (4, dim), None],
+        [None, (4, dim), None, None, (4, dim), None],
+    ]
+
+    _, unsplit = model(batched_input, times = fixed_times, return_intermediates = True, split_intermediates = False)
+    assert torch.is_tensor(unsplit.clean.last_hidden) and torch.is_tensor(unsplit.noisy.last_hidden)
+
+    # inference (return_loss = False), return_embed, block_causal = False, xm_candidates, Chunk, and KV-cache decode
+
+    _, inference = model(batched_input, return_loss = False, return_intermediates = True)
+    assert inference.clean is None and inference.noisy is None
+    assert inference.shape == batched_intermediates.clean.shape
+
+    _, non_block_causal = model(batched_input, block_causal = False, return_intermediates = True)
+    assert non_block_causal.clean is None and non_block_causal.noisy is None
+    assert non_block_causal.shape == batched_intermediates.clean.shape
+
+    _, cross_modal = model([batched_text, ('image', first_images)], times = tensor([[0.4], [0.6]]), xm_candidates = 3, return_intermediates = True)
+    assert cross_modal.clean.shape == [(2, 4, dim), (2, 4, dim)]
+    assert cross_modal.noisy.shape == [None, (2, 3, 4, dim)]
+
+    chunked_input = [
+        (batched_text, torch.ones(2, 4)),
+        Chunk(('image', first_images), tag = 'observation', ignore = 'text'),
+        Chunk('register', tag = 'registers', attended_by = 'all'),
+    ]
+    _, chunked = model(chunked_input, return_intermediates = True)
+    assert chunked.clean.shape == [(2, 4, dim), (2, 4, dim), (2, 3, dim)]
+    assert chunked.noisy.shape == [None, (2, 4, dim), None]
+
+    # batched loss_weight variants: broadcast False, per-sample bool tensor, per-token weights, and autograd
+
+    _, all_withheld = model([batched_text, ('image', first_images, False)], return_intermediates = True)
+    assert all_withheld.clean.shape == [(2, 4, dim), (2, 4, dim)]
+    assert all_withheld.noisy is None
+
+    _, mixed_withheld = model([batched_text, ('image', first_images, tensor([True, False]))], return_intermediates = True)
+    assert mixed_withheld.clean.shape == [[(4, dim), (4, dim)], [(4, dim), (4, dim)]]
+    assert mixed_withheld.noisy.shape == [[None, (4, dim)], [None, None]]
+    assert len(list(mixed_withheld.iter_clean_noisy(modality = 'image'))) == 1
+
+    _, per_token_weighted = model([batched_text, ('image', first_images, torch.ones(2, 2, 2))], return_intermediates = True)
+    assert per_token_weighted.clean.shape == [(2, 4, dim), (2, 4, dim)]
+    assert per_token_weighted.noisy.shape == [None, (2, 4, dim)]
+
+    grad_images = randn(2, 2, 2, 8, requires_grad = True)
+    grad_loss, _ = model([batched_text, ('image', grad_images)], return_intermediates = True)
+    grad_loss.backward()
+    assert grad_images.grad is not None and grad_images.grad.abs().sum() > 0
+
+    # single-element batched list, batch_size = 1, KV-cache decode, legacy bare float, and SelfMaskedRepTraining
+
+    _, text_list = model([batched_text], return_intermediates = True)
+    assert text_list.clean.shape == [(2, 4, dim)] and text_list.noisy is None
+
+    _, batch_one = model([randint(0, 12, (1, 4)), ('image', randn(1, 2, 2, 8))], return_intermediates = True)
+    assert batch_one.clean.shape == [(1, 4, dim), (1, 4, dim)] and batch_one.noisy.shape == [None, (1, 4, dim)]
+
+    _, kv_cache = model([randint(0, 12, (2, 3))], return_loss = False, return_kv_cache = True)
+    _, kv_text = model([randint(0, 12, (2, 1))], cache = kv_cache, decode_length = 1, decoding_text_or_modality = 'text', return_intermediates = True)
+    assert kv_text.shape == [(2, 1, dim)]
+
+    legacy_model = Transfusion(
+        num_text_tokens = 10, dim_latent = 4, modality_default_shape = (2,),
+        transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8, flash = False),
+    ).eval()
+    _, legacy = legacy_model([randint(0, 10, (2, 3)), randn(2, 2, 4)], return_intermediates = True)
+    assert legacy.clean.shape == [(2, 3, 16), (2, 2, 16)] and legacy.noisy.shape == [None, (2, 2, 16)]
+
+    self_supervised = SelfMaskedRepTraining(model, student_layer = 0, teacher_layer = 1)
+    self_supervised_loss, _ = self_supervised([batched_text, ('image', first_images)])
+    assert self_supervised_loss.ndim == 0
+
+    velocity_consistency_loss = model([batched_text, ('image', first_images)], velocity_consistency_ema_model = deepcopy(model))
+    assert velocity_consistency_loss.ndim == 0 and torch.isfinite(velocity_consistency_loss)
+
+    _, learned_tokens = model([batched_text, ('image', first_images), 'class_token'], return_loss = False, return_learned_tokens = True)
+    assert len(learned_tokens['class_token']) == 2 and learned_tokens['class_token'][0].shape == (1, 2, dim)
+
+    # strict guards on malformed batched lists
+
+    for invalid_call in (
+        lambda: model([[batched_text[0]], ('image', first_images)]),                          # mixed per-sample & batched
+        lambda: model([batched_text, ('image', randn(3, 2, 2, 8))]),                          # mismatched batch sizes
+        lambda: model(['register', 'class_token']),                                           # no tensors to infer batch size
+        lambda: model([batched_text, ('image', first_images, tensor([True, False, True]))]),  # mismatched loss_weight batch
+        lambda: model([batched_text, ('class_token', randn(2, dim))]),                        # wrong custom learned embed ndim
+    ):
+        with pytest.raises(AssertionError):
+            invalid_call()
+
+    with pytest.raises((AssertionError, BeartypeCallHintParamViolation)):
+        model([randint(0, 12, (4,))])  # 1D unbatched text tensor rejected
+
+
+def test_block_causal_omit_last_clean():
+    torch.manual_seed(0)
+    depth, dim = 2, 24
+    model = _make_intermediates_model(dim = dim, depth = depth, include_extras = True).eval()
+
+    batched_text = randint(0, 12, (2, 4))
+    first_images = randn(2, 2, 2, 8)
+    second_images = randn(2, 2, 2, 8)
+
+    # 1. single trailing modality: omits C_last (+ <eom>/<eos>), saves tokens, exact noisy/flow parity
+
+    single_batch = [batched_text, ('image', first_images)]
+    single_times = tensor([[0.3], [0.7]])
+
+    omitted_losses = []
+
+    for strategy in ('auto', 'naive'):
+        model.modality_processing = strategy
+
+        torch.manual_seed(21)
+        _, kept = model(single_batch, times = single_times, return_intermediates = True, block_causal_keep_last_clean = True)
+        torch.manual_seed(21)
+        omitted_loss, omitted = model(single_batch, times = single_times, return_intermediates = True, block_causal_keep_last_clean = False)
+        omitted_losses.append(omitted_loss)
+
+        torch.manual_seed(21)
+        _, kept_unsplit = model(single_batch, times = single_times, return_intermediates = True, split_intermediates = False, block_causal_keep_last_clean = True)
+        torch.manual_seed(21)
+        _, omitted_unsplit = model(single_batch, times = single_times, return_intermediates = True, split_intermediates = False, block_causal_keep_last_clean = False)
+
+        # clean stream drops the 4 image tokens + <eom> (5 tokens shorter)
+        assert kept_unsplit.clean.shape[1] - omitted_unsplit.clean.shape[1] == 5
+        assert omitted_unsplit.noisy.shape == kept_unsplit.noisy.shape
+
+        assert omitted.clean.shape == [(2, 4, dim), None]
+        assert omitted.noisy.shape == [None, (2, 4, dim)]
+        _assert_trees_close(omitted.clean.last_hidden[0], kept.clean.last_hidden[0], atol = 1e-5)
+        _assert_trees_close(omitted.noisy.last_hidden[1], kept.noisy.last_hidden[1], atol = 1e-5)
+
+        selected_image = omitted.select('image')
+        assert selected_image.shape == {'clean': None, 'noisy': (2, 4, dim)}
+        assert set(omitted.by_modality()) == {'text', 'image'}
+        assert list(omitted.iter_clean_noisy()) == []
+
+    assert torch.allclose(omitted_losses[0], omitted_losses[1], atol = 1e-5)
+
+    # 2. multi-occurrence modality (partial group clean scatter): keeps C_0, omits C_1, exact parity
+
+    multi_batch = [batched_text, ('image', first_images), ('image', second_images)]
+    multi_times = tensor([[0.2, 0.5], [0.3, 0.8]])
+
+    for strategy in ('auto', 'naive'):
+        model.modality_processing = strategy
+
+        torch.manual_seed(31)
+        _, kept_multi = model(multi_batch, times = multi_times, return_intermediates = True, block_causal_keep_last_clean = True)
+        torch.manual_seed(31)
+        _, omitted_multi = model(multi_batch, times = multi_times, return_intermediates = True, block_causal_keep_last_clean = False)
+
+        assert omitted_multi.clean.shape == [(2, 4, dim), (2, 4, dim), None]
+        assert omitted_multi.noisy.shape == [None, (2, 4, dim), (2, 4, dim)]
+        _assert_trees_close(omitted_multi.clean.last_hidden[:2], kept_multi.clean.last_hidden[:2], atol = 1e-5)
+        _assert_trees_close(omitted_multi.noisy.last_hidden, kept_multi.noisy.last_hidden, atol = 1e-5)
+        assert to_shapes(list(omitted_multi.iter_clean_noisy())) == [((2, 4, dim), (2, 4, dim))]
+
+    model.modality_processing = 'auto'
+
+    # 3. trailing text / learned tokens keep C_last automatically; mixed batch mirrors per-sample cleanly
+
+    _, with_learned = model([batched_text, ('image', first_images), 'class_token'], return_intermediates = True, block_causal_keep_last_clean = False)
+    assert with_learned.clean.shape == [(2, 4, dim), (2, 4, dim), (2, 2, dim)]
+    assert with_learned.noisy.shape == [None, (2, 4, dim), None]
+
+    mixed_batch = [
+        [batched_text[0], ('image', first_images[0])],
+        [batched_text[1], ('image', first_images[1]), randint(0, 12, (3,))],
+    ]
+    _, mixed_omitted = model(mixed_batch, return_intermediates = True, block_causal_keep_last_clean = False)
+    assert mixed_omitted.clean.shape == [[(4, dim), None], [(4, dim), (4, dim), (3, dim)]]
+    assert mixed_omitted.noisy.shape == [[None, (4, dim)], [None, (4, dim), None]]
+    assert len(list(mixed_omitted.iter_clean_noisy())) == 1
+
+    # 4. flat strategy, xm_candidates, attn_rules, init-level flag + forward override, EMA, and SelfMaskedRepTraining
+
+    heterogeneous_batch = [
+        [batched_text[0], ('image', randn(2, 2, 8)), ('image', randn(2, 3, 8))],
+        [batched_text[1], ('image', randn(2, 2, 8)), ('image', randn(3, 3, 8))],
+    ]
+    model.modality_processing = 'flat'
+    _, flat_omitted = model(heterogeneous_batch, return_intermediates = True, block_causal_keep_last_clean = False)
+    assert flat_omitted.clean.shape == [[(4, dim), (4, dim), None], [(4, dim), (4, dim), None]]
+    assert flat_omitted.noisy.shape == [[None, (4, dim), (6, dim)], [None, (4, dim), (9, dim)]]
+    model.modality_processing = 'auto'
+
+    _, cross_modal = model(
+        single_batch, times = single_times, xm_candidates = 3,
+        attn_rules = {('image', 'text'): 'causal'},
+        return_intermediates = True, block_causal_keep_last_clean = False
+    )
+    assert cross_modal.clean.shape == [(2, 4, dim), None]
+    assert cross_modal.noisy.shape == [None, (2, 3, 4, dim)]
+
+    omit_default_model = Transfusion(
+        num_text_tokens = 12,
+        block_causal = True,
+        block_causal_keep_last_clean = False,
+        block_causal_context_noise = 0.2,
+        prob_uncond = 0.,
+        modalities = dict(
+            image = Modality(
+                dim_latent = 4,
+                channel_first = True,
+                default_shape = (4, 4),
+                add_pos_emb = True,
+                pre_post_enc_dec = (
+                    nn.Conv2d(4, dim, kernel_size = 2, stride = 2),
+                    nn.ConvTranspose2d(dim, 4, kernel_size = 2, stride = 2),
+                ),
+            )
+        ),
+        transformer = dict(dim = dim, depth = 2, heads = 4, dim_head = 6, flash = False),
+    )
+    patched_batch = [batched_text, ('image', randn(2, 4, 4, 4))]
+    patched_loss, patched_omitted = omit_default_model(patched_batch, return_intermediates = True)
+    patched_loss.backward()
+    assert patched_omitted.clean.shape == [(2, 4, dim), None]
+    assert patched_omitted.noisy.shape == [None, (2, 4, dim)]
+
+    _, overridden_kept = omit_default_model(patched_batch, return_intermediates = True, block_causal_keep_last_clean = True)
+    assert overridden_kept.clean.shape == [(2, 4, dim), (2, 4, dim)]
+
+    velocity_consistency_loss = omit_default_model(patched_batch, velocity_consistency_ema_model = deepcopy(omit_default_model))
+    assert velocity_consistency_loss.ndim == 0 and torch.isfinite(velocity_consistency_loss)
+
+    self_supervised = SelfMaskedRepTraining(omit_default_model, student_layer = 0, teacher_layer = 1)
+    self_supervised_loss, _ = self_supervised(patched_batch)
+    assert self_supervised_loss.ndim == 0 and torch.isfinite(self_supervised_loss)
 
 
 def _rollout_next(model, prompt = None, *, seed = None, max_steps = 80, step_fn = None, **kw):

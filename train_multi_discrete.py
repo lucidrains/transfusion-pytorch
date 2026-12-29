@@ -28,7 +28,7 @@ from torch.optim.lr_scheduler import CosineAnnealingLR
 from einops import rearrange, repeat
 from loguru import logger
 
-from transfusion_pytorch import Transfusion, Modality
+from transfusion_pytorch import Modality, ModalitySample, Transfusion
 
 logger.disable('transfusion_pytorch')
 
@@ -181,16 +181,16 @@ class ReachAndGraspDataset(Dataset):
     def __len__(self):
         return self.num_items
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx) -> ModalitySample:
         scene = self.scenes[random.randrange(len(self.scenes))]
         cmd, obs_img, vel_seq, next_img, *_ = build_episode(scene, noisy = True)
 
-        return [
-            (cmd, 0.),
-            ('vision', obs_img, 0.),
-            ('actions', vel_seq),
-            ('vision', next_img)
-        ]
+        return (
+            ModalitySample.of(cmd, ('vision', obs_img))
+            .as_context()
+            .add('actions', vel_seq)
+            .add('vision', next_img)
+        )
 
 # main
 
@@ -255,7 +255,7 @@ def main():
 
     @torch.no_grad()
     def evaluate(step, show_examples = False):
-        prompts = [[ep[0], ('vision', ep[1])] for _, ep in eval_episodes]
+        prompts = [ModalitySample.of(ep[0], ('vision', ep[1])) for _, ep in eval_episodes]
 
         rollouts = ema_model.sample_many(
             prompts,
@@ -267,13 +267,14 @@ def main():
         reached = optimal = exact_next = 0
         patch_accs, pixel_mses = [], []
 
-        for (sc, ep), items in zip(eval_episodes, rollouts):
+        for (sc, ep), sample in zip(eval_episodes, rollouts):
             agent, red_obj, blue_obj, goal_color = sc
             target = red_obj if goal_color == 0 else blue_obj
             _, _, _, gt_next_img, _, gt_act_ids, gt_next_grid = ep
 
-            pred_vels = items[0].tensor.cpu() if (len(items) >= 1 and items[0].modality_type == 'actions') else None
-            pred_next_img = items[1].tensor.cpu() if (len(items) >= 2 and items[1].modality_type == 'vision') else None
+            sample = sample.cpu()
+            pred_vels = sample.first('actions', default = None)
+            pred_next_img = sample.first('vision', default = None)
 
             if exists(pred_vels):
                 r, c = float(agent[0]), float(agent[1])
@@ -310,15 +311,15 @@ def main():
         print('\n  unseen test rollouts (A=agent, R=red, B=blue, *=A on R, #=A on B):')
         for idx in range(min(4, n)):
             sc, ep = eval_episodes[idx]
-            items = rollouts[idx]
+            sample = rollouts[idx].cpu()
             _, _, _, _, obs_grid, gt_act_ids, gt_next_grid = ep
             goal_str = 'goto red' if sc[3] == 0 else 'goto blue'
 
-            if len(items) < 2 or items[0].modality_type != 'actions' or items[1].modality_type != 'vision':
+            if sample.order[:2] != ('actions', 'vision'):
                 continue
 
-            pred_act_ids = cpu_act_enc(items[0].tensor.cpu().unsqueeze(0))[0].tolist()
-            pred_grid = cpu_vis_enc(items[1].tensor.cpu().unsqueeze(0))[0]
+            pred_act_ids = cpu_act_enc(sample.first('actions').unsqueeze(0))[0].tolist()
+            pred_grid = cpu_vis_enc(sample.first('vision').unsqueeze(0))[0]
 
             print(f'\n  unseen #{idx + 1} | cmd: "{goal_str}"')
             print(f'    pred actions ({len(pred_act_ids)}): {[ACTION_NAMES[i] for i in pred_act_ids]}')

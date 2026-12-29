@@ -4,7 +4,7 @@ from pathlib import Path
 import torch
 from torch import tensor
 from torch.nn import Module
-from torch.utils.data import Dataset, DataLoader
+from torch.utils.data import Dataset
 from torch.optim import Adam
 
 from einops import rearrange
@@ -13,7 +13,7 @@ import torchvision
 import torchvision.transforms as T
 from torchvision.utils import save_image
 
-from transfusion_pytorch.transfusion import Transfusion, print_modality_sample, SelfMaskedRepTraining
+from transfusion_pytorch import ModalitySample, SelfMaskedRepTraining, Transfusion, print_modality_sample
 
 from accelerate import Accelerator
 
@@ -30,9 +30,6 @@ SAMPLE_EVERY = 500
 CHANNEL_FIRST = True
 
 # functions
-
-def exists(v):
-    return v is not None
 
 def divisible_by(num, den):
     return (num % den) == 0
@@ -98,24 +95,14 @@ class MnistDataset(Dataset):
         return len(self.mnist)
 
     def __getitem__(self, idx):
-        pil, labels = self.mnist[idx]
-        digit_tensor = T.PILToTensor()(pil)
-        output =  tensor(labels), (digit_tensor / 255).float()
-
-        if IMAGE_AFTER_TEXT:
-            return output
-
-        first, second = output
-        return second, first
+        pil, label = self.mnist[idx]
+        img = (T.PILToTensor()(pil) / 255).float()
+        return ModalitySample.of(tensor(label), img) if IMAGE_AFTER_TEXT else ModalitySample.of(img, tensor(label))
 
 def cycle(iter_dl):
     while True:
         for batch in iter_dl:
             yield batch
-
-def collate_fn(data):
-    data = [*map(list, data)]
-    return data
 
 dataset = MnistDataset()
 dataloader = model.create_dataloader(dataset, batch_size = 16, shuffle = True)
@@ -167,28 +154,17 @@ for step in range(1, NUM_TRAIN_STEPS + 1):
                 one_multimodal_sample = ema_model.sample(prompt = text_label, max_length = 384, cfg_scale = GUIDANCE_SCALE)
 
             else:
-
-                rand_batch = next(iter_dl)
-                rand_image = rand_batch[0][0]
-
+                rand_image = next(iter_dl)[0].only(0)
                 one_multimodal_sample = ema_model.sample(prompt = rand_image, max_length = 384, cfg_scale = GUIDANCE_SCALE)
-
-        # make sure modality sample overall order of modalities look correct
 
         print_modality_sample(one_multimodal_sample)
 
-        if len(one_multimodal_sample) < 2:
+        image = one_multimodal_sample.first(0, default = None)
+        if image is None:
             continue
 
-        if IMAGE_AFTER_TEXT:
-            maybe_label, maybe_image, *_ = one_multimodal_sample
-        else:
-            _, maybe_image, maybe_label = one_multimodal_sample
-
-        filename = f'{step}.{maybe_label[1].item()}.png'
+        label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
+        filename = f'{step}.{label_str}.png'
 
         if accelerator.is_main_process:
-            save_image(
-                maybe_image[1].cpu(),
-                str(results_folder / filename),
-            )
+            save_image(image.cpu(), str(results_folder / filename))

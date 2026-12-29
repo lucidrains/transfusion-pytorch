@@ -1,9 +1,11 @@
 import torch
-from torch import randint, randn
-from torch.utils.data import Dataset, DataLoader
+from torch import randn
+from torch.utils.data import Dataset
 from torch.optim import Adam
 
-from transfusion_pytorch import Transfusion, print_modality_sample
+from transfusion_pytorch import ModalitySample, Transfusion, print_modality_sample
+
+device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
 def divisible_by(num, den):
     return (num % den) == 0
@@ -18,27 +20,23 @@ model = Transfusion(
         dim_head = 8,
         heads = 2
     )
-).cuda()
+).to(device)
 
 class MockDataset(Dataset):
     def __len__(self):
         return 100
 
     def __getitem__(self, idx):
-        return torch.ones((1,)).long(), randn(2, 16)
+        return ModalitySample.of(torch.ones((1,), dtype = torch.long), randn(2, 16))
 
 def cycle(iter_dl):
     while True:
         for batch in iter_dl:
             yield batch
 
-def collate_fn(data):
-    data = [*map(list, data)]
-    return data
-
 mock_dataset = MockDataset()
 
-dataloader = DataLoader(mock_dataset, batch_size = 4, collate_fn = collate_fn)
+dataloader = model.create_dataloader(mock_dataset, batch_size = 4)
 iter_dl = cycle(dataloader)
 
 optimizer = Adam(model.parameters(), lr = 3e-4)

@@ -1,7 +1,6 @@
 from transfusion_pytorch.transfusion import (
     Transfusion,
     Modality,
-    LayerIntermediates,
     LogitNormal,
     logit_normal_time_dist,
     Chunk,
@@ -10,6 +9,27 @@ from transfusion_pytorch.transfusion import (
     SelfMaskedRepTraining,
     print_modality_sample,
     create_dataloader
+)
+from transfusion_pytorch.modality_sample import (
+    ModalityItem,
+    ModalitySample,
+    ModalityBatch
+)
+from transfusion_pytorch.codecs import (
+    FieldCodec,
+    TensorCodec,
+    TextCodec,
+    NumpyCodec,
+    ImageCodec,
+    AudioCodec,
+    StructCodec,
+    SampleSchema
+)
+from transfusion_pytorch.intermediates import (
+    LayerIntermediates,
+    stack_intermediates,
+    cat_intermediates,
+    to_shapes
 )
 from transfusion_pytorch.triton_transfusion_attention import (
     triton_transfusion_attention,
@@ -26,7 +46,21 @@ from transfusion_pytorch.mps_transfusion_attention import (
 __all__ = (
     'Transfusion',
     'Modality',
+    'ModalityItem',
+    'ModalitySample',
+    'ModalityBatch',
+    'FieldCodec',
+    'TensorCodec',
+    'TextCodec',
+    'NumpyCodec',
+    'ImageCodec',
+    'AudioCodec',
+    'StructCodec',
+    'SampleSchema',
     'LayerIntermediates',
+    'stack_intermediates',
+    'cat_intermediates',
+    'to_shapes',
     'LogitNormal',
     'logit_normal_time_dist',
     'Chunk',

@@ -121,6 +121,7 @@ from .attn_rules import (
     build_chunk_stream_and_meta,
     extract_learned_tokens,
     parse_learned_item,
+    resolve_learned_loss_weight,
     unwrap_chunk_item,
     has_chunk_or_learned_items,
     is_learned_attended_by_rules,
@@ -146,6 +147,11 @@ from .mps_transfusion_attention import (
     is_supported_mps_dtype
 )
 
+from .intermediates import (
+    LayerIntermediates,
+    NoisySpan
+)
+
 from .self_flow import (
     DualTimestepContext,
     is_student_dual,
@@ -158,6 +164,16 @@ from .self_flow import (
     scatter_naive_dual_meta
 )
 
+from .modality_sample import (
+    ModalitySample,
+    ModalityBatch,
+    ModalityItem,
+    TEXT_KEY,
+    unbind_batch_loss_weight,
+    validate_token_range
+)
+from .codecs import FieldCodec, SampleSchema
+
 from .modality_processing import (
     TorchTyping,
     Float,
@@ -167,10 +183,11 @@ from .modality_processing import (
     append_dims,
     add_temp_batch_dim,
     ItemLossWeight,
-    ModalitySample,
-    ModalityItem,
+    ModalitySample as ModalitySampleInput,
+    BatchedModalitySample,
     GetPredFlows,
     parse_modality_item,
+    validate_modality,
     normalize_item_spec,
     weight_is_zero,
     is_withheld,
@@ -188,6 +205,7 @@ from .modality_processing import (
     excluded_spans_to_mask,
     build_block_causal_dense_mask,
     build_block_causal_naive_meta,
+    resolve_omitted_last_clean_coords,
     to_named_modality_item,
     evaluate_modality_pos_emb,
     get_cached_meta_tokens,
@@ -229,7 +247,7 @@ TimeDist = Distribution | Callable | None
 TimeDistSpec = TimeDist | tuple[TimeDist, ...] | list[TimeDist] | dict[ModalityKey, TimeDist]
 
 RawModalityPositions = list[list[tuple[int, int, int]]]
-SamplePrompt = list[Any] | Tensor | tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem | Chunk | str | None
+SamplePrompt = ModalitySample | list[Any] | Tensor | tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem | Chunk | str | None
 
 class LossBreakdown(NamedTuple):
     total: Scalar
@@ -237,34 +255,6 @@ class LossBreakdown(NamedTuple):
     flow: list[Scalar]
     velocity: list[Scalar] | None = None
     recon: list[Scalar] | None = None
-
-@dataclass
-class LayerIntermediates:
-    hiddens: list[Tensor] | None = None                                                 # all layer outputs before final norm (`hiddens[-1]` = last layer pre-norm)
-    last_hidden: Tensor | None = None                                                   # final layer output after final norm
-    initial_embeds: Tensor | None = None                                                # input embeddings before layer 0
-    modalities: list[dict[ModalityKey, list[LayerIntermediates]]] | None = None         # per-batch, grouped by modality -> occurrences
-    noisy_modalities: list[dict[ModalityKey, list[LayerIntermediates]]] | None = None   # block-causal noisy stream segments (when present)
-
-    @property
-    def all_hiddens(self) -> list[Tensor]:
-        return [*(self.hiddens or ()), *((self.last_hidden,) if exists(self.last_hidden) else ())]
-
-    def slice_span(self, b: int, start: int, end: int) -> LayerIntermediates:
-        return LayerIntermediates(
-            hiddens = [h[b, start:end] for h in self.hiddens] if exists(self.hiddens) else None,
-            last_hidden = self.last_hidden[b, start:end] if exists(self.last_hidden) else None,
-            initial_embeds = self.initial_embeds[b, start:end] if exists(self.initial_embeds) else None
-        )
-
-    def group_by_spans(self, spans_per_batch: list[list[tuple[ModalityKey, int, int]]]) -> list[dict[ModalityKey, list[LayerIntermediates]]]:
-        grouped: list[dict[ModalityKey, list[LayerIntermediates]]] = []
-        for b, spans in enumerate(spans_per_batch):
-            by_mod: dict[ModalityKey, list[LayerIntermediates]] = {}
-            for key, s, e in spans:
-                by_mod.setdefault(key, []).append(self.slice_span(b, s, e))
-            grouped.append(by_mod)
-        return grouped
 
 class ModalityInfo(NamedTuple):
     encoder: Module | None
@@ -489,9 +479,12 @@ def default_modality_length_to_time_fn(num_modalities: Int['b']) -> Float['b m']
 # pretty print
 
 def concat_contiguous_text(
-    modality_sample: ModalitySample
-) -> ModalitySample:
+    modality_sample: ModalitySampleInput
+) -> ModalitySampleInput:
     """ within a modality sample, any two tensors of type int / long will be concatted together if next to each other, so all text is followed by a modality, and all modality followed by text """
+
+    if isinstance(modality_sample, ModalitySample):
+        return modality_sample.concat_contiguous_text()
 
     if any(isinstance(m, Chunk) for m in modality_sample):
         return list(modality_sample)
@@ -512,8 +505,8 @@ def concat_contiguous_text(
 
     return output
 
-def append_text_token(sample: ModalitySample, token: Tensor) -> Tensor:
-    if sample and is_tensor(sample[-1]):
+def append_text_token(sample: list, token: Tensor) -> Tensor:
+    if sample and is_int_tensor(sample[-1]):
         seq = cat((sample[-1], token), dim = -1)
         sample[-1] = seq
         return seq
@@ -521,11 +514,11 @@ def append_text_token(sample: ModalitySample, token: Tensor) -> Tensor:
     return token
 
 def extract_generated(
-    sample: ModalitySample,
+    sample: ModalitySampleInput,
     num_prompt_parts: int,
     prompt_last_text_len: int
-) -> ModalitySample:
-    out: ModalitySample = []
+) -> list:
+    out: list = []
     if num_prompt_parts > 0 and is_tensor(sample[num_prompt_parts - 1]):
         tail = sample[num_prompt_parts - 1][prompt_last_text_len:]
         if tail.numel() > 0:
@@ -534,35 +527,46 @@ def extract_generated(
     return out
 
 def slice_sample_output(
-    sample: ModalitySample,
+    sample: ModalitySampleInput,
     num_prompt_parts: int,
     prompt_last_text_len: int,
     *,
     return_without_prompt: bool,
     return_only_generated: bool
-) -> ModalitySample:
+) -> list:
+    assert not (return_without_prompt and return_only_generated), (
+        '`return_without_prompt=True` (modalities only, drops text) and `return_only_generated=True` '
+        '(all generated items including text) are mutually exclusive; pass at most one of them'
+    )
     if return_without_prompt:
         return [part for part in sample[num_prompt_parts:] if not is_tensor(part)]
     if return_only_generated:
         return extract_generated(sample, num_prompt_parts, prompt_last_text_len)
-    return sample
+    return list(sample)
 
 def validate_sampling_args(
     commit_context_time: float,
     max_modalities: int | None,
-    max_text_tokens: int | None
+    max_text_tokens: int | None,
+    *,
+    return_without_prompt: bool = False,
+    return_only_generated: bool = False
 ):
     assert 0. <= commit_context_time <= 1., '`commit_context_time` must be in [0., 1.]'
     assert not exists(max_modalities) or max_modalities >= 1, '`max_modalities` must be >= 1'
     assert not exists(max_text_tokens) or max_text_tokens >= 1, '`max_text_tokens` must be >= 1'
+    assert not (return_without_prompt and return_only_generated), (
+        '`return_without_prompt=True` (modalities only, drops text) and `return_only_generated=True` '
+        '(all generated items including text) are mutually exclusive; pass at most one of them'
+    )
 
 def build_uncond_history(
-    sample: ModalitySample,
-    uncond_sample: ModalitySample | None,
+    sample: ModalitySampleInput,
+    uncond_sample: ModalitySampleInput | None,
     num_prompt_parts: int,
     prompt_last_text_len: int,
     null_text_id: int
-) -> ModalitySample:
+) -> list:
     if not exists(uncond_sample):
         return [null_text_tokens(item, null_text_id) for item in sample]
 
@@ -570,12 +574,12 @@ def build_uncond_history(
     return concat_contiguous_text([*uncond_sample, *gen_parts])
 
 def to_named_modality_items(
-    samples: ModalitySample | list[ModalitySample]
-) -> ModalitySample | list[ModalitySample]:
+    samples: ModalitySampleInput | list[ModalitySampleInput]
+) -> ModalitySampleInput | list[ModalitySampleInput]:
     # swap modality tuple items with their named equivalents, so a sample can be read directly
     # by attribute, e.g. `samples[0][2].tensor`
 
-    if samples and isinstance(samples[0], list):
+    if isinstance(samples, list) and samples and isinstance(samples[0], (list, ModalitySample)):
         return [to_named_modality_items(sample) for sample in samples]
 
     out = list(samples)
@@ -586,11 +590,15 @@ def to_named_modality_items(
             if exists(named_item):
                 out[i] = named_item
 
-    return out
+    return samples._spawn(out, preserve_prompt_meta = True) if isinstance(samples, ModalitySample) else out
 
 def print_modality_sample(
-    modality_sample: ModalitySample
+    modality_sample: ModalitySampleInput | ModalityBatch
 ):
+    if isinstance(modality_sample, (ModalitySample, ModalityBatch)):
+        logger.info(repr(modality_sample))
+        return
+
     output = []
 
     for sample in modality_sample:
@@ -600,7 +608,7 @@ def print_modality_sample(
         if isinstance(sample, str):
             output.append((f'tokens:{sample}', None))
         elif isinstance(sample, ModalityItem):
-            output.append((f'modality:{sample.modality_type}', sample.tensor.shape))
+            output.append((f'modality:{sample.modality_type}', sample.shape))
         elif isinstance(sample, tuple):
             if len(sample) == 1:
                 output.append((f'tokens:{sample[0]}', None))
@@ -667,7 +675,9 @@ def log(t, eps = 1e-20):
 def collate_fn(data):
     out = []
     for el in data:
-        if isinstance(el, list):
+        if isinstance(el, ModalitySample):
+            out.append(el)
+        elif isinstance(el, list):
             out.append(list(el))
         elif is_tensor(el) or isinstance(el, (ModalityItem, Chunk, str)):
             out.append([el])
@@ -1050,14 +1060,24 @@ def filter_with_inverse(cond, inp):
 
 def apply_fn_modality_type(
     fn: Callable,
-    modalities: ModalitySample | list[ModalitySample],
+    modalities: ModalitySampleInput | list[ModalitySampleInput],
     modality_type: ModalityKey = 0,
     return_untransformed = False,
     requires_batch_dim = True,
     standardize_bare_float = True
-) -> ModalitySample | list[ModalitySample]:
+) -> ModalitySampleInput | list[ModalitySampleInput]:
 
-    modalities, tree_spec = tree_flatten(modalities, is_leaf = lambda el: isinstance(el, (tuple, Chunk)))
+    outer_sample = modalities if isinstance(modalities, ModalitySample) else None
+    inner_samples = None
+    if exists(outer_sample):
+        raw_modalities: Any = list(outer_sample)
+    elif isinstance(modalities, list) and any(isinstance(m, ModalitySample) for m in modalities):
+        inner_samples = [m if isinstance(m, ModalitySample) else None for m in modalities]
+        raw_modalities = [list(m) if isinstance(m, ModalitySample) else m for m in modalities]
+    else:
+        raw_modalities = modalities
+
+    modalities, tree_spec = tree_flatten(raw_modalities, is_leaf = lambda el: isinstance(el, (tuple, Chunk)))
 
     chunk_wrappers = [m if isinstance(m, Chunk) else None for m in modalities]
     modalities = [m.item if isinstance(m, Chunk) else m for m in modalities]
@@ -1114,7 +1134,15 @@ def apply_fn_modality_type(
     out = inverse_filter(out)
     out = [replace(cw, item = el) if exists(cw) else el for cw, el in zip(chunk_wrappers, out)]
 
-    return tree_unflatten(out, tree_spec)
+    restored = tree_unflatten(out, tree_spec)
+    if exists(outer_sample):
+        return outer_sample._spawn(restored, preserve_prompt_meta = True)
+    if exists(inner_samples):
+        return [
+            orig._spawn(el, preserve_prompt_meta = True) if exists(orig) else el
+            for orig, el in zip(inner_samples, restored)
+        ]
+    return restored
 
 # modality processing strategies live in `modality_processing.py`, pickable via `Transfusion(..., modality_processing = ...)`
 
@@ -1135,7 +1163,8 @@ def parse_forced_modality_at_start(force_modality_at_start):
     """ normalize `force_modality_at_start` to a (modality_type, shape) tuple """
 
     if isinstance(force_modality_at_start, tuple):
-        return force_modality_at_start
+        mod_type, shape = force_modality_at_start
+        return mod_type, cast_tuple(shape) if exists(shape) else None
 
     return force_modality_at_start, None
 
@@ -1161,7 +1190,7 @@ class Modality:
     loss_weight: float = 1.0
 
     # continuous
-    channel_first: bool = False
+    channel_first: bool | None = None
     add_pos_emb: bool = False
     pos_emb_norm: bool = True
     pos_emb_init_scale: float | None = None
@@ -1185,14 +1214,42 @@ class Modality:
     # mixture-of-transformers expert routing (`None`/`False` shares default trunk, `True` creates dedicated expert, shared key shares an expert)
     expert: bool | ModalityKey | None = None
 
+    # data codec (representation transforms & file I/O)
+    codec: FieldCodec | None = None
+
     def __post_init__(self):
+        if exists(self.codec):
+            assert isinstance(self.codec, FieldCodec), f'`codec` must be a FieldCodec, received {type(self.codec).__name__}'
+            if not exists(self.encoder):
+                codec = self.codec
+                assert codec.kind != 'text', "Modality cannot use a 'text' codec; pass `text_codec = ...` on Transfusion or set `kind = 'discrete'`"
+                if not any(exists(v) for v in (self.num_tokens, self.dim_latent, self.num_learned_tokens)):
+                    self.num_tokens = codec.num_tokens if codec.kind == 'discrete' else None
+                    self.dim_latent = codec.dim_latent if codec.kind == 'continuous' else None
+                self.num_dim = default(self.num_dim, codec.num_dim)
+                if self.is_continuous:
+                    self.channel_first = default(self.channel_first, codec.channel_first)
+
+        self.channel_first = default(self.channel_first, False)
+
         num_kinds = int(exists(self.num_tokens)) + int(exists(self.dim_latent)) + int(exists(self.num_learned_tokens))
         assert num_kinds == 1, \
             'Modality must specify exactly one of `num_tokens` (discrete), `dim_latent` (continuous), or `num_learned_tokens` (learned token block)'
 
+        if exists(self.codec) and not exists(self.encoder):
+            codec = self.codec
+            assert not exists(codec.kind) or codec.kind == self.kind, f'Modality ({self.kind}) conflicts with codec kind {codec.kind!r}'
+            for attr in ('num_tokens', 'dim_latent', 'num_dim', *(('channel_first',) if self.is_continuous else ())):
+                m_val, c_val = getattr(self, attr), getattr(codec, attr)
+                assert not (exists(m_val) and exists(c_val)) or m_val == c_val, f'Modality `{attr}` ({m_val}) conflicts with codec `{attr}` ({c_val})'
+
         if exists(self.expert) and not isinstance(self.expert, bool):
             assert (isinstance(self.expert, str) and len(self.expert) > 0) or (isinstance(self.expert, int) and self.expert >= 0), \
                 f'`expert` must be a bool, non-empty str, or non-negative int, received {self.expert!r}'
+
+        if exists(self.default_shape):
+            assert not isinstance(self.default_shape, bool), '`default_shape` cannot be a bool'
+            self.default_shape = cast_tuple(self.default_shape)
 
         if exists(self.num_tokens):
             assert self.num_tokens > 0, '`num_tokens` must be positive'
@@ -1206,6 +1263,10 @@ class Modality:
                 self.pos_width = 0
             assert self.pos_width in (0, 1, self.num_learned_tokens), \
                 f'learned token block `pos_width` must be 0, 1, or num_learned_tokens ({self.num_learned_tokens}), received {self.pos_width}'
+
+    @property
+    def kind(self) -> Literal['discrete', 'continuous', 'learned']:
+        return 'learned' if self.is_learned else ('discrete' if self.is_discrete else 'continuous')
 
     @property
     def is_discrete(self) -> bool:
@@ -1347,11 +1408,17 @@ def legacy_continuous_to_modalities(
 
     channel_firsts = cast_tuple(channel_first_latent, n)
     to_shape_fns = cast_tuple(to_modality_shape_fn, n)
-    default_shapes = (
-        (modality_default_shape,) * n
-        if (not exists(modality_default_shape) or is_bearable(modality_default_shape, tuple[int, ...]))
-        else modality_default_shape
+    is_single_shape = (
+        (isinstance(modality_default_shape, int) and not isinstance(modality_default_shape, bool))
+        or (isinstance(modality_default_shape, tuple) and all(isinstance(x, int) and not isinstance(x, bool) for x in modality_default_shape))
     )
+
+    if not exists(modality_default_shape):
+        default_shapes = (None,) * n
+    elif is_single_shape:
+        default_shapes = (cast_tuple(modality_default_shape),) * n
+    else:
+        default_shapes = tuple(cast_tuple(s) if exists(s) else None for s in modality_default_shape)
     num_dims = cast_tuple(default(modality_num_dim, tuple(len(s) if exists(s) else None for s in default_shapes)), n)
     add_pos_embs = cast_tuple(add_pos_emb, n)
     encoders = cast_tuple(modality_encoder, 1 if exists(modality_encoder) else n)
@@ -1383,7 +1450,7 @@ def legacy_continuous_to_modalities(
     ]
 
 def parse_modalities_config(
-    modalities: dict[ModalityKey, dict | Modality] | list[dict | Modality] | tuple[dict | Modality, ...] | None
+    modalities: dict[ModalityKey, dict | Modality | FieldCodec] | list[dict | Modality | FieldCodec] | tuple[dict | Modality | FieldCodec, ...] | None
 ) -> tuple[list[tuple[ModalityKey, Modality]], list[tuple[ModalityKey, Modality]], list[tuple[ModalityKey, Modality]], list[ModalityKey]]:
     if not exists(modalities):
         return [], [], [], []
@@ -1402,8 +1469,10 @@ def parse_modalities_config(
 
         if isinstance(cfg, dict):
             cfg = Modality(**cfg)
+        elif isinstance(cfg, FieldCodec):
+            cfg = Modality(codec = cfg)
 
-        assert isinstance(cfg, Modality), f'modality {key!r} must be a Modality or dict, received {type(cfg).__name__}'
+        assert isinstance(cfg, Modality), f'modality {key!r} must be a Modality, FieldCodec, or dict, received {type(cfg).__name__}'
 
         ordered_keys.append(key)
         if cfg.is_learned:
@@ -1727,9 +1796,150 @@ def lower_discrete_item(
 
     return wrap((framed, w))
 
+_unbatch_loss_weight = unbind_batch_loss_weight
+
+def _infer_batched_modality_size(batched_modalities: BatchedModalitySample) -> int:
+    batch_size: int | None = None
+
+    for raw_item in batched_modalities:
+        inner = raw_item
+        while isinstance(inner, Chunk):
+            inner = inner.item
+
+        item_tensor = None
+        if is_tensor(inner):
+            item_tensor = inner
+        elif isinstance(inner, tuple) and len(inner) >= 2:
+            item_tensor = inner[0] if is_tensor(inner[0]) else (inner[1] if is_tensor(inner[1]) else None)
+
+        if not exists(item_tensor):
+            continue
+
+        assert item_tensor.ndim >= 1 and item_tensor.shape[0] > 0, (
+            f'batched tensor must have a non-zero leading batch dim, received shape {tuple(item_tensor.shape)}'
+        )
+        if not exists(batch_size):
+            batch_size = item_tensor.shape[0]
+        else:
+            assert item_tensor.shape[0] == batch_size, (
+                f'mismatched batch sizes across batched modalities: expected {batch_size}, received {item_tensor.shape[0]}'
+            )
+
+    assert exists(batch_size), (
+        'cannot infer batch size from a batched modality list with no tensors; '
+        'pass per-sample lists [[...]] or include at least one batched tensor'
+    )
+    return batch_size
+
+def _unbatch_modality_item(model, raw_item, batch_size: int) -> list:
+    if isinstance(raw_item, Chunk):
+        items = _unbatch_modality_item(model, raw_item.item, batch_size)
+        weights = _unbatch_loss_weight(raw_item.loss_weight, batch_size)
+        return [replace(raw_item, item = item, loss_weight = weight) for item, weight in zip(items, weights)]
+
+    # learned token keys without custom embeds broadcast across the batch
+
+    if isinstance(raw_item, str) or (isinstance(raw_item, tuple) and len(raw_item) == 1 and is_modality_key(raw_item[0])):
+        return [raw_item] * batch_size
+
+    # bare batched tensor or (tensor, loss_weight)
+
+    is_bare_weighted = isinstance(raw_item, tuple) and len(raw_item) == 2 and is_tensor(raw_item[0])
+    if is_tensor(raw_item) or is_bare_weighted:
+        item_tensor, item_weight = raw_item if is_bare_weighted else (raw_item, None)
+
+        if is_int_tensor(item_tensor):
+            assert item_tensor.ndim == 2, (
+                f'batched text tensor must be 2D (batch, seq), received shape {tuple(item_tensor.shape)}; '
+                'for an unbatched single sample wrap it in a list: [[...]]'
+            )
+        else:
+            assert item_tensor.ndim >= 2, f'batched modality tensor must have at least 2 dims, received shape {tuple(item_tensor.shape)}'
+
+        unbound = item_tensor.unbind(dim = 0)
+        if not is_bare_weighted:
+            return list(unbound)
+
+        return list(zip(unbound, _unbatch_loss_weight(item_weight, batch_size)))
+
+    # keyed (key, tensor[, loss_weight]) or ModalityItem
+
+    if isinstance(raw_item, tuple) and len(raw_item) in (2, 3) and is_modality_key(raw_item[0]):
+        key, item_tensor = raw_item[0], raw_item[1]
+        assert is_tensor(item_tensor), f'expected tensor for batched modality {key!r}, received {type(item_tensor).__name__}'
+
+        if key == TEXT_KEY:
+            assert is_int_tensor(item_tensor) and item_tensor.ndim == 2, (
+                f'batched text tensor must be 2D (batch, seq) int32/int64, '
+                f'received {item_tensor.dtype} {tuple(item_tensor.shape)}'
+            )
+            unbound = item_tensor.unbind(dim = 0)
+            lw = raw_item.loss_weight if isinstance(raw_item, ModalityItem) else (raw_item[2] if len(raw_item) == 3 else None)
+            if exists(lw):
+                return list(zip(unbound, _unbatch_loss_weight(lw, batch_size)))
+            return list(unbound)
+
+        if key in model._learned_token_info:
+            learned_info = model.get_learned_token_info(key)
+            valid_ndims = (2, 3) if learned_info.num_tokens == 1 else (3,)
+            assert item_tensor.ndim in valid_ndims, (
+                f'batched custom embed for learned token block {key!r} must have shape '
+                f'(batch, {learned_info.num_tokens}, {model.dim}), received {tuple(item_tensor.shape)}'
+            )
+        else:
+            assert item_tensor.ndim >= 1, f'batched tensor for modality {key!r} must include a batch dim, received shape {tuple(item_tensor.shape)}'
+
+        unbound = item_tensor.unbind(dim = 0)
+
+        if isinstance(raw_item, ModalityItem):
+            weights = _unbatch_loss_weight(raw_item.loss_weight, batch_size)
+            return [ModalityItem(key, sample_tensor, weight) for sample_tensor, weight in zip(unbound, weights)]
+
+        if len(raw_item) == 3:
+            weights = _unbatch_loss_weight(raw_item[2], batch_size)
+            return [(key, sample_tensor, weight) for sample_tensor, weight in zip(unbound, weights)]
+
+        return [(key, sample_tensor) for sample_tensor in unbound]
+
+    raise AssertionError(f'unsupported item in batched modality list: {type(raw_item).__name__}')
+
+def _normalize_batched_modalities(model, modalities: list, *, check_sampled_framing: bool = False) -> list[list]:
+    # accept either per-sample `list[ModalitySample | list[...]]` or a flat list of batched modalities `[text_(b, n), ('video', video_(b, ...)), ...]`
+
+    if len(modalities) == 0:
+        return modalities
+
+    is_per_sample = [isinstance(item, (list, ModalitySample)) for item in modalities]
+    assert all(is_per_sample) or not any(is_per_sample), (
+        'modalities list must either be per-sample `list[ModalitySample | list[...]]` or a flat list of batched modalities '
+        '`[tensor, (key, tensor), ...]`, not a mix of both'
+    )
+
+    if is_per_sample[0]:
+        out = []
+        for idx, sample in enumerate(modalities):
+            if isinstance(sample, ModalitySample):
+                assert not sample.has_raw, (
+                    f'batch sample {idx} contains unencoded raw payload(s); call `sample.encode(schema)` before `model.forward`'
+                )
+                if check_sampled_framing and sample._is_sampled_output and sample._has_framing_tokens(model.num_text_tokens):
+                    raise AssertionError(
+                        f'batch sample {idx} is an unstripped ModalitySample returned from sampling '
+                        f'(contains model framing/special token IDs >= {model.num_text_tokens}); '
+                        f'call `sample.as_input()` or `sample.strip_special_tokens()` before passing back into `forward`'
+                    )
+                out.append(list(sample))
+            else:
+                out.append(sample)
+        return out
+
+    batch_size = _infer_batched_modality_size(modalities)
+    per_item = [_unbatch_modality_item(model, item, batch_size) for item in modalities]
+    return [list(sample_items) for sample_items in zip(*per_item)]
+
 def lower_modalities(
     model,
-    modalities: list[ModalitySample],
+    modalities: list[ModalitySampleInput],
     *,
     run_encoders: bool = True,
     frame: bool = True,
@@ -1753,14 +1963,20 @@ def lower_modalities(
             kind, tensor_val, target, loss_weight = model.parse_item(item)
 
             if kind == 'text':
-                new_item, origin = item, ('text', 'text', 0, 0)
+                new_item = (tensor_val, loss_weight) if exists(loss_weight) else tensor_val
+                origin = ('text', 'text', 0, 0)
             elif kind == 'continuous':
                 new_item = (target, tensor_val, loss_weight) if exists(loss_weight) else (target, tensor_val)
                 origin = ('continuous', model.continuous_id_to_key[target], 0, 0)
-            else:
+            elif kind == 'discrete':
                 dmod = model.get_discrete_modality_info(target)
                 new_item, pref_len, suff_len = lower_discrete_item(model, tensor_val, dmod, loss_weight, frame = frame, return_frame_lens = True)
                 origin = ('discrete', dmod.key, pref_len, suff_len)
+            else:
+                raise AssertionError(
+                    f'unexpected modality kind {kind!r} (key={target!r}) reached `lower_modalities`; '
+                    f'learned token blocks must be routed through chunk attention'
+                )
 
             new_sample.append(new_item)
             if return_origins:
@@ -3726,8 +3942,9 @@ class Transfusion(Module):
     def __init__(
         self,
         *,
-        num_text_tokens,
+        num_text_tokens: int | None = None,
         transformer: dict | Transformer,
+        text_codec: FieldCodec | None = None,
         model_output_clean = False, # https://arxiv.org/abs/2511.13720
         dim_latent: int | tuple[int, ...] | None = None,
         channel_first_latent: bool | tuple[bool, ...] = False,
@@ -3735,12 +3952,12 @@ class Transfusion(Module):
         modality_encoder: Module | tuple[Module, ...] | None = None,
         modality_decoder: Module | tuple[Module, ...] | None = None,
         pre_post_transformer_enc_dec: tuple[Module, Module] | tuple[tuple[Module, Module], ...] | None = None,
-        modality_default_shape: tuple[int, ...] | tuple[tuple[int, ...], ...] | None = None,
+        modality_default_shape: int | tuple[int, ...] | tuple[int | tuple[int, ...] | None, ...] | None = None,
         fallback_to_default_shape_if_invalid = False,
         modality_num_dim: int | tuple[int, ...] | None = None,
         to_modality_shape_fn: Callable | tuple[Callable, ...] = default_to_modality_shape_fn,
         modality_time_dist: TimeDistSpec = None,
-        modalities: dict[ModalityKey, dict | Modality] | list[dict | Modality] | tuple[dict | Modality, ...] | None = None,
+        modalities: dict[ModalityKey, dict | Modality | FieldCodec] | list[dict | Modality | FieldCodec] | tuple[dict | Modality | FieldCodec, ...] | None = None,
         modality_experts: bool | Sequence[ModalityKey] | dict[ModalityKey, bool | ModalityKey] | None = None,
         attn_rules: dict[tuple[ModalityKey, ModalityKey], AttnRuleValue] | Tensor | list | tuple | None = None,
         ignore_index = -1,
@@ -3760,6 +3977,7 @@ class Transfusion(Module):
         block_causal: bool = True, # dual-stream [clean context C || noisy modality targets Z] flow matching
         block_causal_context_noise: float = 0., # uniform context-stream noise range delta in [0, 1): samples t_c ~ U(1 - delta, 1) on past context blocks during training
         block_causal_context_clean_prob: float = 0.5, # fraction of past context blocks kept exact clean (t_c = 1.) when `block_causal_context_noise > 0`
+        block_causal_keep_last_clean: bool = True, # keep trailing clean modality in C (for <eom> -> <eos> & last-modality clean/noisy alignment); set False to omit it and save compute
         xm_candidates: int = 1, # explorative modeling (Gladstone et al. https://arxiv.org/abs/2607.27372) - best of K noise candidates per block in block-causal transfusion
         xm_antithetic_noise: bool = True, # antithetic noise pairing (+z, -z) (Jia et al. https://arxiv.org/abs/2506.06185) across XM candidates to remove Gaussian norm bias
         flash: bool | None = None # shorthand to auto-select the best flash attention backend (triton / mps / flex) or disable with flash = False
@@ -3773,6 +3991,7 @@ class Transfusion(Module):
         self.block_causal = block_causal
         self.block_causal_context_noise = block_causal_context_noise
         self.block_causal_context_clean_prob = block_causal_context_clean_prob
+        self.block_causal_keep_last_clean = block_causal_keep_last_clean
         self.xm_candidates = xm_candidates
         self.xm_antithetic_noise = xm_antithetic_noise
 
@@ -3894,9 +4113,23 @@ class Transfusion(Module):
         self.modality_encoder_decoder_requires_batch_dim = modality_encoder_decoder_requires_batch_dim
         self.maybe_add_temp_batch_dim = add_temp_batch_dim if modality_encoder_decoder_requires_batch_dim else identity
 
-        # store number of text tokens
+        # store number of text tokens & attached codecs
+
+        if exists(text_codec):
+            assert not exists(text_codec.kind) or text_codec.kind == 'text', \
+                f'`text_codec` must have kind="text" (or None), received {text_codec.kind!r}'
+            num_text_tokens = default(num_text_tokens, text_codec.num_tokens)
+            assert not exists(text_codec.num_tokens) or num_text_tokens == text_codec.num_tokens, \
+                f'`num_text_tokens` ({num_text_tokens}) conflicts with `text_codec.num_tokens` ({text_codec.num_tokens})'
+
+        assert exists(num_text_tokens), 'pass `num_text_tokens` (or a `text_codec` with `num_tokens`)'
 
         self.num_text_tokens = num_text_tokens
+        self._codecs: dict[ModalityKey, FieldCodec] = {
+            **({TEXT_KEY: text_codec} if exists(text_codec) else {}),
+            **{key: cfg.codec for key, cfg in all_entries if exists(cfg.codec)}
+        }
+        self._cached_default_schema: SampleSchema | None = None
 
         # entire "sentence" start and end id, plus null text id for classifier free guidance
 
@@ -4475,6 +4708,17 @@ class Transfusion(Module):
 
         return params
 
+    def _default_schema(self) -> SampleSchema | None:
+        if not self._codecs:
+            return None
+        if not exists(self._cached_default_schema):
+            self._cached_default_schema = SampleSchema.from_model(self)
+        return self._cached_default_schema
+
+    def sample_schema(self, codecs: dict[ModalityKey, FieldCodec] | None = None, *, strict: bool = True) -> SampleSchema:
+        """ Build a `SampleSchema` derived from this model's registered modalities, optionally merging custom codecs. """
+        return SampleSchema.from_model(self, codecs = codecs, strict = strict)
+
     def create_dataloader(
         self,
         *args,
@@ -4597,7 +4841,8 @@ class Transfusion(Module):
             outer = p.outer
             if p.is_learned:
                 mod_id = self.attn_mod_key_to_id[p.token_key]
-                not_attended = normalize_item_spec(outer.loss_weight)[1] if exists(outer) else False
+                eff_lw = resolve_learned_loss_weight(outer, p.inner, p.token_key)
+                not_attended = normalize_item_spec(eff_lw)[1] if exists(eff_lw) else False
                 attended = (not not_attended) and (
                     learned_reach.get(ind, False)
                     or is_learned_attended_by_rules(p.spec, mod_id, self.attn_mod_kinds, eff_rules, key_to_id = self.attn_mod_key_to_id)
@@ -4641,6 +4886,7 @@ class Transfusion(Module):
             ext_key = self.continuous_id_to_key[modality_id]
             mod = self.get_modality_info_by_slot(modality_id)
             modality = self._encode_prompt_item('continuous', raw_tensor, modality_id)
+            validate_modality(modality, modality_id, self)
             modality_item = (ext_key, modality, loss_weight) if exists(loss_weight) else (ext_key, modality)
             meta_shape = tuple(modality.shape[1:]) if mod.channel_first_latent else tuple(modality.shape[:-1])
             meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(self, device, join([*map(str, meta_shape)], ','), modality_id)
@@ -4681,6 +4927,11 @@ class Transfusion(Module):
     def _normalize_raw_prompt_parts(self, prompt: SamplePrompt) -> list[Any]:
         if not exists(prompt):
             return []
+        if isinstance(prompt, ModalitySample):
+            assert not prompt.has_raw, (
+                'prompt ModalitySample contains unencoded raw payload(s); call `prompt.encode(schema)` before prompting the model'
+            )
+            return list(prompt)
         if isinstance(prompt, list):
             return [part for part in prompt if exists(part)]
         return [prompt]
@@ -4840,7 +5091,8 @@ class Transfusion(Module):
             if p.is_learned:
                 info = self.get_learned_token_info(p.token_key)
                 mod_id = self.attn_mod_key_to_id[p.token_key]
-                not_attended = normalize_item_spec(p.outer.loss_weight)[1] if exists(p.outer) else False
+                eff_lw = resolve_learned_loss_weight(p.outer, p.inner, p.token_key)
+                not_attended = normalize_item_spec(eff_lw)[1] if exists(eff_lw) else False
                 rule_attended = skip_non_attended_learned and is_learned_attended_by_rules(
                     p.spec, mod_id, self.attn_mod_kinds, eff_rules, key_to_id = self.attn_mod_key_to_id
                 )
@@ -5338,7 +5590,7 @@ class Transfusion(Module):
 
     def forward_learned_tokens(
         self,
-        modalities: list[ModalitySample] | ModalitySample,
+        modalities: list[ModalitySampleInput] | ModalitySampleInput | ModalityBatch,
         *,
         prefilled: PrefilledContext | list[PrefilledContext] | None = None,
         times: Float['b m'] | Float['b'] | None = None,
@@ -5358,14 +5610,21 @@ class Transfusion(Module):
         assert 0. <= context_time <= 1., '`context_time` must be in [0., 1.]'
         device = self.device
 
-        if not isinstance(modalities, list):
+        if isinstance(modalities, ModalityBatch):
+            batch_samples = [list(s) for s in modalities.unbind()]
+        elif isinstance(modalities, ModalitySample):
+            assert not modalities.has_raw, (
+                'ModalitySample contains unencoded raw payload(s); call `sample.encode(schema)` first'
+            )
+            batch_samples = [list(modalities)]
+        elif not isinstance(modalities, list):
             batch_samples = [[modalities]]
         elif len(modalities) == 0:
             return {k: [] for k in self.learned_token_keys}
-        elif not isinstance(modalities[0], list):
+        elif not isinstance(modalities[0], (list, ModalitySample)):
             batch_samples = [modalities]
         else:
-            batch_samples = modalities
+            batch_samples = [list(s) if isinstance(s, ModalitySample) else s for s in modalities]
 
         batch = len(batch_samples)
 
@@ -5559,9 +5818,42 @@ class Transfusion(Module):
 
         return to_named_modality_items(samples)
 
-    def _finalize_samples(self, samples, *, return_unprocessed_modalities: bool):
+    def _wrap_sampled(
+        self,
+        items: list | ModalitySample,
+        *,
+        num_prompt_parts: int | None = None,
+        prompt_last_text_len: int = 0
+    ) -> ModalitySample:
+        return ModalitySample(
+            items,
+            num_text_tokens = self.num_text_tokens,
+            eos_id = self.eos_id,
+            num_prompt_parts = num_prompt_parts,
+            prompt_last_text_len = prompt_last_text_len,
+            is_sampled_output = True,
+            schema = self._default_schema()
+        )
+
+    def _finalize_samples(
+        self,
+        samples,
+        *,
+        return_unprocessed_modalities: bool,
+        batched: bool | None = None,
+        sample_metas: list[tuple[int | None, int]] | tuple[int | None, int] | None = None
+    ):
+        is_batch = batched if exists(batched) else (isinstance(samples, list) and len(samples) > 0 and isinstance(samples[0], (list, ModalitySample)))
         samples = self.denormalize_modalities(samples)
-        return to_named_modality_items(samples) if return_unprocessed_modalities else self.decode_modalities(samples)
+        named = to_named_modality_items(samples) if return_unprocessed_modalities else self.decode_modalities(samples)
+        if is_batch:
+            metas = sample_metas if exists(sample_metas) else [(None, 0)] * len(named)
+            return [
+                self._wrap_sampled(sample, num_prompt_parts = n_p, prompt_last_text_len = p_len)
+                for sample, (n_p, p_len) in zip(named, metas)
+            ]
+        n_p, p_len = sample_metas if exists(sample_metas) else (None, 0)
+        return self._wrap_sampled(named, num_prompt_parts = n_p, prompt_last_text_len = p_len)
 
     def _sample_init_noise(self, mod: ModalityInfo, modality_shape: tuple[int, ...], init_modality_noise: Tensor | None, target_dtype: torch.dtype) -> Tensor:
         modality_length = math.prod(modality_shape)
@@ -5599,7 +5891,11 @@ class Transfusion(Module):
         return_prefilled: bool = False
     ) -> ModalitySample | Tensor | tuple[ModalitySample, PrefilledContext]:
 
-        validate_sampling_args(commit_context_time, max_modalities, max_text_tokens)
+        validate_sampling_args(
+            commit_context_time, max_modalities, max_text_tokens,
+            return_without_prompt = return_without_prompt,
+            return_only_generated = return_only_generated
+        )
         device = self.device
 
         if self.num_text_tokens == 0 and self.num_discrete_modalities == 0:
@@ -5815,7 +6111,13 @@ class Transfusion(Module):
             return_only_generated = return_only_generated
         )
 
-        return self._finalize_samples(modality_sample, return_unprocessed_modalities = return_unprocessed_modalities)
+        meta = (None, 0) if (return_without_prompt or return_only_generated) else (num_prompt_parts, prompt_last_text_len)
+        return self._finalize_samples(
+            modality_sample,
+            return_unprocessed_modalities = return_unprocessed_modalities,
+            batched = False,
+            sample_metas = meta
+        )
 
     # `sample_one` is kept around as `sample` for backwards compatibility
 
@@ -5986,7 +6288,11 @@ class Transfusion(Module):
         rollouts.
         """
 
-        validate_sampling_args(commit_context_time, max_modalities, max_text_tokens)
+        validate_sampling_args(
+            commit_context_time, max_modalities, max_text_tokens,
+            return_without_prompt = return_without_prompt,
+            return_only_generated = return_only_generated
+        )
         device = self.device
 
         # `None` and raw prompts (tensors / tuples) become a batch of one
@@ -6018,7 +6324,10 @@ class Transfusion(Module):
                 return_unprocessed_modalities = return_unprocessed_modalities,
                 velocity_guide_fn = velocity_guide_fn
             )
-            return [[ModalityItem(mod_key, item)] for item in generated.unbind(0)]
+            return [
+                self._wrap_sampled([ModalityItem(mod_key, item)])
+                for item in generated.unbind(0)
+            ]
 
         guide_fn, guide_needs_prefilled = prepare_velocity_guide_fn(velocity_guide_fn)
         uncond_prompts_list = normalize_batch_arg(uncond_prompts, len(prompts), 'uncond_prompts')
@@ -6621,7 +6930,16 @@ class Transfusion(Module):
             for state in states
         ]
 
-        finalized = self._finalize_samples(samples, return_unprocessed_modalities = return_unprocessed_modalities)
+        sample_metas = [
+            (None, 0) if (return_without_prompt or return_only_generated) else (state.num_prompt_parts, state.prompt_last_text_len)
+            for state in states
+        ]
+        finalized = self._finalize_samples(
+            samples,
+            return_unprocessed_modalities = return_unprocessed_modalities,
+            batched = True,
+            sample_metas = sample_metas
+        )
 
         if not return_prefilled:
             return finalized
@@ -6660,7 +6978,7 @@ class Transfusion(Module):
         prefilled: PrefilledContext | None = None,
         max_modalities: int | None = 1,
         max_text_tokens: int | None = None,
-        return_only_generated: bool = True,
+        return_only_generated: bool | None = None,
         return_prefilled: bool = True,
         show_pbar: bool = False,
         **kwargs
@@ -6668,13 +6986,14 @@ class Transfusion(Module):
         """ generate one modality at a time (or up to `max_text_tokens` text tokens, e.g. 1) and return `(generated, prefilled)` for closed-loop rollouts """
 
         kwargs.setdefault('cache_kv', True)
+        eff_return_only_generated = default(return_only_generated, not kwargs.get('return_without_prompt', False))
 
         return self.sample_one(
             prompt = prompt,
             prefilled = prefilled,
             max_modalities = max_modalities,
             max_text_tokens = max_text_tokens,
-            return_only_generated = return_only_generated,
+            return_only_generated = eff_return_only_generated,
             return_prefilled = return_prefilled,
             show_pbar = show_pbar,
             **kwargs
@@ -6687,19 +7006,21 @@ class Transfusion(Module):
         prefilled: PrefilledContext | list[PrefilledContext | None] | None = None,
         max_modalities: int | None = 1,
         max_text_tokens: int | None = None,
-        return_only_generated: bool = True,
+        return_only_generated: bool | None = None,
         return_prefilled: bool = True,
         show_pbar: bool = False,
         **kwargs
     ) -> tuple[list[ModalitySample], list[PrefilledContext]] | list[ModalitySample]:
         """ batched counterpart to `sample_next` - advance a batch of rollouts by one modality (or `max_text_tokens` text tokens) """
 
+        eff_return_only_generated = default(return_only_generated, not kwargs.get('return_without_prompt', False))
+
         return self.sample_many(
             prompts = prompts,
             prefilled = prefilled,
             max_modalities = max_modalities,
             max_text_tokens = max_text_tokens,
-            return_only_generated = return_only_generated,
+            return_only_generated = eff_return_only_generated,
             return_prefilled = return_prefilled,
             show_pbar = show_pbar,
             **kwargs
@@ -6728,6 +7049,9 @@ class Transfusion(Module):
         return_breakdown: bool = False,
         return_intermediates: bool = False,
         inter_spans: list[list[tuple[ModalityKey, int, int]]] | None = None,
+        pad_text_intermediates: bool = False,
+        separate_intermediates: bool = False,
+        is_single_tensor: bool = False,
         stop_at_layer: int | None = None,
         _only_last_logit: bool = False
     ):
@@ -6765,8 +7089,13 @@ class Transfusion(Module):
         embed, hiddens, raw_kv, intermediates = unpack_transformer_out(transformer_out, need_hiddens, return_kv_cache, return_intermediates)
         kv_cache = (raw_kv, tokens_seen + seq_len) if return_kv_cache else None
 
-        if return_intermediates and exists(inter_spans):
-            intermediates.modalities = intermediates.group_by_spans(inter_spans)
+        if return_intermediates:
+            intermediates = intermediates.segment(
+                inter_spans,
+                pad_text = pad_text_intermediates,
+                separate = separate_intermediates,
+                is_single_tensor = is_single_tensor
+            )
 
         if exists(stop_at_layer):
             return pack_optional(
@@ -6816,6 +7145,8 @@ class Transfusion(Module):
         return_times = False,
         return_intermediates = False,
         split_intermediates = True,
+        pad_text_intermediates = False,
+        separate_intermediates = False,
         stop_at_layer: int | None = None,
         _only_last_logit: bool = False,
         return_breakdown = False,
@@ -6825,6 +7156,9 @@ class Transfusion(Module):
         Float['b _ d'] |
         tuple[Any, ...]
     ):
+        if text.device.type == 'cpu':
+            upper = self.num_text_tokens if return_loss else self.text_embed.num_embeddings
+            validate_token_range(text, upper, ignore_index = self.ignore_index)
         text = text.to(self.device)
         labels = None
         if return_loss:
@@ -6839,6 +7173,9 @@ class Transfusion(Module):
             return_hiddens = return_hiddens, return_kv_cache = return_kv_cache,
             return_times = return_times, return_breakdown = return_breakdown,
             return_intermediates = return_intermediates, inter_spans = inter_spans,
+            pad_text_intermediates = pad_text_intermediates,
+            separate_intermediates = separate_intermediates,
+            is_single_tensor = True,
             stop_at_layer = stop_at_layer, _only_last_logit = _only_last_logit
         )
 
@@ -6890,6 +7227,8 @@ class Transfusion(Module):
         return_times = False,
         return_intermediates = False,
         split_intermediates = True,
+        pad_text_intermediates = False,
+        separate_intermediates = False,
         stop_at_layer: int | None = None,
         dual_timestep_ctx: DualTimestepContext | None = None,
         _cached_axial_pos_emb: Tensor | None = None,
@@ -7050,9 +7389,16 @@ class Transfusion(Module):
 
         embed, hiddens, _, intermediates = unpack_transformer_out(transformer_out, need_hiddens, False, return_intermediates)
 
-        if return_intermediates and split_intermediates:
-            ext_key = self.continuous_id_to_key[modality_id]
-            intermediates.modalities = intermediates.group_by_spans([[(ext_key, 0, noised_tokens.shape[1])] for _ in range(batch)])
+        if return_intermediates:
+            modality_spans = (
+                [[(self.continuous_id_to_key[modality_id], 0, noised_tokens.shape[1])] for _ in range(batch)]
+                if split_intermediates else None
+            )
+            intermediates = intermediates.segment(
+                modality_spans,
+                separate = separate_intermediates,
+                is_single_tensor = True
+            )
 
         if exists(stop_at_layer):
             return pack_optional(
@@ -7272,6 +7618,8 @@ class Transfusion(Module):
         return_breakdown = False,
         return_intermediates = False,
         split_intermediates = True,
+        pad_text_intermediates = False,
+        separate_intermediates = False,
         stop_at_layer: int | None = None,
         dual_timestep_ctx: DualTimestepContext | None = None
     ) -> (
@@ -7333,6 +7681,9 @@ class Transfusion(Module):
             return_hiddens = return_hiddens, return_kv_cache = return_kv_cache,
             return_times = return_times, return_breakdown = return_breakdown,
             return_intermediates = return_intermediates, inter_spans = inter_spans,
+            pad_text_intermediates = pad_text_intermediates,
+            separate_intermediates = separate_intermediates,
+            is_single_tensor = True,
             stop_at_layer = stop_at_layer
         )
 
@@ -7341,78 +7692,96 @@ class Transfusion(Module):
         batch: int,
         clean_seq_len: int,
         user_spans,
-        mod_pos_per_b,
+        modality_positions_per_sample,
         item_origins,
         chunk_plan: ChunkBatchPlan | None,
         token_locs_all,
-        z_blocks
-    ) -> tuple[list[list[tuple[ModalityKey, int, int]]], list[list[tuple[ModalityKey, int, int]]] | None]:
-        clean_spans_all: list[list[tuple[ModalityKey, int, int]]] = []
-        noisy_spans_all: list[list[tuple[ModalityKey, int, int]]] | None = [] if exists(z_blocks) else None
+        noisy_blocks_per_sample
+    ) -> tuple[list[list[tuple[ModalityKey, int, int]]], list[list[NoisySpan]] | None]:
+        clean_spans_per_sample: list[list[tuple[ModalityKey, int, int]]] = []
+        noisy_spans_per_sample: list[list[NoisySpan]] | None = [] if exists(noisy_blocks_per_sample) else None
 
-        for b in range(batch):
-            clean_off_to_key: dict[int, ModalityKey] = {}
-            c_cids = chunk_plan.c_user_chunk_ids[b] if exists(chunk_plan) else None
-            c_metas = chunk_plan.chunk_metas[b] if exists(chunk_plan) else None
-            origins_b = item_origins[b] if exists(item_origins) else None
-            mpos_b = mod_pos_per_b[b] if exists(mod_pos_per_b) else ()
-            mod_cursor = 0
-            ordered_entries: list[tuple[int, ModalityKey, int, int]] = []
+        for batch_index in range(batch):
+            chunk_ids = chunk_plan.c_user_chunk_ids[batch_index] if exists(chunk_plan) else None
+            chunk_metas = chunk_plan.chunk_metas[batch_index] if exists(chunk_plan) else None
+            sample_origins = item_origins[batch_index] if exists(item_origins) else None
+            sample_modality_positions = modality_positions_per_sample[batch_index] if exists(modality_positions_per_sample) else ()
+            modality_cursor = 0
+            ordered_entries: list[tuple[int, ModalityKey, int, int, int | None]] = []
 
-            for idx, (span_kind, _, item_start, scatter_off, item_end, payload_len) in enumerate(user_spans[b]):
-                if exists(c_cids):
-                    meta = c_metas[c_cids[idx]]
+            for item_index, (span_kind, _, item_start, scatter_offset, item_end, payload_len) in enumerate(user_spans[batch_index]):
+                if exists(chunk_ids):
+                    meta = chunk_metas[chunk_ids[item_index]]
                     if meta.kind in ('sos', 'eos', 'forced', 'learned'):
                         continue
-                    if span_kind == 'text' and (meta.kind == 'continuous' or (meta.kind == 'discrete' and exists(origins_b) and origins_b[idx][0] == 'text')):
+                    if span_kind == 'text' and (meta.kind == 'continuous' or (meta.kind == 'discrete' and exists(sample_origins) and sample_origins[item_index][0] == 'text')):
                         continue
 
-                order_key = c_cids[idx] if exists(c_cids) else idx
+                order_key = chunk_ids[item_index] if exists(chunk_ids) else item_index
+                clean_offset = None
 
                 if span_kind == 'modality':
-                    ext_key = origins_b[idx][1] if exists(origins_b) else self.continuous_id_to_key[mpos_b[mod_cursor][0]]
-                    mod_cursor += 1
-                    s, e = min(scatter_off, clean_seq_len), min(scatter_off + payload_len, clean_seq_len)
-                    clean_off_to_key[scatter_off] = ext_key
-                elif exists(origins_b):
-                    _, ext_key, pref_len, suff_len = origins_b[idx]
-                    s = min(item_start + pref_len, clean_seq_len)
-                    e = min(max(s, item_end - suff_len), clean_seq_len)
+                    external_key = sample_origins[item_index][1] if exists(sample_origins) else self.continuous_id_to_key[sample_modality_positions[modality_cursor][0]]
+                    modality_cursor += 1
+                    clean_offset = scatter_offset
+                    if payload_len == 0:
+                        span_start = span_end = None
+                    else:
+                        span_start = min(scatter_offset, clean_seq_len)
+                        span_end = min(scatter_offset + payload_len, clean_seq_len)
+                elif exists(sample_origins):
+                    _, external_key, prefix_len, suffix_len = sample_origins[item_index]
+                    span_start = min(item_start + prefix_len, clean_seq_len)
+                    span_end = min(max(span_start, item_end - suffix_len), clean_seq_len)
                 else:
-                    ext_key = 'text'
-                    s, e = min(item_start, clean_seq_len), min(item_end, clean_seq_len)
+                    external_key = 'text'
+                    span_start = min(item_start, clean_seq_len)
+                    span_end = min(item_end, clean_seq_len)
 
-                ordered_entries.append((order_key, ext_key, s, e))
+                ordered_entries.append((order_key, external_key, span_start, span_end, clean_offset))
 
             if exists(token_locs_all):
-                for cid, s, e, token_key in token_locs_all[b]:
-                    ordered_entries.append((cid, token_key, s, e))
+                for chunk_id, span_start, span_end, token_key in token_locs_all[batch_index]:
+                    ordered_entries.append((chunk_id, token_key, span_start, span_end, None))
                 ordered_entries.sort(key = lambda entry: entry[0])
 
-            clean_spans_all.append([(key, s, e) for _, key, s, e in ordered_entries])
+            clean_spans_per_sample.append([(key, span_start, span_end) for _, key, span_start, span_end, _ in ordered_entries])
 
-            if exists(noisy_spans_all):
-                n_spans_b: list[tuple[ModalityKey, int, int]] = []
-                for clean_off, z_off, z_len, _ in z_blocks[b]:
-                    ext_key = clean_off_to_key.get(clean_off)
-                    if exists(ext_key):
-                        zs = clean_seq_len + z_off
-                        n_spans_b.append((ext_key, zs, zs + z_len))
-                noisy_spans_all.append(n_spans_b)
+            if exists(noisy_spans_per_sample):
+                noisy_by_clean_offset: dict[int, list[tuple[int, int]]] = {}
+                for clean_offset, noisy_offset, noisy_length, _ in noisy_blocks_per_sample[batch_index]:
+                    noisy_start = clean_seq_len + noisy_offset
+                    noisy_by_clean_offset.setdefault(clean_offset, []).append((noisy_start, noisy_start + noisy_length))
 
-        return clean_spans_all, noisy_spans_all
+                sample_noisy: list[NoisySpan] = []
+                for _, _, _, _, clean_offset in ordered_entries:
+                    matches = noisy_by_clean_offset.get(clean_offset) if exists(clean_offset) else None
+                    if not matches:
+                        sample_noisy.append(None)
+                    elif len(matches) == 1:
+                        sample_noisy.append(matches[0])
+                    else:
+                        sample_noisy.append(matches)
+                noisy_spans_per_sample.append(sample_noisy)
+
+        return clean_spans_per_sample, noisy_spans_per_sample
 
     def _segment_intermediates(
         self,
         intermediates: LayerIntermediates,
         batch: int,
         clean_seq_len: int,
+        noisy_len: int,
         *,
         raw_cache,
         is_mod_decode,
         has_any_c: bool,
         use_compiled: bool,
+        use_block_causal: bool,
         has_noisy_stream: bool,
+        split_intermediates: bool,
+        pad_text_intermediates: bool,
+        separate_intermediates: bool,
         strip_sos_eos: bool,
         plan,
         naive_item_spans,
@@ -7423,42 +7792,70 @@ class Transfusion(Module):
         token_locs_all
     ):
         if exists(raw_cache):
-            d_len = intermediates.hiddens[0].shape[1]
-            if is_mod_decode:
-                raw_mp = (plan.modality_positions if (has_any_c and use_compiled) else naive_mod_pos) or [() for _ in range(batch)]
-                decode_spans = [[(self.continuous_id_to_key[mp[-1][0] if mp else 0], 0, d_len)] for mp in raw_mp]
+            decode_spans = None
+            if split_intermediates:
+                decode_seq_len = intermediates.shape[1] if exists(intermediates.shape) else 0
+                if is_mod_decode:
+                    raw_modality_positions = (plan.modality_positions if (has_any_c and use_compiled) else naive_mod_pos) or [() for _ in range(batch)]
+                    decode_spans = [
+                        [(self.continuous_id_to_key[positions[-1][0] if positions else 0], 0, decode_seq_len)]
+                        for positions in raw_modality_positions
+                    ]
+                else:
+                    decode_spans = [[('text', 0, decode_seq_len)] for _ in range(batch)]
+
+            return intermediates.segment(
+                decode_spans,
+                pad_text = pad_text_intermediates,
+                separate = separate_intermediates
+            )
+
+        clean_spans = noisy_spans = None
+        if split_intermediates:
+            if not has_any_c:
+                user_spans = [[] for _ in range(batch)]
+                modality_positions = [[] for _ in range(batch)]
+                noisy_modality_blocks = None
+            elif use_compiled:
+                user_spans = plan.sample_item_spans
+                modality_positions = plan.modality_positions
+                noisy_modality_blocks = plan.bc_noisy_blocks if has_noisy_stream else None
             else:
-                decode_spans = [[('text', 0, d_len)] for _ in range(batch)]
-            intermediates.modalities = intermediates.group_by_spans(decode_spans)
-            return
+                user_spans = [spans[1:-1] for spans in naive_item_spans] if strip_sos_eos else naive_item_spans
+                modality_positions = naive_mod_pos
+                noisy_modality_blocks = noisy_blocks if has_noisy_stream else None
 
-        if not has_any_c:
-            user_spans, mod_pos, z_blocks = [[] for _ in range(batch)], [[] for _ in range(batch)], None
-        elif use_compiled:
-            user_spans, mod_pos, z_blocks = plan.sample_item_spans, plan.modality_positions, (plan.bc_noisy_blocks if has_noisy_stream else None)
-        else:
-            user_spans = [s[1:-1] for s in naive_item_spans] if strip_sos_eos else naive_item_spans
-            mod_pos, z_blocks = naive_mod_pos, (noisy_blocks if has_noisy_stream else None)
+            clean_spans, noisy_spans = self._build_batch_modality_spans(
+                batch, clean_seq_len, user_spans, modality_positions, item_origins, chunk_plan, token_locs_all, noisy_modality_blocks
+            )
 
-        clean_spans, noisy_spans = self._build_batch_modality_spans(
-            batch, clean_seq_len, user_spans, mod_pos, item_origins, chunk_plan, token_locs_all, z_blocks
+        return intermediates.segment(
+            clean_spans,
+            noisy_spans,
+            clean_seq_len = clean_seq_len,
+            noisy_len = noisy_len if has_noisy_stream else 0,
+            block_causal = use_block_causal,
+            pad_text = pad_text_intermediates,
+            separate = separate_intermediates
         )
-        intermediates.modalities = intermediates.group_by_spans(clean_spans)
-        if exists(noisy_spans):
-            intermediates.noisy_modalities = intermediates.group_by_spans(noisy_spans)
 
     def _append_noisy_rotary(self, base_rotary: Tensor, noisy_blocks, noisy_len: int) -> Tensor:
         noisy_rot = torch.zeros((base_rotary.shape[0], noisy_len), device = base_rotary.device, dtype = torch.long)
+        clean_len = base_rotary.shape[1]
         for b, blocks in enumerate(noisy_blocks):
             for clean_off, z_off, ln, _ in blocks:
-                noisy_rot[b, z_off : z_off + ln] = base_rotary[b, clean_off]
+                rot = base_rotary[b, clean_off] if clean_off < clean_len else (base_rotary[b, clean_off - 1] + 1 if clean_off > 0 else 0)
+                noisy_rot[b, z_off : z_off + ln] = rot
         return cat((base_rotary, noisy_rot), dim = 1)
 
     @typecheck
     def forward(
         self,
         modalities: (
-            list[ModalitySample] |
+            list[ModalitySampleInput] |
+            BatchedModalitySample |
+            ModalityBatch |
+            ModalitySample |
             Int['b ...'] |
             Float['b ...']
         ),
@@ -7479,8 +7876,11 @@ class Transfusion(Module):
         return_times = False,
         return_intermediates = False,
         split_intermediates = True,
+        pad_text_intermediates = False,
+        separate_intermediates = False,
         prob_uncond: float | None = None,
         block_causal: bool | None = None,
+        block_causal_keep_last_clean: bool | None = None,
         xm_candidates: int | None = None,
         stop_at_layer: int | None = None,
         already_lowered: bool = False,
@@ -7540,6 +7940,8 @@ class Transfusion(Module):
                 return_times = return_times,
                 return_intermediates = return_intermediates,
                 split_intermediates = split_intermediates,
+                pad_text_intermediates = pad_text_intermediates,
+                separate_intermediates = separate_intermediates,
                 stop_at_layer = stop_at_layer
             )
 
@@ -7570,8 +7972,29 @@ class Transfusion(Module):
                 return_times = return_times,
                 return_intermediates = return_intermediates,
                 split_intermediates = split_intermediates,
+                pad_text_intermediates = pad_text_intermediates,
+                separate_intermediates = separate_intermediates,
                 stop_at_layer = stop_at_layer,
                 dual_timestep_ctx = dual_timestep_ctx
+            )
+
+        # reject a single unbatched ModalitySample loudly and unwrap ModalityBatch / list[ModalitySample]
+
+        if isinstance(modalities, ModalitySample):
+            raise AssertionError(
+                'Transfusion.forward expects a batch (`list[ModalitySample]` or `ModalityBatch`), '
+                'received a single unbatched ModalitySample; wrap it as `[sample]` for batch size 1'
+            )
+
+        if isinstance(modalities, ModalityBatch):
+            modalities = [list(sample) for sample in modalities.unbind()]
+
+        # normalize a list of batched modalities `[text_(b, n), ('video', video_(b, ...)), ...]` into per-sample lists
+
+        if isinstance(modalities, list):
+            modalities = _normalize_batched_modalities(
+                self, modalities,
+                check_sampled_framing = return_loss and not already_lowered
             )
 
         # maybe prepare chunk-level attention plan & partition interspersed CLS tokens
@@ -7637,6 +8060,12 @@ class Transfusion(Module):
         has_any_c = (not use_chunk_attn) or chunk_plan.has_any_c
         use_compiled = self.modality_processing != 'naive' and isinstance(modalities, list) and has_any_c
         use_block_causal = default(block_causal, self.block_causal) and return_loss
+        keep_last_clean = default(block_causal_keep_last_clean, self.block_causal_keep_last_clean)
+        omitted_clean_coords = (
+            resolve_omitted_last_clean_coords(modalities, chunk_plan = chunk_plan)
+            if (use_block_causal and not keep_last_clean and has_any_c and isinstance(modalities, list))
+            else None
+        )
 
         if return_loss and not return_only_pred_flows and eff_xm_candidates > 1:
             assert use_block_causal, XM_BLOCK_CAUSAL_ERR
@@ -7691,7 +8120,8 @@ class Transfusion(Module):
                 block_causal = use_block_causal,
                 dual_ctx = replay_ctx,
                 xm_candidates = xm_k,
-                update_normalizers = should_run_encoders and self.training and return_loss and not return_only_pred_flows
+                update_normalizers = should_run_encoders and self.training and return_loss and not return_only_pred_flows,
+                omitted_clean_coords = omitted_clean_coords
             )
 
             plan = prep.plan
@@ -7722,11 +8152,13 @@ class Transfusion(Module):
 
             if return_loss or need_velocity_matching:
                 if isinstance(modalities, list):
+                    omitted_batches = {b for b, _ in omitted_clean_coords} if exists(omitted_clean_coords) else set()
                     for i, modality in enumerate(modalities):
+                        tail_token = self.ignore_index if i in omitted_batches else self.eos_id
                         modalities[i] = [
                             tensor_([self.sos_id]),
                             *modality,
-                            tensor_([self.eos_id])
+                            tensor_([tail_token])
                         ]
 
             # classifier free guidance
@@ -7870,7 +8302,8 @@ class Transfusion(Module):
                 block_causal = use_block_causal,
                 context_times = context_times,
                 dual_ctx = replay_ctx,
-                xm_candidates = xm_k
+                xm_candidates = xm_k,
+                omit_clean_coords = omitted_clean_coords
             )
             text, modality_tokens, modality_positions = naive.text, naive.modality_tokens, naive.modality_positions
             naive_mod_pos = modality_positions
@@ -8194,11 +8627,15 @@ class Transfusion(Module):
 
         has_noisy_stream = (plan.block_causal and plan.noisy_len > 0) if (has_any_c and use_compiled) else (use_block_causal and noisy_len > 0)
 
-        if return_intermediates and split_intermediates:
-            self._segment_intermediates(
-                intermediates, batch, clean_seq_len,
+        if return_intermediates:
+            intermediates = self._segment_intermediates(
+                intermediates, batch, clean_seq_len, curr_noisy_len,
                 raw_cache = raw_cache, is_mod_decode = is_any_modality_when_decoding,
-                has_any_c = has_any_c, use_compiled = use_compiled, has_noisy_stream = has_noisy_stream,
+                has_any_c = has_any_c, use_compiled = use_compiled,
+                use_block_causal = use_block_causal, has_noisy_stream = has_noisy_stream,
+                split_intermediates = split_intermediates,
+                pad_text_intermediates = pad_text_intermediates,
+                separate_intermediates = separate_intermediates,
                 strip_sos_eos = return_loss or need_velocity_matching,
                 plan = plan, naive_item_spans = naive_item_spans, naive_mod_pos = naive_mod_pos,
                 noisy_blocks = noisy_blocks, item_origins = item_origins,
@@ -8430,6 +8867,7 @@ class Transfusion(Module):
                     times = (times + velocity_consistency_delta_time).clamp(max = 1.),
                     return_only_pred_flows = True,
                     block_causal = use_block_causal,
+                    block_causal_keep_last_clean = keep_last_clean,
                     xm_candidates = 1,
                     already_lowered = not use_chunk_attn,
                     attn_rules = attn_rules,
@@ -8617,7 +9055,8 @@ class SelfMaskedRepTraining(Module):
                 'return_loss', 'return_hiddens', 'return_times', 'stop_at_layer', 'dual_timestep_ctx',
                 'return_breakdown', 'return_loss_breakdown', 'return_learned_tokens',
                 'return_only_pred_flows', 'return_embed', 'return_kv_cache',
-                'return_intermediates', 'split_intermediates'
+                'return_intermediates', 'split_intermediates', 'pad_text_intermediates',
+                'separate_intermediates'
             )
         }
 
