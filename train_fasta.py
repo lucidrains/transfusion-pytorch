@@ -80,10 +80,9 @@ model = Transfusion(
     )
 ).to(device)
 
-schema = model.sample_schema()
 optimizer = AdamW(model.parameters(), lr = LR)
 
-# train on .fasta files, sample, decode, and round-trip back to .fasta
+# train directly on strings & .fasta files, then sample, continue, and round-trip back to .fasta
 
 with TemporaryDirectory() as tmp:
     root = Path(tmp)
@@ -93,7 +92,8 @@ with TemporaryDirectory() as tmp:
         for i, seq in enumerate(seqs):
             path = root / 'in' / f'{label}_{i}.fasta'
             save_fasta(seq, path, header = f'{label}_{i}')
-            dataset.append(schema.from_dict(dict(text = label, protein = path)))
+            # pre-encode once for fast training (raw tuples/paths also work directly in `model(...)`)
+            dataset.append([model.encode(label), ('protein', model.encode(path))])
 
     for step in range(1, NUM_STEPS + 1):
         loss = model([random.choice(dataset) for _ in range(BATCH_SIZE)])
@@ -106,35 +106,36 @@ with TemporaryDirectory() as tmp:
         if step == 1 or divisible_by(step, 50):
             print(f'step {step:3d} | loss {loss.item():.4f}')
 
-    # sample & verify .fasta round-trip
+    # sample directly into decoded FASTA strings & save straight to .fasta
 
     hits = 0
 
     for label, valid in MOTIFS.items():
-        prompt = schema.from_dict(dict(text = label))
-        sampled = model.sample(
-            prompt,
-            force_modality_at_start = 'protein',
+        out_path = root / 'out' / f'{label}.fasta'
+        seq = model.sample(
+            label,
+            save_to = out_path,
             max_length = 24,
             text_temperature = 0.,
             cfg_scale = 1.,
-            cache_kv = True,
             show_pbar = False
         )
 
-        generated = sampled.generated
-        gen = generated.only('protein')
-        seq = generated.decode().only('protein')
         matched = seq in valid
         hits += int(matched)
-
-        out_path = root / 'out' / f'{label}.fasta'
-        schema['protein'].save_file(gen, out_path)
-        assert torch.equal(schema['protein'].encode(out_path), gen.cpu())
-
-        bundle = sampled.save(root / 'bundles' / label)
-        assert torch.equal(schema.load(bundle).only('protein'), gen.cpu())
+        assert load_fasta(out_path) == seq
 
         print(f'{label:5s} -> {seq:12s} | match: {matched}')
 
+    # partial text -> complete text -> force protein (modality sequence)
+
+    rest_text, seq = model.sample(
+        'hel',
+        output_modality = ['text', 'protein'],
+        max_length = 24,
+        text_temperature = 0.,
+        cfg_scale = 1.,
+        show_pbar = False
+    )
+    print(f'sequence ("hel" -> [text, protein]): {rest_text!r} -> {seq}')
     print(f'exact motif match: {hits}/{len(MOTIFS)}')

@@ -1,7 +1,7 @@
+import random
 from shutil import rmtree
 from pathlib import Path
 
-import torch
 from torch import tensor
 from torch.nn import Module
 from torch.utils.data import Dataset
@@ -10,10 +10,8 @@ from torch.optim import Adam
 from einops import rearrange
 
 import torchvision
-import torchvision.transforms as T
-from torchvision.utils import save_image
 
-from transfusion_pytorch import ModalitySample, SelfMaskedRepTraining, Transfusion, print_modality_sample
+from transfusion_pytorch import Generate, ImageCodec, Modality, ModalitySample, SelfMaskedRepTraining, TextCodec, Transfusion
 
 from accelerate import Accelerator
 
@@ -55,15 +53,20 @@ class Decoder(Module):
         return ((x + 1) * 0.5).clamp(min = 0., max = 1.)
 
 model = Transfusion(
-    num_text_tokens = 10,
-    dim_latent = 4,
-    modality_default_shape = (14, 14),
-    modality_encoder = Encoder(),
-    modality_decoder = Decoder(),
-    add_pos_emb = True,
-    modality_num_dim = 2,
+    text_codec = TextCodec(encode = lambda s: [int(s)], decode = lambda t: ''.join(map(str, t.tolist())), num_tokens = 10),
+    modalities = dict(
+        image = Modality(
+            dim_latent = 4,
+            channel_first = CHANNEL_FIRST,
+            default_shape = (14, 14),
+            num_dim = 2,
+            encoder = Encoder(),
+            decoder = Decoder(),
+            add_pos_emb = True,
+            codec = ImageCodec(mode = 'L'),
+        )
+    ),
     prob_uncond = 0.1,
-    channel_first_latent = CHANNEL_FIRST,
     transformer = dict(
         dim = 64,
         depth = 4,
@@ -96,8 +99,8 @@ class MnistDataset(Dataset):
 
     def __getitem__(self, idx):
         pil, label = self.mnist[idx]
-        img = (T.PILToTensor()(pil) / 255).float()
-        return ModalitySample.of(tensor(label), img) if IMAGE_AFTER_TEXT else ModalitySample.of(img, tensor(label))
+        img = model.encode(pil)
+        return ModalitySample.of(tensor(label), ('image', img)) if IMAGE_AFTER_TEXT else ModalitySample.of(('image', img), tensor(label))
 
 def cycle(iter_dl):
     while True:
@@ -135,36 +138,20 @@ for step in range(1, NUM_TRAIN_STEPS + 1):
 
     # eval
 
-    if divisible_by(step, SAMPLE_EVERY):
-
+    if divisible_by(step, SAMPLE_EVERY) and accelerator.is_main_process:
         GUIDANCE_SCALE = 3.0
+        one_digit = Generate('text', min_tokens = 1, max_tokens = 1)
 
         if not USE_PROMPT:
-            # sampling from start to finish
-
-            one_multimodal_sample = ema_model.sample(max_length = 384, cfg_scale = GUIDANCE_SCALE)
-
-        else:
-            # sampling using prompt
-            # which differs depending on which comes first, text or images
-
             if IMAGE_AFTER_TEXT:
-
-                text_label = torch.randint(0, 10, ()).to(accelerator.device)
-                one_multimodal_sample = ema_model.sample(prompt = text_label, max_length = 384, cfg_scale = GUIDANCE_SCALE)
-
+                label, img = ema_model.sample(output_modality = [one_digit, 'image'], cfg_scale = GUIDANCE_SCALE)
             else:
-                rand_image = next(iter_dl)[0].only(0)
-                one_multimodal_sample = ema_model.sample(prompt = rand_image, max_length = 384, cfg_scale = GUIDANCE_SCALE)
-
-        print_modality_sample(one_multimodal_sample)
-
-        image = one_multimodal_sample.first(0, default = None)
-        if image is None:
-            continue
-
-        label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
-        filename = f'{step}.{label_str}.png'
-
-        if accelerator.is_main_process:
-            save_image(image.cpu(), str(results_folder / filename))
+                img, label = ema_model.sample(output_modality = ['image', one_digit], cfg_scale = GUIDANCE_SCALE)
+            img.save(results_folder / f'{step}.{label}.png')
+        elif IMAGE_AFTER_TEXT:
+            label = str(random.randrange(10))
+            ema_model.sample(label, save_to = results_folder / f'{step}.{label}.png', cfg_scale = GUIDANCE_SCALE)
+        else:
+            rand_image = next(iter_dl)[0].only('image')
+            label = ema_model.sample(rand_image, output_modality = one_digit, cfg_scale = GUIDANCE_SCALE)
+            ema_model.save(rand_image, results_folder / f'{step}.{label}.png')

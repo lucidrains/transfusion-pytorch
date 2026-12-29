@@ -74,10 +74,6 @@ AUDIO_CODEC = AudioCodec(sample_rate = SAMPLE_RATE, from_features = contour_to_w
 def nearest_digit(freq_hz: float) -> int:
     return min(range(10), key = lambda d: abs(DIGIT_FREQS[d] - freq_hz))
 
-def first_digit(sample: ModalitySample) -> int:
-    toks = sample.generated.text
-    return int(toks[0].item()) if toks.numel() > 0 else -1
-
 def parse_self_flow_config(spec, mask_ratio: float) -> dict | None:
     if not spec or spec == 'none':
         return None
@@ -145,6 +141,7 @@ def build_model(
                 add_pos_emb = True,
                 normalize_latent = True,
                 time_dist = Beta(0.7, 2.0),
+                codec = AUDIO_CODEC,
             ),
             image = Modality(
                 dim_latent = 16,
@@ -163,7 +160,15 @@ def build_model(
 # eval
 
 @torch.no_grad()
-def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, num_eval: int = 40):
+def evaluate(
+    model: Transfusion,
+    test_ds: AnyOrderMnistDataset,
+    out_dir: Path,
+    num_eval: int = 40,
+    modality_steps: int = 16,
+    cfg_scale: float = 2.0,
+    free_max_length: int = 128,
+):
     model.eval()
     out_dir.mkdir(parents = True, exist_ok = True)
 
@@ -180,14 +185,14 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
             expected = tuple(MODALITY_NAMES[i] for i in perm)
             hits = 0
             for trial in range(trials):
-                out = model.sample_one(
-                    ModalitySample.of(('order', tensor(perm, dtype = torch.long))),
-                    max_length = 128,
+                out = model.sample(
+                    ('order', perm),
+                    max_length = free_max_length,
                     text_temperature = 0.7 if trial > 0 else 0.,
-                    modality_steps = 16,
+                    modality_steps = modality_steps,
                     cfg_scale = 1.0,
                     cache_kv = True,
-                    return_without_prompt = False,
+                    show_pbar = False,
                 )
                 hits += int(out.after('order').order == expected)
             order_hits += hits
@@ -198,72 +203,66 @@ def evaluate(model: Transfusion, test_ds: AnyOrderMnistDataset, out_dir: Path, n
 
     # 2. text -> {image, audio} and audio -> {text, image}
 
-    t2i_imgs, a2i_imgs, a2i_pair_imgs = [], [], []
-    t2a_hits, a2t_hits, t2a_err = 0, 0, []
+    digits = list(range(len(DIGIT_FREQS)))
+    aud_prompts = [('audio', digit_to_audio(d)) for d in digits]
+    digit_hit = lambda tok, d: int(tok.numel() > 0 and int(tok[0].item()) == d)
 
-    for d in range(10):
-        t2i = model.sample_one(
-            ModalitySample.of(('order', tensor([0, 2, 1])), tensor([d], dtype = torch.long)),
-            force_modality_at_start = ('image', (7, 7)),
-            max_length = 49, modality_steps = 16, cfg_scale = 2.0, cache_kv = True, return_without_prompt = True,
-        ).only('image').cpu()
-        t2i_imgs.append(t2i)
+    t2i_imgs = model.sample_many(
+        [[('order', [0, 2, 1]), ('text', d)] for d in digits],
+        output_modality = 'image', modality_steps = modality_steps, cfg_scale = cfg_scale, show_pbar = False,
+    )
+    t2a_auds = model.sample_many(
+        [[('order', [0, 1, 2]), ('text', d)] for d in digits],
+        output_modality = 'audio', output_format = 'tensor',
+        save_to = [out_dir / f'text_to_audio_{d}.wav' for d in digits],
+        modality_steps = modality_steps, cfg_scale = cfg_scale, show_pbar = False,
+    )
+    a2t_toks = model.sample_many(
+        [[('order', [1, 0, 2]), ap] for ap in aud_prompts],
+        output_modality = 'text', max_length = 1, text_temperature = 0., show_pbar = False,
+    )
+    a2i_imgs = model.sample_many(
+        [[('order', [1, 2, 0]), ap] for ap in aud_prompts],
+        output_modality = 'image', modality_steps = modality_steps, cfg_scale = 1.0, show_pbar = False,
+    )
+    a2i_pair_imgs = model.sample_many(
+        [[('order', [1, 2]), ap] for ap in aud_prompts],
+        output_modality = 'image', modality_steps = modality_steps, cfg_scale = 1.0, show_pbar = False,
+    )
 
-        aud = model.sample_one(
-            ModalitySample.of(('order', tensor([0, 1, 2])), tensor([d], dtype = torch.long)),
-            force_modality_at_start = ('audio', (AUDIO_FRAMES,)),
-            max_length = AUDIO_FRAMES, modality_steps = 16, cfg_scale = 2.0, cache_kv = True, return_without_prompt = True,
-        ).only('audio').cpu()
-        hz = float(aud[:, 0].mean())
-        t2a_hits += int(nearest_digit(hz) == d)
-        t2a_err.append(abs(hz - DIGIT_FREQS[d]))
-        AUDIO_CODEC.save_file(aud, out_dir / f'text_to_audio_{d}.wav')
+    t2a_hz = [float(a.cpu()[:, 0].mean()) for a in t2a_auds]
+    t2a_hits = sum(int(nearest_digit(hz) == d) for d, hz in zip(digits, t2a_hz))
+    t2a_err = [abs(hz - DIGIT_FREQS[d]) for d, hz in zip(digits, t2a_hz)]
+    a2t_hits = sum(digit_hit(tok, d) for d, tok in zip(digits, a2t_toks))
 
-        aud_prompt = ('audio', digit_to_audio(d))
-        out = model.sample_one(
-            ModalitySample.of(('order', tensor([1, 0, 2])), aud_prompt),
-            max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False,
-        )
-        a2t_hits += int(first_digit(out) == d)
-
-        for order_perm, dest in (([1, 2, 0], a2i_imgs), ([1, 2], a2i_pair_imgs)):
-            a2i = model.sample_one(
-                ModalitySample.of(('order', tensor(order_perm)), aud_prompt),
-                force_modality_at_start = ('image', (7, 7)),
-                max_length = 49, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
-            ).only('image').cpu()
-            dest.append(a2i)
-
-    save_image(torch.stack(t2i_imgs), out_dir / 'text_to_image.png', nrow = 10)
-    save_image(torch.stack((*a2i_imgs, *a2i_pair_imgs)), out_dir / 'audio_to_image.png', nrow = 10)
+    save_image(torch.stack([img.cpu() for img in t2i_imgs]), out_dir / 'text_to_image.png', nrow = len(digits))
+    save_image(torch.stack([img.cpu() for img in (*a2i_imgs, *a2i_pair_imgs)]), out_dir / 'audio_to_image.png', nrow = len(digits))
 
     # 3. image -> {text, audio} and order-free (audio + image) -> text
 
-    i2t_hits = i2a_hits = ai2t_hits = 0
-    i2a_err = []
+    eval_items = [(int(s.text.item()), s.only('audio'), s.only('image')) for s in (test_ds[i] for i in range(num_eval))]
 
-    for i in range(num_eval):
-        sample = test_ds[i]
-        d, raw_aud, raw_img = int(sample.text.item()), sample.only('audio'), sample.only('image')
+    i2t_toks = model.sample_many(
+        [[('order', [2, 0, 1]), ('image', img)] for _, _, img in eval_items],
+        output_modality = 'text', max_length = 1, text_temperature = 0., show_pbar = False,
+    )
+    i2a_auds = model.sample_many(
+        [[('order', [2, 1, 0]), ('image', img)] for _, _, img in eval_items],
+        output_modality = 'audio', output_format = 'tensor', modality_steps = modality_steps, cfg_scale = 1.0, show_pbar = False,
+    )
+    ai2t_toks = model.sample_many(
+        [
+            [('audio', aud), ('image', img)] if divisible_by(i, 2) else [('image', img), ('audio', aud)]
+            for i, (_, aud, img) in enumerate(eval_items)
+        ],
+        output_modality = 'text', max_length = 1, text_temperature = 0., show_pbar = False,
+    )
 
-        out = model.sample_one(
-            ModalitySample.of(('order', tensor([2, 0, 1])), ('image', raw_img)),
-            max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False,
-        )
-        i2t_hits += int(first_digit(out) == d)
-
-        aud = model.sample_one(
-            ModalitySample.of(('order', tensor([2, 1, 0])), ('image', raw_img)),
-            force_modality_at_start = ('audio', (AUDIO_FRAMES,)),
-            max_length = AUDIO_FRAMES, modality_steps = 16, cfg_scale = 1.0, cache_kv = True, return_without_prompt = True,
-        ).only('audio').cpu()
-        hz = float(aud[:, 0].mean())
-        i2a_hits += int(nearest_digit(hz) == d)
-        i2a_err.append(abs(hz - DIGIT_FREQS[d]))
-
-        prompt = ModalitySample.of(('audio', raw_aud), ('image', raw_img)) if divisible_by(i, 2) else ModalitySample.of(('image', raw_img), ('audio', raw_aud))
-        out = model.sample_one(prompt, max_length = 1, text_temperature = 0., cache_kv = True, return_without_prompt = False)
-        ai2t_hits += int(first_digit(out) == d)
+    i2t_hits = sum(digit_hit(tok, d) for (d, _, _), tok in zip(eval_items, i2t_toks))
+    ai2t_hits = sum(digit_hit(tok, d) for (d, _, _), tok in zip(eval_items, ai2t_toks))
+    i2a_hz = [float(a.cpu()[:, 0].mean()) for a in i2a_auds]
+    i2a_hits = sum(int(nearest_digit(hz) == d) for (d, _, _), hz in zip(eval_items, i2a_hz))
+    i2a_err = [abs(hz - DIGIT_FREQS[d]) for (d, _, _), hz in zip(eval_items, i2a_hz)]
 
     print(f'[eval] text  -> audio:      {t2a_hits}/10 ({sum(t2a_err) / len(t2a_err):.1f} Hz MAE)')
     print(f'[eval] audio -> text:       {a2t_hits}/10')

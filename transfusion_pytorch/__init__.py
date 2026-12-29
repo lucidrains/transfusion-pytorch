@@ -25,6 +25,9 @@ from transfusion_pytorch.codecs import (
     StructCodec,
     SampleSchema
 )
+from transfusion_pytorch.sampling import (
+    Generate
+)
 from transfusion_pytorch.intermediates import (
     LayerIntermediates,
     stack_intermediates,
@@ -57,6 +60,7 @@ __all__ = (
     'AudioCodec',
     'StructCodec',
     'SampleSchema',
+    'Generate',
     'LayerIntermediates',
     'stack_intermediates',
     'cat_intermediates',

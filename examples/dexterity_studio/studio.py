@@ -928,20 +928,18 @@ class DexterityTransfusionAdapter:
             init_noise = torch.randn((chunk_len, ACTION_DIM), generator = gen).to(self.device)
 
         t0 = time.perf_counter()
-        sampled = self.model.sample_one(
-            [('obs', obs_tensor)],
+        actions_tensor = self.model.sample(
+            ('obs', obs_tensor),
             prefilled = self._prefilled,
-            force_modality_at_start = ('actions', (chunk_len,)),
-            max_length = chunk_len,
+            output_modality = ('actions', (chunk_len,)),
             cfg_scale = float(cfg_scale),
             modality_steps = int(modality_steps),
             init_modality_noise = init_noise,
-            cache_kv = True,
-            return_without_prompt = True,
+            show_pbar = False,
         )
         sync_device(self.device)
 
-        actions = np.clip(sampled[0].tensor.detach().cpu().numpy().astype(np.float32), ACTION_LOW, ACTION_HIGH)
+        actions = np.clip(actions_tensor.detach().cpu().numpy().astype(np.float32), ACTION_LOW, ACTION_HIGH)
         return dict(
             actions = actions,
             sample_ms = (time.perf_counter() - t0) * 1000.,

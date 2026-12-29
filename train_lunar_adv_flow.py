@@ -246,21 +246,19 @@ class TransfusionAdvAgent(Module):
             return v + qgf_scale * torch_grad(self.hl_gauss(q_logits).sum(), clean_a)[0]
 
         with frozen(self.ema, eval = True) if qgf_scale > 0. else nullcontext():
-            sampled = net.sample_many(
+            actions = net.sample_many(
                 ModalityBatch([('adv', q_cond)]).unbind(),
                 prefilled = state_ctx,
-                max_length = 0,
-                force_modality_at_start = ('action', (1,)),
+                output_modality = ('action', (1,)),
                 modality_steps = self.flow_steps + 1,
                 cfg_scale = cfg_scale if use_cfg else 1.0,
                 uncond_prompts = ModalityBatch([('adv', q_null)]).unbind() if use_cfg else None,
                 velocity_guide_fn = qgf_guide if qgf_scale > 0. else None,
-                return_without_prompt = True,
                 return_unprocessed_modalities = True,
                 show_pbar = False,
             )
 
-        chunks = rearrange(clamp(stack([out.only('action') for out in sampled]), -1., 1.), 'b 1 (c a) -> b c a', c = self.chunk_size)
+        chunks = rearrange(clamp(stack(actions), -1., 1.), 'b 1 (c a) -> b c a', c = self.chunk_size)
         return unpack(chunks, '* c a')
 
 # evaluation & video recording

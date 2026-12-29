@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import io
 import json
+import os
 import struct
+import tempfile
 import wave
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import contextmanager
 from copy import copy
 from dataclasses import dataclass, field, fields as dataclass_fields, is_dataclass
 from pathlib import Path
@@ -52,6 +56,36 @@ def _is_numpy_array(v: Any) -> bool:
 def _is_pil_image(v: Any) -> bool:
     return type(v).__module__.startswith('PIL.') and hasattr(v, 'save') and hasattr(v, 'convert')
 
+def _is_path_like(v: Any) -> bool:
+    return isinstance(v, os.PathLike)
+
+def _is_file_like(v: Any) -> bool:
+    return isinstance(v, io.IOBase) or (callable(getattr(v, 'read', None)) and not isinstance(v, (str, bytes, os.PathLike)))
+
+def _file_like_ext(f: Any) -> str | None:
+    name = getattr(f, 'name', None)
+    return (Path(name).suffix.lower() or None) if isinstance(name, (str, os.PathLike)) else None
+
+def _read_stream_bytes(f: Any) -> bytes:
+    data = f.read()
+    return data.encode('utf-8') if isinstance(data, str) else bytes(data)
+
+def _is_ext_repr(name: str) -> bool:
+    return isinstance(name, str) and len(name) > 1 and name.startswith('.')
+
+@contextmanager
+def _temp_path(suffix: str, data: bytes | None = None):
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix = suffix, delete = False) as tmp:
+            if exists(data):
+                tmp.write(data)
+            path = Path(tmp.name)
+        yield path
+    finally:
+        if exists(path):
+            path.unlink(missing_ok = True)
+
 Transform = Callable[[Any], Any] | str | tuple[str, Mapping[str, int]]
 
 def _as_transform(fn: Transform) -> Callable[[Any], Any]:
@@ -89,6 +123,7 @@ class FieldCodec:
         dim_latent: int | None = None,
         channel_first: bool | None = None,
         num_tokens: int | None = None,
+        default_shape: tuple[int, ...] | int | None = None,
         file_ext: str | Sequence[str] | None = None,
         load: Callable[[Path], Any] | None = None,
         save: Callable[[Any, Path], None] | None = None,
@@ -99,6 +134,12 @@ class FieldCodec:
             kind = 'discrete' if exists(num_tokens) else ('continuous' if exists(dim_latent) else None)
         assert not (kind == 'continuous' and exists(num_tokens)), 'continuous FieldCodec cannot specify `num_tokens`'
         assert not (kind in ('discrete', 'text') and exists(dim_latent)), f'{kind} FieldCodec cannot specify `dim_latent`'
+        if exists(default_shape):
+            assert not isinstance(default_shape, bool), '`default_shape` cannot be a bool'
+            default_shape = (default_shape,) if isinstance(default_shape, int) else tuple(default_shape)
+            assert all(isinstance(d, int) and not isinstance(d, bool) and d > 0 for d in default_shape), (
+                f'`default_shape` entries must be positive ints, received {default_shape!r}'
+            )
 
         self.name = name
         self.kind = kind
@@ -107,6 +148,7 @@ class FieldCodec:
         self.dim_latent = dim_latent
         self.channel_first = channel_first
         self.num_tokens = num_tokens
+        self.default_shape = default_shape
         self.default_decoded_repr = default_decoded_repr
         self.default_file_ext = _normalize_ext(default_file_ext) if exists(default_file_ext) else None
 
@@ -183,14 +225,23 @@ class FieldCodec:
             'tensor',
         ]))
 
+    def _accepts_str_content(self) -> bool:
+        raw_repr = self._raw_repr or ('raw' if 'raw' in self._edges else None)
+        return ('str' in self._edges) or exists(raw_repr)
+
     def infer_repr(self, value: Any) -> str:
-        if isinstance(value, Path):
+        if _is_path_like(value):
             return 'path'
+        if _is_file_like(value):
+            return 'file'
         for pred, name in reversed(self._type_matchers):
             if pred(value):
                 return name
         if is_tensor(value):
             return 'tensor'
+
+        if isinstance(value, str) and not self._accepts_str_content() and self._file_loaders:
+            return 'path'
 
         builtin = (
             'str' if isinstance(value, str) else
@@ -210,9 +261,9 @@ class FieldCodec:
             f'registered: {self.representations}. Pass `src = ...` or `.register_type(...)`.'
         )
 
-    def _find_path(self, src: str, dst: str) -> list[tuple[str, str, Callable[[Any], Any]]]:
+    def _bfs_paths(self, src: str, dst: str) -> list[list[tuple[str, str, Callable[[Any], Any]]]]:
         if src == dst:
-            return []
+            return [[]]
 
         queue: deque[tuple[str, list[tuple[str, str, Callable[[Any], Any]]]]] = deque([(src, [])])
         best_depth: dict[str, int] = {src: 0}
@@ -232,6 +283,64 @@ class FieldCodec:
                     best_depth[nxt] = len(step_path)
                     queue.append((nxt, step_path))
 
+        return found
+
+    def can_convert(self, src: str, dst: str) -> bool:
+        if _is_ext_repr(dst):
+            ext = dst.lower()
+            return ext in self._file_savers and self.can_convert(src, self._file_savers[ext][0])
+        return len(self._bfs_paths(src, dst)) == 1
+
+    def _matches_shape_contract(self, ndim: int, shape: tuple[int, ...]) -> bool:
+        if exists(self.num_dim):
+            expected_ndim = self.num_dim + 1 if self.kind == 'continuous' else self.num_dim
+            if ndim != expected_ndim:
+                return False
+        if self.kind == 'continuous' and exists(self.dim_latent) and exists(self.channel_first):
+            ch_axis = 0 if self.channel_first else -1
+            if ndim == 0 or shape[ch_axis] != self.dim_latent:
+                return False
+        return True
+
+    def _matches_numpy(self, arr) -> bool:
+        if self.kind == 'learned' or not self.can_convert('numpy', 'tensor'):
+            return False
+        if self.kind in ('text', 'discrete') and arr.dtype.kind not in ('i', 'u'):
+            return False
+        if self.kind == 'continuous' and arr.dtype.kind != 'f':
+            return False
+        return self._matches_shape_contract(arr.ndim, tuple(arr.shape))
+
+    def _matches_tensor(self, t: Tensor) -> bool:
+        if self.kind != 'continuous' or is_int_tensor(t):
+            return False
+        return self._matches_shape_contract(t.ndim, tuple(t.shape))
+
+    def _matches_mapping(self, value: Any) -> bool:
+        return self.can_convert('dict', 'tensor')
+
+    def matches_value(self, value: Any) -> bool:
+        if self.kind == 'learned' or _is_path_like(value) or _is_file_like(value):
+            return False
+        if is_tensor(value):
+            return self._matches_tensor(value)
+        if isinstance(value, str):
+            return self._accepts_str_content()
+        if isinstance(value, (int, float, bool, list, tuple)):
+            return False
+        if _is_numpy_array(value):
+            return self._matches_numpy(value)
+        if _is_pil_image(value):
+            return self.can_convert('pil', 'tensor')
+        if isinstance(value, Mapping) or (is_dataclass(value) and not isinstance(value, type)):
+            return self._matches_mapping(value)
+        for pred, name in reversed(self._type_matchers):
+            if pred(value):
+                return self.can_convert(name, 'tensor')
+        return False
+
+    def _find_path(self, src: str, dst: str) -> list[tuple[str, str, Callable[[Any], Any]]]:
+        found = self._bfs_paths(src, dst)
         if not found:
             edges = [f'{a} -> {b}' for a, dsts in self._edges.items() for b in dsts]
             raise AssertionError(
@@ -246,24 +355,38 @@ class FieldCodec:
             )
         return found[0]
 
-    def load_file(self, path: str | Path, *, to: str | None = None) -> Any:
-        p = Path(path)
-        ext = p.suffix.lower()
-        assert ext in self._file_loaders, (
-            f'unsupported file extension {ext!r} for {self._label()} ({p}); '
+    def load_file(self, path_or_file: str | os.PathLike | Any, *, to: str | None = None, ext: str | None = None) -> Any:
+        is_stream = _is_file_like(path_or_file)
+        if is_stream:
+            file_ext = _normalize_ext(ext) if exists(ext) else (
+                _file_like_ext(path_or_file) or self.default_file_ext or next(iter(self._file_loaders), None)
+            )
+            src_desc = 'stream'
+        else:
+            p = Path(path_or_file)
+            file_ext = _normalize_ext(ext) if exists(ext) else p.suffix.lower()
+            src_desc = str(p)
+
+        assert exists(file_ext) and file_ext in self._file_loaders, (
+            f'unsupported file extension {file_ext!r} for {self._label()} ({src_desc}); '
             f'supported: {tuple(sorted(self._file_loaders))}'
         )
-        assert p.exists(), f'file not found for {self._label()}: {p}'
+        loaded_repr, loader = self._file_loaders[file_ext]
 
-        loaded_repr, loader = self._file_loaders[ext]
-        val = loader(p)
+        if is_stream:
+            with _temp_path(file_ext, _read_stream_bytes(path_or_file)) as tmp:
+                val = loader(tmp)
+        else:
+            assert p.exists(), f'file not found for {self._label()}: {p}'
+            val = loader(p)
+
         if not exists(to) or to == loaded_repr:
             if loaded_repr == 'tensor':
                 self.validate_tensor(val)
             return val
         return self.convert(val, to = to, src = loaded_repr)
 
-    def save_file(self, value: Any, path: str | Path, *, src: str | None = None) -> Path:
+    def save_file(self, value: Any, path: str | os.PathLike, *, src: str | None = None) -> Path:
         p = Path(path)
         ext = p.suffix.lower()
         assert ext in self._file_savers, (
@@ -276,17 +399,43 @@ class FieldCodec:
         saver(converted, p)
         return p
 
+    def to_bytes(self, value: Any, ext: str | None = None, *, src: str | None = None) -> bytes:
+        file_ext = _normalize_ext(ext) if exists(ext) else self.default_file_ext
+        assert exists(file_ext) and file_ext in self._file_savers, (
+            f'unsupported output format {file_ext!r} for {self._label()}; '
+            f'supported file extensions: {tuple(sorted(self._file_savers))}'
+        )
+        target_repr, saver = self._file_savers[file_ext]
+        converted = self.convert(value, to = target_repr, src = src)
+        with _temp_path(file_ext) as tmp:
+            saver(converted, tmp)
+            return tmp.read_bytes()
+
     def convert(self, value: Any, to: str = 'tensor', *, src: str | None = None) -> Any:
-        if isinstance(value, Path) and not exists(src):
+        if _is_ext_repr(to):
+            return self.to_bytes(value, ext = to, src = src)
+
+        if (_is_path_like(value) or _is_file_like(value)) and not exists(src):
             return self.load_file(value, to = to)
 
         src_repr = src if exists(src) else self.infer_repr(value)
-        if src_repr == 'path':
-            return self.load_file(Path(value), to = to)
+        if src_repr in ('path', 'file'):
+            return self.load_file(value, to = to)
 
         cur = value
-        for _, _, fn in self._find_path(src_repr, to):
-            cur = fn(cur)
+        path = self._find_path(src_repr, to)
+        try:
+            for _, _, fn in path:
+                cur = fn(cur)
+        except (AssertionError, ValueError, KeyError) as exc:
+            if (
+                isinstance(value, str)
+                and '\n' not in value
+                and self._file_loaders
+                and Path(value).suffix.lower() in self._file_loaders
+            ):
+                raise type(exc)(f'{exc} (if {value!r} is a file path, pass `Path({value!r})`)') from exc
+            raise
 
         if to == 'tensor':
             self.validate_tensor(cur)
@@ -328,11 +477,15 @@ class FieldCodec:
 # built-in codecs
 
 class TensorCodec(FieldCodec):
-    """ Tensor contract + `.pt` / `.npy` serialization. """
+    """ Tensor contract + `.pt` / `.npy` serialization + Python scalar/list conversion when `kind` is known. """
 
     def __init__(self, **kwargs):
         kwargs.setdefault('default_decoded_repr', 'tensor')
         super().__init__(**kwargs)
+        self.register_type(lambda v: isinstance(v, (int, float)) and not isinstance(v, bool), 'scalar')
+        self.register_type(lambda v: isinstance(v, (list, tuple)), 'seq')
+        self.register('scalar', 'tensor', self._py_to_tensor)
+        self.register('seq', 'tensor', self._py_to_tensor)
         self.register_file(
             '.pt', repr_name = 'tensor',
             load = lambda p: torch.load(p, map_location = 'cpu', weights_only = True),
@@ -348,6 +501,17 @@ class TensorCodec(FieldCodec):
             load = lambda p: _require_numpy().load(p),
             save = lambda arr, p: _require_numpy().save(p, arr)
         )
+
+    def _py_to_tensor(self, val: Any) -> Tensor:
+        dtype = default(
+            self.dtype,
+            torch.long if self.kind in ('text', 'discrete') else
+            torch.float32 if self.kind == 'continuous' else None
+        )
+        if isinstance(val, (int, float)):
+            assert self.kind != 'continuous', f'{self._label()}: continuous modality expects array/tensor, received scalar {val!r}'
+            val = [val]
+        return tensor(val, dtype = dtype) if exists(dtype) else tensor(val)
 
 class NumpyCodec(TensorCodec):
     """ `np.ndarray` <-> `Tensor` codec defaulting to `.npy` files. """
@@ -421,13 +585,15 @@ class ImageCodec(FieldCodec):
         assert hi > lo, f'ImageCodec `value_range` must have high > low, received {value_range!r}'
         if exists(ch := {'L': 1, 'RGB': 3, 'RGBA': 4}.get(mode)):
             kwargs.setdefault('dim_latent', ch)
+        self.size = (size, size) if isinstance(size, int) else size
+        if exists(self.size):
+            kwargs.setdefault('default_shape', self.size)
         kwargs.setdefault('kind', 'continuous')
         kwargs.setdefault('num_dim', 2)
         kwargs.setdefault('default_decoded_repr', 'pil')
         kwargs.setdefault('default_file_ext', '.png')
         super().__init__(channel_first = channel_first, **kwargs)
 
-        self.size = (size, size) if isinstance(size, int) else size
         self.value_range = value_range
         self.mode = mode
 
@@ -439,6 +605,11 @@ class ImageCodec(FieldCodec):
             load = self._load_image,
             save = lambda im, p: im.save(p)
         )
+
+    def _matches_numpy(self, arr) -> bool:
+        if arr.ndim == 2:
+            return self.mode == 'L'
+        return arr.ndim == 3 and (not exists(self.dim_latent) or arr.shape[-1] == self.dim_latent)
 
     def _load_image(self, path: Path):
         with _require_pil().open(path) as im:
@@ -492,6 +663,10 @@ class AudioCodec(FieldCodec):
     ):
         assert sample_rate > 0, f'sample_rate must be positive, received {sample_rate}'
         kwargs.setdefault('kind', 'continuous')
+        if not exists(to_features) and not exists(from_features):
+            kwargs.setdefault('dim_latent', 1)
+            kwargs.setdefault('num_dim', 1)
+            kwargs.setdefault('channel_first', False)
         kwargs.setdefault('default_decoded_repr', 'wav')
         kwargs.setdefault('default_file_ext', '.wav')
         super().__init__(**kwargs)
@@ -515,7 +690,7 @@ class AudioCodec(FieldCodec):
         return wav.reshape(n_frames, n_ch).mean(dim = -1) if n_ch > 1 else wav
 
     def _save_wav(self, wav: Tensor, path: Path) -> None:
-        pcm = (wav.detach().cpu().float().reshape(-1).clamp(-1., 1.) * 32767.0).round().to(torch.int16).tolist()
+        pcm = (torch.as_tensor(wav).detach().cpu().float().reshape(-1).clamp(-1., 1.) * 32767.0).round().to(torch.int16).tolist()
         with wave.open(str(path), 'wb') as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
@@ -551,6 +726,11 @@ class StructCodec(FieldCodec):
 
         self.register_pair('dict', 'tensor', self._struct_to_tensor, self._tensor_to_struct)
         self.register_file('.json', repr_name = 'dict', load = lambda p: json.loads(p.read_text(encoding = 'utf-8')), save = self._save_json)
+
+    def _matches_mapping(self, obj: Any) -> bool:
+        if is_dataclass(obj) and not isinstance(obj, type):
+            return isinstance(obj, self.dataclass_type) if exists(self.dataclass_type) else {f.name for f in dataclass_fields(obj)} == set(self.field_specs)
+        return isinstance(obj, Mapping) and set(obj.keys()) == set(self.field_specs)
 
     @staticmethod
     def _to_mapping(obj: Any) -> Mapping[str, Any]:
@@ -680,6 +860,62 @@ class SampleSchema:
             return self.fields[key]
         assert not self.strict, f'no FieldCodec registered for modality {key!r} in SampleSchema; registered: {list(self.fields)}'
         return None
+
+    def _candidate_keys(self, keys: Sequence[ModalityKey] | None = None) -> list[ModalityKey]:
+        return [k for k in keys if k in self.fields] if exists(keys) else list(self.fields)
+
+    def _resolve_unique_match(self, matches: list[ModalityKey], what: str, *, hint_fn = None, max_examples: int = 3) -> ModalityKey:
+        fmt = hint_fn or (lambda k: f'({k!r}, value)')
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            examples = ' or '.join(fmt(k) for k in matches[:max_examples])
+            raise AssertionError(
+                f'ambiguous {what} matches multiple modalities {matches}; '
+                f'disambiguate by passing {examples}'
+            )
+        registered = list(self.fields)
+        raise AssertionError(
+            f'cannot infer modality for {what} (registered modalities: {registered}); '
+            f'specify it explicitly (e.g. {fmt(registered[0]) if registered else "(modality, value)"})'
+        )
+
+    def matching_keys_for_ext(self, ext: str, *, keys = None, for_save: bool = False) -> list[ModalityKey]:
+        ext = _normalize_ext(ext)
+        table = '_file_savers' if for_save else '_file_loaders'
+        return [k for k in self._candidate_keys(keys) if ext in getattr(self.fields[k], table)]
+
+    def infer_key_for_file(self, path_or_file: Any, *, keys = None, for_save: bool = False, hint_fn = None) -> ModalityKey:
+        ext = Path(path_or_file).suffix.lower() if (_is_path_like(path_or_file) or isinstance(path_or_file, str)) else _file_like_ext(path_or_file)
+        fmt = hint_fn or (lambda k: f'({k!r}, file)')
+        assert ext, (
+            f'cannot infer modality from file without extension ({path_or_file!r}); '
+            f'specify it explicitly (e.g. {fmt(next(iter(self.fields), "modality"))})'
+        )
+        matches = self.matching_keys_for_ext(ext, keys = keys, for_save = for_save)
+        return self._resolve_unique_match(matches, f'file extension {ext!r}', hint_fn = hint_fn)
+
+    def infer_key_for_value(self, value: Any, *, keys = None, hint_fn = None) -> ModalityKey:
+        if _is_path_like(value) or _is_file_like(value):
+            return self.infer_key_for_file(value, keys = keys, hint_fn = hint_fn)
+
+        matches = [k for k in self._candidate_keys(keys) if self.fields[k].matches_value(value)]
+        desc = (
+            f'Tensor(shape={tuple(value.shape)}, dtype={value.dtype})' if is_tensor(value) else
+            f'ndarray(shape={tuple(value.shape)}, dtype={value.dtype})' if _is_numpy_array(value) else
+            f'dict(keys={list(value.keys())})' if isinstance(value, Mapping) else
+            type(value).__name__
+        )
+        return self._resolve_unique_match(matches, desc, hint_fn = hint_fn)
+
+    def infer_key_for_format(self, fmt: str, *, keys = None, hint_fn = None) -> ModalityKey:
+        candidates = self._candidate_keys(keys)
+        matches = (
+            self.matching_keys_for_ext(fmt, keys = candidates, for_save = True)
+            if _is_ext_repr(fmt) else
+            [k for k in candidates if self.fields[k].kind != 'learned' and self.fields[k].can_convert('tensor', fmt)]
+        )
+        return self._resolve_unique_match(matches, f'output format {fmt!r}', hint_fn = hint_fn)
 
     def _map_slots(
         self,

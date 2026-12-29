@@ -10,10 +10,8 @@ from torch.optim import Adam
 from einops import rearrange
 
 import torchvision
-import torchvision.transforms as T
-from torchvision.utils import save_image
 
-from transfusion_pytorch import ModalitySample, Transfusion, print_modality_sample
+from transfusion_pytorch import Generate, ImageCodec, Modality, ModalitySample, TextCodec, Transfusion
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
@@ -45,18 +43,23 @@ class Decoder(Module):
         return ((x + 1) * 0.5).clamp(min = 0., max = 1.)
 
 model = Transfusion(
-    num_text_tokens = 10,
-    dim_latent = 4,
-    modality_default_shape = (14, 14),
-    modality_encoder = Encoder(),
-    modality_decoder = Decoder(),
-    pre_post_transformer_enc_dec = (
-        nn.Conv2d(4, 64, 3, 2, 1),
-        nn.ConvTranspose2d(64, 4, 3, 2, 1, output_padding = 1),
+    text_codec = TextCodec(encode = lambda s: [int(s)], decode = lambda t: ''.join(map(str, t.tolist())), num_tokens = 10),
+    modalities = dict(
+        image = Modality(
+            dim_latent = 4,
+            channel_first = True,
+            default_shape = (14, 14),
+            num_dim = 2,
+            encoder = Encoder(),
+            decoder = Decoder(),
+            pre_post_enc_dec = (
+                nn.Conv2d(4, 64, 3, 2, 1),
+                nn.ConvTranspose2d(64, 4, 3, 2, 1, output_padding = 1),
+            ),
+            add_pos_emb = True,
+            codec = ImageCodec(mode = 'L'),
+        )
     ),
-    add_pos_emb = True,
-    modality_num_dim = 2,
-    channel_first_latent = True,
     transformer = dict(
         dim = 64,
         depth = 4,
@@ -79,8 +82,8 @@ class MnistDataset(Dataset):
 
     def __getitem__(self, idx):
         pil, label = self.mnist[idx]
-        img = (T.PILToTensor()(pil) / 255).float()
-        return ModalitySample.of(tensor(label), img) if IMAGE_AFTER_TEXT else ModalitySample.of(img, tensor(label))
+        img = model.encode(pil)
+        return ModalitySample.of(tensor(label), ('image', img)) if IMAGE_AFTER_TEXT else ModalitySample.of(('image', img), tensor(label))
 
 def cycle(iter_dl):
     while True:
@@ -114,12 +117,9 @@ for step in range(1, NUM_TRAIN_STEPS + 1):
     # eval
 
     if divisible_by(step, SAMPLE_EVERY):
-        one_multimodal_sample = ema_model.sample(max_length = 384)
-        print_modality_sample(one_multimodal_sample)
-
-        image = one_multimodal_sample.first(0, default = None)
-        if image is None:
-            continue
-
-        label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
-        save_image(image.cpu(), str(results_folder / f'{step}.{label_str}.png'))
+        one_digit = Generate('text', min_tokens = 1, max_tokens = 1)
+        if IMAGE_AFTER_TEXT:
+            label, img = ema_model.sample(output_modality = [one_digit, 'image'])
+        else:
+            img, label = ema_model.sample(output_modality = ['image', one_digit])
+        img.save(results_folder / f'{step}.{label}.png')

@@ -12,11 +12,10 @@ from einops.layers.torch import Rearrange
 
 import torchvision
 import torchvision.transforms as T
-from torchvision.utils import save_image
 
 from tqdm import tqdm
 
-from transfusion_pytorch import ModalityBatch, ModalitySample, Transfusion, print_modality_sample
+from transfusion_pytorch import Generate, ImageCodec, Modality, ModalityBatch, ModalitySample, TextCodec, Transfusion
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'mps' if torch.backends.mps.is_available() else 'cpu')
 
@@ -54,7 +53,7 @@ class MnistDataset(Dataset):
     def __getitem__(self, idx):
         pil, label = self.mnist[idx]
         digit_tensor = self.transform(pil)
-        return ModalitySample.of(tensor(label), (digit_tensor / 255).float())
+        return ModalitySample.of(tensor(label), ('image', (digit_tensor / 255).float()))
 
 dataset = MnistDataset()
 
@@ -96,7 +95,7 @@ print('training autoencoder')
 
 with tqdm(total = autoencoder_train_steps) as pbar:
     for _ in range(autoencoder_train_steps):
-        images = next(autoencoder_iter_dl).only(0).to(device)
+        images = next(autoencoder_iter_dl).only('image').to(device)
 
         latents = encoder(images)
         latents = latents.lerp(torch.randn_like(latents), torch.rand_like(latents) * 0.2) # add a bit of noise to latents
@@ -116,13 +115,18 @@ with tqdm(total = autoencoder_train_steps) as pbar:
 # transfusion
 
 model = Transfusion(
-    num_text_tokens = 10,
-    dim_latent = dim_latent,
-    modality_default_shape = (14, 14),
-    modality_encoder = encoder,
-    modality_decoder = decoder,
-    add_pos_emb = True,
-    modality_num_dim = 2,
+    text_codec = TextCodec(encode = lambda s: [int(s)], decode = lambda t: ''.join(map(str, t.tolist())), num_tokens = 10),
+    modalities = dict(
+        image = Modality(
+            dim_latent = dim_latent,
+            default_shape = (14, 14),
+            num_dim = 2,
+            encoder = encoder,
+            decoder = decoder,
+            add_pos_emb = True,
+            codec = ImageCodec(mode = 'L'),
+        )
+    ),
     transformer = dict(
         dim = 64,
         depth = 4,
@@ -165,12 +169,5 @@ with tqdm(total = transfusion_train_steps) as pbar:
         # eval
 
         if divisible_by(step, 500):
-            one_multimodal_sample = model.sample(max_length = 10)
-            print_modality_sample(one_multimodal_sample)
-
-            image = one_multimodal_sample.first(0, default = None)
-            if image is None:
-                continue
-
-            label_str = str(one_multimodal_sample.text[0].item()) if one_multimodal_sample.text.numel() > 0 else 'uncond'
-            save_image(image.cpu().clamp(min = 0., max = 1.), str(results_folder / f'{step}.{label_str}.png'))
+            label, img = model.sample(output_modality = [Generate('text', min_tokens = 1, max_tokens = 1), 'image'])
+            img.save(results_folder / f'{step}.{label}.png')

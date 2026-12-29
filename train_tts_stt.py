@@ -231,7 +231,7 @@ def build_model(
     flash: bool = True,
 ) -> Transfusion:
     return Transfusion(
-        num_text_tokens = len(VOCAB),
+        text_codec = TEXT_CODEC,
         block_causal = True,
         flash = flash,
         prob_uncond = 0.1,
@@ -246,6 +246,7 @@ def build_model(
                 num_dim = 1,
                 add_pos_emb = True,
                 normalize_latent = True,
+                codec = SPEECH_CODEC,
             ),
         ),
         transformer = dict(
@@ -273,19 +274,20 @@ def eval_stt(
     show: int = 0,
 ) -> dict[str, float]:
     exact = word_ok = spk_ok = ed_sum = char_sum = shown = 0
-    prefix = ModalitySample.of(('order', tensor([1, 0]))) if with_order else ModalitySample()
+    prefix = [('order', [1, 0])] if with_order else []
 
     for start in range(0, len(items), eval_batch):
         chunk = items[start : start + eval_batch]
-        outs = model.sample_many(
-            [prefix.add('speech', lm) for _, _, _, lm in chunk],
+        preds = model.sample_many(
+            [[*prefix, ('speech', lm)] for _, _, _, lm in chunk],
+            output_modality = 'text',
             max_length = 24,
             text_temperature = 0.,
             cfg_scale = 1.,
-            return_without_prompt = False,
+            show_pbar = False,
         )
-        for (ref, digit, spk, _), out in zip(chunk, outs):
-            pred = TEXT_CODEC.decode(out.after('speech').text).strip()
+        for (ref, digit, spk, _), pred in zip(chunk, preds):
+            pred = pred.strip()
             pred_spk, pred_word = parse_label(pred, use_speaker)
             exact += int(pred == ref)
             word_ok += int(pred_word == DIGIT_WORDS[digit])
@@ -318,25 +320,28 @@ def eval_tts(
     sd_centroids = {k: torch.stack([mel_summary(lm) for lm in lms]).mean(0) for k, lms in real_by_sd.items()}
 
     specs = [(spk, d) for spk in (('george', 'lucas') if use_speaker else (None,)) for d in range(10)]
-    prefix = ModalitySample.of(('order', tensor([0, 1]))) if with_order else ModalitySample()
-    outs = model.sample_many(
-        [prefix.add('text', TEXT_CODEC.encode(format_label(spk, d))) for spk, d in specs],
+    prefix = [('order', [0, 1])] if with_order else []
+
+    lms = model.sample_many(
+        [[*prefix, ('text', format_label(spk, d))] for spk, d in specs],
+        output_modality = 'speech',
+        output_format = 'tensor',
         max_length = MAX_FRAMES + 16,
         modality_steps = modality_steps,
         text_temperature = 0.,
         cfg_scale = cfg_scale,
-        return_without_prompt = True,
+        show_pbar = False,
     )
 
     rt_items, spec_pairs, dur_errs = [], [], []
     nn_d = nn_sd = 0
 
-    for (spk, d), out in zip(specs, outs):
-        lm = out.cpu().first('speech', default = None)
-        if not exists(lm) or lm.shape[0] < 4:
+    for (spk, d), lm in zip(specs, lms):
+        lm = lm.cpu()
+        if lm.shape[0] < 4:
             continue
 
-        wav = SPEECH_CODEC.decode(lm)
+        wav = model.decode(lm)
         rt_items.append((format_label(spk, d), d, spk or '', wav_to_logmel(wav, trim = False)))
 
         feat = mel_summary(lm)
@@ -347,7 +352,7 @@ def eval_tts(
         dur_errs.append(abs(lm.shape[0] - sum(r.shape[0] for r in ref_lms) / len(ref_lms)))
 
         if with_order:
-            SPEECH_CODEC.save_file(wav, out_dir / (f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'), src = 'wav')
+            model.save(wav, out_dir / (f'tts_{spk}_{DIGIT_WORDS[d]}.wav' if spk else f'tts_{DIGIT_WORDS[d]}.wav'), src = 'wav')
             if spk in (None, 'george'):
                 spec_pairs.append((ref_lms[0], lm))
 
@@ -387,8 +392,8 @@ def evaluate(
         ((1, 0), ('speech', 'text'), 'speech -> text'),
     ):
         outs = model.sample_many(
-            [ModalitySample.of(('order', tensor(perm))) for _ in range(10)],
-            max_length = 96, modality_steps = 16, text_temperature = 0.7, cfg_scale = 1., return_without_prompt = False,
+            [('order', perm) for _ in range(10)],
+            max_length = 96, modality_steps = 16, text_temperature = 0.7, cfg_scale = 1., show_pbar = False,
         )
         hits = sum(int(o.after('order').order == expected) for o in outs)
         print(f'[eval:order] {perm} ({name:14s}): {hits}/10 ({100. * hits / 10:.0f}%)', flush = True)

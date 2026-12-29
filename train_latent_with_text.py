@@ -7,7 +7,7 @@ from torch.nn import Module
 from torch.utils.data import Dataset
 from torch.optim import Adam
 
-from transfusion_pytorch import ImageCodec, TextCodec, Transfusion, print_modality_sample
+from transfusion_pytorch import ImageCodec, Modality, ModalitySample, TextCodec, Transfusion
 
 # hf related
 
@@ -68,18 +68,23 @@ def safe_filename(text: str) -> str:
 # encoder / decoder
 
 model = Transfusion(
-    num_text_tokens = 256,
-    dim_latent = 4,
-    channel_first_latent = True,
-    modality_default_shape = (8, 8),
-    modality_encoder = Encoder(vae),
-    modality_decoder = Decoder(vae),
-    pre_post_transformer_enc_dec = (
-        nn.Conv2d(4, 128, 3, 2, 1),
-        nn.ConvTranspose2d(128, 4, 3, 2, 1, output_padding = 1),
+    text_codec = TextCodec(),
+    modalities = dict(
+        image = Modality(
+            dim_latent = 4,
+            channel_first = True,
+            default_shape = (8, 8),
+            num_dim = 2,
+            encoder = Encoder(vae),
+            decoder = Decoder(vae),
+            pre_post_enc_dec = (
+                nn.Conv2d(4, 128, 3, 2, 1),
+                nn.ConvTranspose2d(128, 4, 3, 2, 1, output_padding = 1),
+            ),
+            add_pos_emb = False,
+            codec = ImageCodec(size = (128, 128)),
+        )
     ),
-    add_pos_emb = False,
-    modality_num_dim = 2,
     reconstruction_loss_weight = 0.1,
     transformer = dict(
         dim = 128,
@@ -91,13 +96,6 @@ model = Transfusion(
 
 ema_model = model.create_ema(0.9)
 
-schema = model.sample_schema(
-    codecs = {
-        'text': TextCodec(num_tokens = 256),
-        0: ImageCodec(size = (128, 128))
-    }
-)
-
 class FlowersDataset(Dataset):
     def __init__(self):
         self.ds = load_dataset("nelorth/oxford-flowers")['train']
@@ -107,7 +105,10 @@ class FlowersDataset(Dataset):
 
     def __getitem__(self, idx):
         row = self.ds[idx]
-        return schema.from_dict({'text': LABELS_TEXT[row['label']], 0: row['image']})
+        return ModalitySample.of(
+            model.encode(LABELS_TEXT[row['label']]),
+            ('image', model.encode(row['image']))
+        )
 
 def cycle(iter_dl):
     while True:
@@ -140,12 +141,5 @@ for step in range(1, 100_000 + 1):
     print(f'{step}: {loss.item():.3f}')
 
     if divisible_by(step, SAMPLE_EVERY):
-        sample = ema_model.sample()
-        print_modality_sample(sample)
-
-        image = sample.first(0, default = None)
-        if image is None:
-            continue
-
-        text = safe_filename(schema.fields['text'].decode(sample.text))
-        schema.fields[0].save_file(image, results_folder / f'{step}.{text}.png')
+        text, img = ema_model.sample(output_modality = ['text', 'image'])
+        img.save(results_folder / f'{step}.{safe_filename(text)}.png')

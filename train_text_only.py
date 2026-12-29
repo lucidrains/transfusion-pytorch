@@ -8,7 +8,6 @@
 # ]
 # ///
 
-import math
 import gzip
 import random
 import tqdm
@@ -16,12 +15,11 @@ import numpy as np
 
 import torch
 from torch.optim import Adam
-from torch import Tensor
 from torch.utils.data import DataLoader, Dataset
 
 from accelerate import Accelerator
 
-from transfusion_pytorch import Transfusion
+from transfusion_pytorch import Generate, TextCodec, Transfusion
 
 # constants
 
@@ -41,9 +39,6 @@ accelerator = Accelerator(gradient_accumulation_steps = GRAD_ACCUM_EVERY)
 
 # helpers
 
-def exists(v):
-    return v is not None
-
 def divisible_by(num, den):
     return (num % den) == 0
 
@@ -52,16 +47,10 @@ def cycle(loader):
         for data in loader:
             yield data
 
-def decode_token(token):
-    return str(chr(max(32, token)))
-
-def decode_tokens(tokens):
-    return "".join(list(map(decode_token, tokens)))
-
 # model
 
 model = Transfusion(
-    num_text_tokens = 256,
+    text_codec = TextCodec(),
     transformer = dict(
         dim = 384,
         depth = 8,
@@ -141,16 +130,15 @@ for i in tqdm.tqdm(range(NUM_BATCHES), mininterval = 10.0, desc = "training", di
 
         unwrapped_model = accelerator.unwrap_model(model)
 
-        inp = random.choice(val_dataset)[:PRIME_LENGTH]
-        inp = inp.to(accelerator.device)
-
-        prime = decode_tokens(inp)
+        inp = random.choice(val_dataset)[:PRIME_LENGTH].to(accelerator.device)
+        prime = unwrapped_model.decode(inp)
         accelerator.print(f"\nprime: {prime}\n")
 
-        prompt = inp[None, ...]
+        generated = unwrapped_model.sample(
+            inp,
+            output_modality = Generate('text', max_tokens = GENERATE_LENGTH - PRIME_LENGTH, allow_eos = False),
+            prepend_sos = False,
+            show_pbar = False,
+        )
 
-        sampled = unwrapped_model.generate_text_only(prompt, GENERATE_LENGTH)
-
-        base_decode_output = decode_tokens(sampled[0])
-
-        accelerator.print(f"\ngenerated: {base_decode_output}\n")
+        accelerator.print(f"\ngenerated: {generated}\n")

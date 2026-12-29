@@ -218,26 +218,22 @@ def evaluate(step):
         f' eos: {sum(has_eos)}/{len(eval_items)}) ==='
     )
 
-    # 2. image answers: 1-digit (16x16) and 2-digit (16x32) decoded together in one batch
+    # 2. image answers: 1-digit (16x16) and 2-digit (16x32) decoded together in one batch (shape predicted via [meta])
 
     image_prompts = [make_prompt(img_a, img_b, IMAGE_ID) for _, _, img_a, img_b in showcase_items]
-    image_samples = ema_model.sample_many(
+    gen_images = ema_model.sample_many(
         image_prompts,
+        output_modality = 0,
         max_length = 48,
         modality_steps = 24,
         text_temperature = 0.,
         cfg_scale = 1.,
-        return_without_prompt = True,
+        show_pbar = False,
     )
 
     sep = torch.full((1, IMAGE_SIZE, 1), 0.25)
 
-    for (a, b, img_a, img_b), sample in zip(showcase_items, image_samples):
-        gen_img = sample.first(0, default = None)
-        if gen_img is None:
-            print(f'  {a} + {b} = {a + b}  (no image)')
-            continue
-
+    for (a, b, img_a, img_b), gen_img in zip(showcase_items, gen_images):
         gen_img = gen_img.cpu()
         strip = torch.cat((img_a, sep, img_b, sep, gen_img), dim = -1) if gen_img.shape[-2] == IMAGE_SIZE else gen_img
 

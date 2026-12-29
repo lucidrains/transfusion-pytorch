@@ -23,6 +23,7 @@ from contextlib import contextmanager, nullcontext
 from itertools import chain
 from functools import partial, lru_cache
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from typing import Any, NamedTuple, Literal
 
 import torch
@@ -173,6 +174,19 @@ from .modality_sample import (
     validate_token_range
 )
 from .codecs import FieldCodec, SampleSchema
+from .sampling import (
+    _StepControl,
+    _has_inline_generate,
+    apply_free_sample_options,
+    build_step_control_masks,
+    encode_raw_batch_for_forward,
+    infer_codec_key,
+    infer_output_modality,
+    normalize_prompt_items,
+    resolve_active_schema,
+    resolve_open_discrete_prompts,
+    run_sampling_program,
+)
 
 from .modality_processing import (
     TorchTyping,
@@ -247,7 +261,8 @@ TimeDist = Distribution | Callable | None
 TimeDistSpec = TimeDist | tuple[TimeDist, ...] | list[TimeDist] | dict[ModalityKey, TimeDist]
 
 RawModalityPositions = list[list[tuple[int, int, int]]]
-SamplePrompt = ModalitySample | list[Any] | Tensor | tuple[int, Tensor] | tuple[str, Tensor] | ModalityItem | Chunk | str | None
+SamplePrompt = Any
+_CODEC_UNSET = object()
 
 class LossBreakdown(NamedTuple):
     total: Scalar
@@ -1227,6 +1242,7 @@ class Modality:
                     self.num_tokens = codec.num_tokens if codec.kind == 'discrete' else None
                     self.dim_latent = codec.dim_latent if codec.kind == 'continuous' else None
                 self.num_dim = default(self.num_dim, codec.num_dim)
+                self.default_shape = default(self.default_shape, codec.default_shape)
                 if self.is_continuous:
                     self.channel_first = default(self.channel_first, codec.channel_first)
 
@@ -1607,39 +1623,49 @@ def sample_discrete_token(
 
     return torch.where(sampled == 0, dmod.eod_id, sampled - 1 + offset)
 
+def _apply_step_mask(logits: Tensor, masks: tuple[Tensor, Tensor], use_second: list[bool]) -> Tensor:
+    first_mask, second_mask = masks
+    row_masks = stack([second_mask if flag else first_mask for flag in use_second], dim = 0)
+    return logits.masked_fill(~row_masks, max_neg_value(logits))
+
 def sample_ar_batch(
     model,
     states: list[_SamplingState],
     logits: Tensor,
     *,
     temperature: float,
-    min_p: float
+    min_p: float,
+    step_control: _StepControl | None = None,
+    text_masks: tuple[Tensor, Tensor] | None = None,
+    meta_masks: tuple[Tensor, Tensor] | None = None
 ) -> tuple[Tensor, list[int]]:
-    # fast path when every state in the batch is decoding text
+    # fast path when every state in the batch is unconstrained text decoding
 
-    if model.num_discrete_modalities == 0 or all(s.phase == 'text' for s in states):
+    if not exists(step_control) and (model.num_discrete_modalities == 0 or all(s.phase == 'text' for s in states)):
         masked = model.mask_non_discrete_logits(logits)
         sampled = sample_text_token(masked, temperature, min_p)
         return sampled, rearrange(sampled, 'b 1 -> b').tolist()
 
-    # bucket text + each (causal discrete modality, allow_eod) so every group runs one batched kernel
-    # and the entire batch pays only one D2H `.tolist()` sync per token
+    # bucket text, meta shape prediction, and each (causal discrete modality, allow_eod)
 
     device = logits.device
     text_idx: list[int] = []
+    meta_idx: list[int] = []
     disc_buckets: dict[tuple[type, ModalityKey, bool], list[int]] = defaultdict(list)
 
     for i, s in enumerate(states):
         if s.phase == 'text':
             text_idx.append(i)
-            continue
-
-        allow_eod = not exists(s.discrete_target_len) and len(s.discrete_tokens) > 0
-        disc_buckets[(type(s.curr_discrete_key), s.curr_discrete_key, allow_eod)].append(i)
+        elif s.phase == 'meta':
+            meta_idx.append(i)
+        else:
+            min_toks = step_control.min_tokens if (exists(step_control) and step_control.target_kind == 'discrete') else (0 if s.discrete_prefix_len > 0 else 1)
+            allow_eod = not exists(s.discrete_target_len) and (len(s.discrete_tokens) >= min_toks)
+            disc_buckets[(type(s.curr_discrete_key), s.curr_discrete_key, allow_eod)].append(i)
 
     # fast path when every state shares one (discrete modality, allow_eod) bucket
 
-    if not text_idx and len(disc_buckets) == 1:
+    if not text_idx and not meta_idx and len(disc_buckets) == 1:
         ((_, key, allow_eod),) = disc_buckets.keys()
         dmod = model.get_discrete_modality_info(key)
         sampled = sample_discrete_token(logits, dmod, allow_eod = allow_eod, temperature = temperature, min_p = min_p)
@@ -1649,7 +1675,19 @@ def sample_ar_batch(
 
     if text_idx:
         idx_t = tensor(text_idx, device = device, dtype = torch.long)
-        masked = model.mask_non_discrete_logits(logits.index_select(0, idx_t))
+        sub_logits = logits.index_select(0, idx_t)
+        masked = (
+            _apply_step_mask(sub_logits, text_masks, [states[i].num_text_tokens >= step_control.min_tokens for i in text_idx])
+            if exists(step_control) and exists(text_masks) else
+            model.mask_non_discrete_logits(sub_logits)
+        )
+        sampled.index_copy_(0, idx_t, sample_text_token(masked, temperature, min_p))
+
+    if meta_idx:
+        assert exists(step_control) and exists(meta_masks)
+        idx_t = tensor(meta_idx, device = device, dtype = torch.long)
+        sub_logits = logits.index_select(0, idx_t)
+        masked = _apply_step_mask(sub_logits, meta_masks, [states[i].meta_tokens >= step_control.max_meta_tokens for i in meta_idx])
         sampled.index_copy_(0, idx_t, sample_text_token(masked, temperature, min_p))
 
     for (_, key, allow_eod), idxs in disc_buckets.items():
@@ -3357,6 +3395,7 @@ class EmbeddedChunks(NamedTuple):
     c_token_locs: list[tuple[int, int, int, ModalityKey]]
     num_cont: int
     next_rot: int
+    open_discrete: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None
 
 def to_device_if_exists(t: Tensor | None, device, keep: bool = True) -> Tensor | None:
     return t.to(device) if (keep and exists(t)) else None
@@ -3424,6 +3463,7 @@ class PrefilledContext:
     uncond_sample: ModalitySample | None = None
     pre_forced_logits: Tensor | None = None
     is_done: bool = False                  # whether generation terminated (e.g. sampled [eos])
+    open_discrete: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None # (key, target_shape, prefix_len) when trailing discrete prompt is unclosed (no [eod])
 
     @property
     def uncond_cache(self) -> Tensor | None:
@@ -3549,6 +3589,9 @@ class _SamplingState:
     discrete_tokens: list[int] | None = None # unshifted discrete tokens collected so far
     discrete_shape: tuple[int, ...] | None = None # target shape for shaped discrete modality decoding
     discrete_target_len: int | None = None # target token count when shaped
+    discrete_prefix_len: int = 0 # prefix token count when continuing an unclosed discrete prompt
+    generated_discrete_suffix: tuple[ModalityKey, Tensor] | None = None # newly generated suffix when merged into prompt discrete item
+    meta_tokens: int = 0 # count of shape meta chars emitted in `phase == 'meta'`
     needs_finalize_discrete: bool = False # whether final discrete token must be committed before [eod]
     num_tokens: int = 0 # total decoded tokens, for the max length budget
     num_modalities: int = 0 # completed modalities generated in this call, for `max_modalities`
@@ -3588,6 +3631,7 @@ class _SamplingState:
         self.discrete_tokens = None
         self.discrete_shape = None
         self.discrete_target_len = None
+        self.discrete_prefix_len = 0
         self.needs_finalize_discrete = False
 
     @property
@@ -3615,16 +3659,25 @@ class _SamplingState:
         last_cid = int(ctx.cache_chunk_ids[-1].item()) if has_cids else max(0, n_chunks - 1)
         next_cid = max(n_chunks, last_cid + 1)
 
-        if ctx.chunk_metas and ctx.chunk_metas[-1].kind not in ('text', 'sos', 'forced'):
+        open_disc = ctx.open_discrete
+        if exists(open_disc):
+            curr_cid = last_cid
+        elif ctx.chunk_metas and ctx.chunk_metas[-1].kind not in ('text', 'sos', 'forced'):
             curr_cid, next_cid = next_cid, next_cid + 1
         else:
             curr_cid = last_cid
+
+        init_phase = 'done' if ctx.is_done else ('discrete' if exists(open_disc) else 'text')
+        d_key = open_disc[0] if exists(open_disc) else None
+        d_shape = open_disc[1] if exists(open_disc) else None
+        d_pref = open_disc[2] if exists(open_disc) else 0
+        d_target_len = (max(0, math.prod(d_shape) - d_pref) if exists(d_shape) else None) if exists(open_disc) else None
 
         return cls(
             sample = sample,
             curr_seq = last_part if is_tensor(last_part) else torch.empty((0,), device = device, dtype = torch.long),
             last_token = atleast_1d(last_part[-1]) if last_text_len > 0 else None,
-            phase = 'done' if ctx.is_done else 'text',
+            phase = init_phase,
             batch_idx = batch_idx,
             prefilled = ctx.strip_forced_prefix(),
             cache = ctx.cache.to(device),
@@ -3641,6 +3694,11 @@ class _SamplingState:
             prompt_last_text_len = last_text_len,
             tokens_seen = ctx.tokens_seen,
             num_past_modalities = ctx.num_past_modalities,
+            curr_discrete_key = d_key,
+            discrete_tokens = [] if exists(open_disc) else None,
+            discrete_shape = d_shape,
+            discrete_target_len = d_target_len,
+            discrete_prefix_len = d_pref,
             is_done = ctx.is_done,
             last_logits = ctx.last_logits[0].to(device),
             prompt_context_time = ctx.context_time
@@ -4719,6 +4777,48 @@ class Transfusion(Module):
         """ Build a `SampleSchema` derived from this model's registered modalities, optionally merging custom codecs. """
         return SampleSchema.from_model(self, codecs = codecs, strict = strict)
 
+    def register_codec(self, key: ModalityKey, codec: FieldCodec) -> Transfusion:
+        """ Attach or replace a `FieldCodec` for `'text'` or any registered modality (e.g. after loading a checkpoint). """
+        assert isinstance(codec, FieldCodec), f'codec for {key!r} must be a FieldCodec, received {type(codec).__name__}'
+        if key == TEXT_KEY:
+            assert self.num_text_tokens > 0, "cannot attach a 'text' codec when `num_text_tokens == 0`"
+            assert not exists(codec.kind) or codec.kind == 'text', f'text codec must have kind="text" (or None), received {codec.kind!r}'
+        else:
+            self.resolve_modality_key(key)
+        self._codecs[key] = codec
+        self._cached_default_schema = None
+        return self
+
+    def _unpack_codec_call(self, key_or_item, value, *, op: str, schema = None, to = None, save_path = None) -> tuple[ModalityKey, Any]:
+        if value is not _CODEC_UNSET:
+            return key_or_item, value
+        if isinstance(key_or_item, tuple) and len(key_or_item) >= 2 and is_modality_key(key_or_item[0]):
+            return key_or_item[0], key_or_item[1]
+        return infer_codec_key(self, key_or_item, op = op, schema = schema, to = to, save_path = save_path), key_or_item
+
+    def _codec_for(self, key: ModalityKey, schema: SampleSchema | None) -> FieldCodec:
+        return resolve_active_schema(self, schema = schema, fallback = True)[key]
+
+    def encode(self, key_or_item, value = _CODEC_UNSET, *, src: str | None = None, schema: SampleSchema | None = None) -> Tensor:
+        key, val = self._unpack_codec_call(key_or_item, value, op = 'encode', schema = schema)
+        return self._codec_for(key, schema).encode(val, src = src)
+
+    def decode(self, key_or_item, value = _CODEC_UNSET, *, to: str | None = None, schema: SampleSchema | None = None) -> Any:
+        key, val = self._unpack_codec_call(key_or_item, value, op = 'decode', schema = schema)
+        return self._codec_for(key, schema).decode(val, to = to)
+
+    def convert(self, key_or_item, value = _CODEC_UNSET, *, to: str, src: str | None = None, schema: SampleSchema | None = None) -> Any:
+        key, val = self._unpack_codec_call(key_or_item, value, op = 'convert', schema = schema, to = to)
+        return self._codec_for(key, schema).convert(val, to = to, src = src)
+
+    def save(self, key_or_item, value_or_path, path = _CODEC_UNSET, *, src: str | None = None, schema: SampleSchema | None = None) -> Path:
+        if isinstance(key_or_item, ModalitySample):
+            assert path is _CODEC_UNSET, '`model.save(sample, directory)` takes two positional arguments'
+            return resolve_active_schema(self, schema = schema, fallback = True).save(key_or_item, value_or_path)
+        val_arg, out_path = (value_or_path, path) if path is not _CODEC_UNSET else (_CODEC_UNSET, value_or_path)
+        key, val = self._unpack_codec_call(key_or_item, val_arg, op = 'save', schema = schema, save_path = out_path)
+        return self._codec_for(key, schema).save_file(val, out_path, src = src)
+
     def create_dataloader(
         self,
         *args,
@@ -4758,13 +4858,19 @@ class Transfusion(Module):
                 'sample',
                 'sample_one',
                 'sample_many',
+                'sample_next',
+                'sample_next_many',
                 'prefill',
                 'prefill_many',
                 'extend_prefill',
                 'extend_prefill_many',
                 'forward_learned_tokens',
                 'generate_text_only',
-                'generate_modality_only'
+                'generate_modality_only',
+                'encode',
+                'decode',
+                'convert',
+                'save',
             ),
             **ema_kwargs
         )
@@ -4814,11 +4920,18 @@ class Transfusion(Module):
 
         return sample, forced_modality_id, forced_modality_shape
 
-    def prepare_prompt_parts(self, prompt: SamplePrompt) -> ModalitySample:
+    def prepare_prompt_parts(
+        self,
+        prompt: SamplePrompt,
+        *,
+        open_last_discrete: bool = False,
+        open_discrete_shape: tuple[int, ...] | None = None,
+        schema: SampleSchema | None = None
+    ) -> ModalitySample:
         """ normalize, encode, and frame prompt items without prepending [sos] """
 
         device = self.device
-        raw_parts = self._normalize_raw_prompt_parts(prompt)
+        raw_parts = self._normalize_raw_prompt_parts(prompt, schema = schema)
 
         def is_text_with_edge_token(item, token_id, edge):
             inner = item.item if isinstance(item, Chunk) else item
@@ -4874,12 +4987,21 @@ class Transfusion(Module):
 
             if kind == 'discrete':
                 dmod = self.get_discrete_modality_info(target)
+                is_open_tail = open_last_discrete and ind == len(raw_parts) - 1
                 enc_in = self._encode_prompt_item('discrete', raw_tensor, target)
-                tokens = validate_discrete_tokens(enc_in, dmod).to(device)
+                tokens = validate_discrete_tokens(enc_in, dmod, check_ndim = not is_open_tail).to(device)
                 discrete_item = (dmod.key, tokens, loss_weight) if exists(loss_weight) else (dmod.key, tokens)
-                shape_str = join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None
-                prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
-                append_framed(discrete_item, dmod.sod_id, dmod.eod_id, prefix.to(device), suffix.to(device), not_attended)
+                if is_open_tail:
+                    eff_shape = default(open_discrete_shape, dmod.default_shape)
+                    shape_str = join([*map(str, eff_shape)], ',') if exists(eff_shape) else None
+                    prefix, _ = get_cached_discrete_frame(self, dmod, shape_str)
+                    if not (len(prepared) > 0 and is_text_with_edge_token(prepared[-1], dmod.sod_id, -1)):
+                        prepared.append((prefix.to(device), False) if not_attended else prefix.to(device))
+                    prepared.append(maybe_rewrap(discrete_item))
+                else:
+                    shape_str = join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None
+                    prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
+                    append_framed(discrete_item, dmod.sod_id, dmod.eod_id, prefix.to(device), suffix.to(device), not_attended)
                 continue
 
             modality_id = target
@@ -4911,30 +5033,37 @@ class Transfusion(Module):
     def _finalize_prompt_sample(
         self,
         prepared: ModalitySample,
-        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None
+        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None,
+        *,
+        prepend_sos: bool = True
     ) -> tuple[ModalitySample, ModalityKey | None, tuple[int, ...] | None]:
-        sample = concat_contiguous_text([tensor([self.sos_id], device = self.device), *prepared])
+        parts = [tensor([self.sos_id], device = self.device), *prepared] if prepend_sos else list(prepared)
+        sample = concat_contiguous_text(parts) if parts else []
+        if not sample:
+            _, _, forced_tokens, _ = self._resolve_forced_tokens(force_modality_at_start)
+            assert exists(forced_tokens), 'prompt cannot be empty when `prepend_sos = False` and no modality is forced'
+            sample = [forced_tokens]
+            forced_id, forced_shape = parse_forced_modality_at_start(force_modality_at_start)
+            return sample, forced_id, forced_shape
         return self.maybe_force_modality_at_start(sample, force_modality_at_start)
 
     def prepare_prompt_sample(
         self,
         prompt: SamplePrompt,
-        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None
+        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None,
+        *,
+        prepend_sos: bool = True,
+        schema: SampleSchema | None = None
     ) -> tuple[ModalitySample, ModalityKey | None, tuple[int, ...] | None]:
         """ normalize a prompt into a full sample of [sos] + prompt parts, with any forced modality at start, returning the forced modality type and shape """
-        return self._finalize_prompt_sample(self.prepare_prompt_parts(prompt), force_modality_at_start)
+        return self._finalize_prompt_sample(self.prepare_prompt_parts(prompt, schema = schema), force_modality_at_start, prepend_sos = prepend_sos)
 
-    def _normalize_raw_prompt_parts(self, prompt: SamplePrompt) -> list[Any]:
+    def _normalize_raw_prompt_parts(self, prompt: SamplePrompt, *, schema: SampleSchema | None = None) -> list[Any]:
         if not exists(prompt):
             return []
-        if isinstance(prompt, ModalitySample):
-            assert not prompt.has_raw, (
-                'prompt ModalitySample contains unencoded raw payload(s); call `prompt.encode(schema)` before prompting the model'
-            )
+        if isinstance(prompt, ModalitySample) and not prompt.has_raw:
             return list(prompt)
-        if isinstance(prompt, list):
-            return [part for part in prompt if exists(part)]
-        return [prompt]
+        return normalize_prompt_items(self, prompt, schema = schema, allow_generate = False)
 
     def _apply_batched_enc_dec(self, fn: Module, x: Tensor) -> Tensor:
         return fn(x) if self.modality_encoder_decoder_requires_batch_dim else stack([fn(el) for el in x])
@@ -5010,7 +5139,9 @@ class Transfusion(Module):
         skip_non_attended_learned: bool = False,
         rules_cpu: Tensor | None = None,
         user_chunk_mask: Tensor | None = None,
-        prefix_metas: list[ChunkMeta] | None = None
+        prefix_metas: list[ChunkMeta] | None = None,
+        open_last_discrete: bool = False,
+        open_discrete_shape: tuple[int, ...] | None = None
     ) -> EmbeddedChunks:
         device = self.device
         eff_rules = default(rules_cpu, self._effective_attn_rules_cpu())
@@ -5018,6 +5149,7 @@ class Transfusion(Module):
         embed_chunks, time_chunks, mod_mask_chunks, rot_chunks, mod_id_chunks, chunk_id_chunks, role_chunks, exp_id_chunks = ([] for _ in range(8))
         chunk_metas, chunk_rot_ends, p_chunks, c_token_locs = [], [], [], []
         offset, rot, num_cont, next_cid, next_uid = 0, start_rot, 0, start_chunk_id, start_user_idx
+        open_discrete_meta: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None
 
         def emit(emb: Tensor, *, time_val: float | Tensor, is_mod: bool, rot_span: Tensor, mod_id: int, cid: int, role: int, rot_advance: int, expert_id: int = 0):
             nonlocal offset, rot
@@ -5136,15 +5268,24 @@ class Transfusion(Module):
 
             if kind == 'discrete':
                 dmod = self.get_discrete_modality_info(target)
+                is_open_tail = open_last_discrete and idx == len(parsed_parts) - 1
                 enc_in = self._encode_prompt_item('discrete', raw_tensor, target, run_encoders = run_encoders)
-                tokens = validate_discrete_tokens(enc_in, dmod).to(device)
-                shape_str = join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None
+                tokens = validate_discrete_tokens(enc_in, dmod, check_ndim = not is_open_tail).to(device)
+                eff_open_shape = default(open_discrete_shape, dmod.default_shape) if is_open_tail else None
+                shape_str = (
+                    (join([*map(str, eff_open_shape)], ',') if exists(eff_open_shape) else None)
+                    if is_open_tail else
+                    (join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None)
+                )
                 prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
                 shifted = tokens.reshape(-1).long() + dmod.token_offset
                 role = chunk_token_role('discrete', self_attn_rule(eff_rules, mod_id), not_attended)
                 emit_text(pf.pref_frames.get(idx, prefix), mod_id, cid, role, apply_null = False)
                 emit_text(shifted, mod_id, cid, role, apply_null = False, expert_id = self.attn_mod_to_expert[mod_id])
-                emit_text(pf.suff_frames.get(idx, suffix), mod_id, cid, role, apply_null = False)
+                if is_open_tail:
+                    open_discrete_meta = (dmod.key, eff_open_shape, int(shifted.numel()))
+                else:
+                    emit_text(pf.suff_frames.get(idx, suffix), mod_id, cid, role, apply_null = False)
                 chunk_rot_ends.append(rot)
                 continue
 
@@ -5199,7 +5340,7 @@ class Transfusion(Module):
 
         return EmbeddedChunks(
             toks, times_out, is_mod_out, rot_out, mod_ids_out, cids_out, roles_out, exps_out,
-            chunk_metas, chunk_rot_ends, p_chunks, c_token_locs, num_cont, rot
+            chunk_metas, chunk_rot_ends, p_chunks, c_token_locs, num_cont, rot, open_discrete_meta
         )
 
     def _run_chunked_transformer(
@@ -5319,7 +5460,8 @@ class Transfusion(Module):
                 pre_forced_logits = pre_forced_logits, context_time = ctx_t,
                 cache_mod_ids = all_mids, cache_chunk_ids = all_cids, cache_roles = all_roles,
                 chunk_metas = tuple(all_metas), chunk_rot_ends = all_rot_ends,
-                uncond = uncond, uncond_sample = uncond_sample
+                uncond = uncond, uncond_sample = uncond_sample,
+                open_discrete = chunks.open_discrete
             )
 
         results = []
@@ -5363,7 +5505,11 @@ class Transfusion(Module):
         cache_uncond: bool = False,
         uncond_prompts: list[SamplePrompt] | SamplePrompt | None = None,
         context_time: float = 1.,
-        attn_rules = None
+        attn_rules = None,
+        prepend_sos: bool = True,
+        open_last_discrete: bool | list[bool] = False,
+        open_discrete_shape: tuple[int, ...] | list[tuple[int, ...] | None] | None = None,
+        schema: SampleSchema | None = None
     ) -> list[PrefilledContext]:
         """ encode a batch of multimodal prompts in one forward pass and return reusable `PrefilledContext`s """
 
@@ -5372,24 +5518,35 @@ class Transfusion(Module):
             return []
 
         u_list = normalize_batch_arg(uncond_prompts, len(prompts), 'uncond_prompts')
+        open_list = normalize_batch_arg(open_last_discrete, len(prompts), 'open_last_discrete')
+        shape_list = normalize_batch_arg(open_discrete_shape, len(prompts), 'open_discrete_shape')
         eff_rules = self._effective_attn_rules_cpu(attn_rules)
         embed_kw = dict(
-            prepend_sos = True, force_modality_at_start = force_modality_at_start,
+            prepend_sos = prepend_sos, force_modality_at_start = force_modality_at_start,
             context_time = context_time, skip_non_attended_learned = True, rules_cpu = eff_rules,
             run_encoders = False
         )
 
         cond_list, samples, uncond_ec_list, uncond_samples = [], [], [], []
-        for prompt, u_prompt in zip(prompts, u_list):
-            prepared = self.prepare_prompt_parts(prompt)
-            sample, _, _ = self._finalize_prompt_sample(prepared, force_modality_at_start)
-            cond = self._embed_chunked_parts(prepared, null_text = False, **embed_kw)
+        for prompt, u_prompt, is_open, open_sh in zip(prompts, u_list, open_list, shape_list):
+            prepared = self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, schema = schema)
+            sample, _, _ = self._finalize_prompt_sample(prepared, force_modality_at_start, prepend_sos = prepend_sos)
+            cond = self._embed_chunked_parts(
+                prepared, null_text = False,
+                open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
+            )
             if exists(u_prompt):
-                u_prep = self.prepare_prompt_parts(u_prompt)
-                uncond_ec = self._embed_chunked_parts(u_prep, null_text = False, **embed_kw)
-                u_sample = self._finalize_prompt_sample(u_prep, force_modality_at_start)[0]
+                u_prep = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, schema = schema)
+                uncond_ec = self._embed_chunked_parts(
+                    u_prep, null_text = False,
+                    open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
+                )
+                u_sample = self._finalize_prompt_sample(u_prep, force_modality_at_start, prepend_sos = prepend_sos)[0]
             else:
-                uncond_ec = self._embed_chunked_parts(prepared, null_text = True, **embed_kw) if cache_uncond else None
+                uncond_ec = self._embed_chunked_parts(
+                    prepared, null_text = True,
+                    open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
+                ) if cache_uncond else None
                 u_sample = None
             cond_list.append(cond)
             samples.append(sample)
@@ -5413,7 +5570,11 @@ class Transfusion(Module):
         cache_uncond: bool = False,
         uncond_prompt: SamplePrompt = None,
         context_time: float = 1.,
-        attn_rules = None
+        attn_rules = None,
+        prepend_sos: bool = True,
+        open_last_discrete: bool = False,
+        open_discrete_shape: tuple[int, ...] | None = None,
+        schema: SampleSchema | None = None
     ) -> PrefilledContext:
         """ encode a multimodal prompt and precompute its reusable transformer kv cache """
 
@@ -5423,7 +5584,11 @@ class Transfusion(Module):
             cache_uncond = cache_uncond,
             uncond_prompts = [uncond_prompt] if exists(uncond_prompt) else None,
             context_time = context_time,
-            attn_rules = attn_rules
+            attn_rules = attn_rules,
+            prepend_sos = prepend_sos,
+            open_last_discrete = open_last_discrete,
+            open_discrete_shape = open_discrete_shape,
+            schema = schema
         )[0]
 
     def _prefill_uncond_histories(self, histories: list[ModalitySample], context_times: list[float], eff_rules: Tensor) -> list[PrefilledContext]:
@@ -5454,7 +5619,10 @@ class Transfusion(Module):
         force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None = None,
         cache_uncond: bool | list[bool] | None = None,
         uncond_prompts: list[SamplePrompt] | SamplePrompt | None = None,
-        attn_rules = None
+        attn_rules = None,
+        open_last_discrete: bool | list[bool] = False,
+        open_discrete_shape: tuple[int, ...] | list[tuple[int, ...] | None] | None = None,
+        schema: SampleSchema | None = None
     ) -> list[PrefilledContext]:
         """ incrementally extend a batch of `PrefilledContext`s in one batched forward pass """
 
@@ -5465,6 +5633,8 @@ class Transfusion(Module):
         p_list = normalize_batch_arg(prompts, n, 'prompts')
         u_list = normalize_batch_arg(uncond_prompts, n, 'uncond_prompts')
         cu_list = normalize_batch_arg(cache_uncond, n, 'cache_uncond')
+        open_list = normalize_batch_arg(open_last_discrete, n, 'open_last_discrete')
+        shape_list = normalize_batch_arg(open_discrete_shape, n, 'open_discrete_shape')
         forced_id, _, forced_tokens, _ = self._resolve_forced_tokens(force_modality_at_start)
 
         eff_rules = self._effective_attn_rules_cpu(attn_rules)
@@ -5473,7 +5643,7 @@ class Transfusion(Module):
         uncond_only: list[tuple[int, PrefilledContext, EmbeddedChunks, ModalitySample]] = []
         need_fresh_uncond: list[int] = []
 
-        def embed_kw_for(pre: PrefilledContext) -> dict:
+        def embed_kw_for(pre: PrefilledContext, is_open: bool, open_sh: tuple[int, ...] | None) -> dict:
             return dict(
                 prepend_sos = False, force_modality_at_start = force_modality_at_start,
                 context_time = pre.context_time,
@@ -5482,15 +5652,17 @@ class Transfusion(Module):
                 start_rot = pre.tokens_seen,
                 skip_non_attended_learned = True, rules_cpu = eff_rules,
                 run_encoders = False,
-                prefix_metas = list(pre.chunk_metas)
+                prefix_metas = list(pre.chunk_metas),
+                open_last_discrete = is_open,
+                open_discrete_shape = open_sh
             )
 
         def append_forced(parts: list[Any]) -> list[Any]:
             return [*parts, forced_tokens] if exists(forced_tokens) else parts
 
-        def prep_u_prompt(ctx: PrefilledContext, u_prompt) -> tuple[EmbeddedChunks, ModalitySample]:
-            u_extra = self.prepare_prompt_parts(u_prompt)
-            u_ec = self._embed_chunked_parts(u_extra, null_text = False, **embed_kw_for(ctx.as_uncond_prefix()))
+        def prep_u_prompt(ctx: PrefilledContext, u_prompt, is_open: bool, open_sh: tuple[int, ...] | None) -> tuple[EmbeddedChunks, ModalitySample]:
+            u_extra = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, schema = schema)
+            u_ec = self._embed_chunked_parts(u_extra, null_text = False, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh))
             u_base = (
                 ctx.uncond_sample if exists(ctx.uncond_sample) else
                 ctx.sample if not exists(ctx.uncond) else
@@ -5498,13 +5670,13 @@ class Transfusion(Module):
             )
             return u_ec, concat_contiguous_text([*u_base, *append_forced(u_extra)])
 
-        for ind, (ctx, prompt, u_prompt, cu) in enumerate(zip(prefilled_list, p_list, u_list, cu_list)):
-            extra_parts = self.prepare_prompt_parts(prompt) if exists(prompt) else []
-            cond = self._embed_chunked_parts(extra_parts, null_text = False, **embed_kw_for(ctx)) if (extra_parts or exists(forced_id)) else None
+        for ind, (ctx, prompt, u_prompt, cu, is_open, open_sh) in enumerate(zip(prefilled_list, p_list, u_list, cu_list, open_list, shape_list)):
+            extra_parts = self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, schema = schema) if exists(prompt) else []
+            cond = self._embed_chunked_parts(extra_parts, null_text = False, **embed_kw_for(ctx, is_open, open_sh)) if (extra_parts or exists(forced_id)) else None
 
             if not exists(cond) or cond.tokens.shape[0] == 0:
                 if exists(u_prompt):
-                    u_ec, u_samp = prep_u_prompt(ctx, u_prompt)
+                    u_ec, u_samp = prep_u_prompt(ctx, u_prompt, is_open, open_sh)
                     if u_ec.tokens.shape[0] > 0:
                         uncond_only.append((ind, ctx.as_uncond_prefix(), u_ec, u_samp))
                 elif cu is True and not exists(ctx.uncond):
@@ -5517,9 +5689,9 @@ class Transfusion(Module):
 
             full_extra = append_forced(extra_parts)
             if exists(u_prompt):
-                uncond_ec, u_sample = prep_u_prompt(ctx, u_prompt)
+                uncond_ec, u_sample = prep_u_prompt(ctx, u_prompt, is_open, open_sh)
             else:
-                uncond_ec = self._embed_chunked_parts(extra_parts, null_text = True, **embed_kw_for(ctx.as_uncond_prefix())) if extend_uncond else None
+                uncond_ec = self._embed_chunked_parts(extra_parts, null_text = True, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh)) if extend_uncond else None
                 u_sample = (
                     concat_contiguous_text([*ctx.uncond_sample, *(null_text_tokens(it, self.null_text_id) for it in full_extra)])
                     if exists(ctx.uncond_sample) else None
@@ -5575,7 +5747,10 @@ class Transfusion(Module):
         force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None = None,
         cache_uncond: bool | None = None,
         uncond_prompt: SamplePrompt = None,
-        attn_rules = None
+        attn_rules = None,
+        open_last_discrete: bool = False,
+        open_discrete_shape: tuple[int, ...] | None = None,
+        schema: SampleSchema | None = None
     ) -> PrefilledContext:
         """ incrementally extend an existing PrefilledContext without recomputing the prefix kv cache """
 
@@ -5585,7 +5760,10 @@ class Transfusion(Module):
             force_modality_at_start = force_modality_at_start,
             cache_uncond = cache_uncond,
             uncond_prompts = [uncond_prompt] if exists(uncond_prompt) else None,
-            attn_rules = attn_rules
+            attn_rules = attn_rules,
+            open_last_discrete = open_last_discrete,
+            open_discrete_shape = open_discrete_shape,
+            schema = schema
         )[0]
 
     def forward_learned_tokens(
@@ -5785,7 +5963,9 @@ class Transfusion(Module):
     @torch.no_grad()
     def decode_modalities(
         self,
-        samples: ModalitySample | list[ModalitySample]
+        samples: ModalitySample | list[ModalitySample],
+        *,
+        skip_discrete_decode: bool = False
     ) -> ModalitySample | list[ModalitySample]:
         """ post process the sampled modalities, running them through the modality decoders if they exist """
 
@@ -5803,18 +5983,19 @@ class Transfusion(Module):
                     standardize_bare_float = (mod.modality_type == 0 and ext_key == 0)
                 )
 
-        for dmod in self.get_all_discrete_modality_info():
-            if not exists(dmod.decoder):
-                continue
+        if not skip_discrete_decode:
+            for dmod in self.get_all_discrete_modality_info():
+                if not exists(dmod.decoder):
+                    continue
 
-            with temp_eval(dmod.decoder):
-                samples = apply_fn_modality_type(
-                    dmod.decoder,
-                    samples,
-                    modality_type = dmod.key,
-                    requires_batch_dim = self.modality_encoder_decoder_requires_batch_dim,
-                    standardize_bare_float = False
-                )
+                with temp_eval(dmod.decoder):
+                    samples = apply_fn_modality_type(
+                        dmod.decoder,
+                        samples,
+                        modality_type = dmod.key,
+                        requires_batch_dim = self.modality_encoder_decoder_requires_batch_dim,
+                        standardize_bare_float = False
+                    )
 
         return to_named_modality_items(samples)
 
@@ -5823,7 +6004,8 @@ class Transfusion(Module):
         items: list | ModalitySample,
         *,
         num_prompt_parts: int | None = None,
-        prompt_last_text_len: int = 0
+        prompt_last_text_len: int = 0,
+        schema: SampleSchema | None = None
     ) -> ModalitySample:
         return ModalitySample(
             items,
@@ -5832,7 +6014,7 @@ class Transfusion(Module):
             num_prompt_parts = num_prompt_parts,
             prompt_last_text_len = prompt_last_text_len,
             is_sampled_output = True,
-            schema = self._default_schema()
+            schema = default(schema, self._default_schema())
         )
 
     def _finalize_samples(
@@ -5841,19 +6023,21 @@ class Transfusion(Module):
         *,
         return_unprocessed_modalities: bool,
         batched: bool | None = None,
-        sample_metas: list[tuple[int | None, int]] | tuple[int | None, int] | None = None
+        sample_metas: list[tuple[int | None, int]] | tuple[int | None, int] | None = None,
+        skip_discrete_decode: bool = False,
+        schema: SampleSchema | None = None
     ):
         is_batch = batched if exists(batched) else (isinstance(samples, list) and len(samples) > 0 and isinstance(samples[0], (list, ModalitySample)))
         samples = self.denormalize_modalities(samples)
-        named = to_named_modality_items(samples) if return_unprocessed_modalities else self.decode_modalities(samples)
+        named = to_named_modality_items(samples) if return_unprocessed_modalities else self.decode_modalities(samples, skip_discrete_decode = skip_discrete_decode)
         if is_batch:
             metas = sample_metas if exists(sample_metas) else [(None, 0)] * len(named)
             return [
-                self._wrap_sampled(sample, num_prompt_parts = n_p, prompt_last_text_len = p_len)
+                self._wrap_sampled(sample, num_prompt_parts = n_p, prompt_last_text_len = p_len, schema = schema)
                 for sample, (n_p, p_len) in zip(named, metas)
             ]
         n_p, p_len = sample_metas if exists(sample_metas) else (None, 0)
-        return self._wrap_sampled(named, num_prompt_parts = n_p, prompt_last_text_len = p_len)
+        return self._wrap_sampled(named, num_prompt_parts = n_p, prompt_last_text_len = p_len, schema = schema)
 
     def _sample_init_noise(self, mod: ModalityInfo, modality_shape: tuple[int, ...], init_modality_noise: Tensor | None, target_dtype: torch.dtype) -> Tensor:
         modality_length = math.prod(modality_shape)
@@ -5888,8 +6072,16 @@ class Transfusion(Module):
         max_modalities: int | None = None,
         max_text_tokens: int | None = None,
         return_only_generated: bool = False,
-        return_prefilled: bool = False
-    ) -> ModalitySample | Tensor | tuple[ModalitySample, PrefilledContext]:
+        return_prefilled: bool = False,
+        output_modality: Any = None,
+        output_format: str | None = None,
+        save_to: Any = None,
+        continue_modality: bool | Literal['auto'] = 'auto',
+        include_prompt: bool = False,
+        prepend_sos: bool = True,
+        schema: SampleSchema | None = None,
+        codecs: dict[ModalityKey, FieldCodec] | None = None
+    ) -> Any:
 
         validate_sampling_args(
             commit_context_time, max_modalities, max_text_tokens,
@@ -5897,8 +6089,18 @@ class Transfusion(Module):
             return_only_generated = return_only_generated
         )
         device = self.device
+        active_schema = resolve_active_schema(self, schema = schema, codecs = codecs)
+        if not exists(force_modality_at_start):
+            output_modality = infer_output_modality(
+                self, [prompt],
+                output_modality = output_modality,
+                output_format = output_format,
+                save_to = save_to,
+                schema = active_schema,
+            )
+        is_targeted = exists(output_modality) or _has_inline_generate(prompt)
 
-        if self.num_text_tokens == 0 and self.num_discrete_modalities == 0:
+        if not is_targeted and self.num_text_tokens == 0 and self.num_discrete_modalities == 0:
             assert not return_prefilled, '`return_prefilled` is not supported when `num_text_tokens == 0` and `num_discrete_modalities == 0`'
             logger.warning('you have `num_text_tokens` set to 0, so `sample` will be forwarded to `generate_modality_only(batch_size: int, modality_type: int | str)` method')
             forced_modality_id, forced_modality_shape = parse_forced_modality_at_start(force_modality_at_start)
@@ -5913,9 +6115,9 @@ class Transfusion(Module):
 
         guide_fn, guide_needs_prefilled = prepare_velocity_guide_fn(velocity_guide_fn)
 
-        # kv-cached decoding (or prefilled context / prefilled-aware guidance / returning prefilled) delegates directly to `sample_many`
+        # targeted, kv-cached, prefilled, continued, or no-[sos] decoding delegates directly to `sample_many`
 
-        if cache_kv or exists(prefilled) or guide_needs_prefilled or return_prefilled:
+        if is_targeted or cache_kv or exists(prefilled) or guide_needs_prefilled or return_prefilled or continue_modality is True or not prepend_sos:
             out = self.sample_many(
                 [prompt],
                 max_length = max_length,
@@ -5936,15 +6138,22 @@ class Transfusion(Module):
                 max_modalities = max_modalities,
                 max_text_tokens = max_text_tokens,
                 return_only_generated = return_only_generated,
-                return_prefilled = return_prefilled
+                return_prefilled = return_prefilled,
+                output_modality = output_modality,
+                output_format = output_format,
+                save_to = save_to,
+                continue_modality = continue_modality,
+                include_prompt = include_prompt,
+                prepend_sos = prepend_sos,
+                schema = active_schema,
             )
             if return_prefilled:
                 samples, prefilled_list = out
                 return samples[0], prefilled_list[0]
             return out[0]
 
-        uncond_prompt_sample = self.prepare_prompt_sample(uncond_prompt, force_modality_at_start)[0] if exists(uncond_prompt) else None
-        modality_sample, forced_modality_id, forced_modality_shape = self.prepare_prompt_sample(prompt, force_modality_at_start)
+        uncond_prompt_sample = self.prepare_prompt_sample(uncond_prompt, force_modality_at_start, prepend_sos = prepend_sos, schema = active_schema)[0] if exists(uncond_prompt) else None
+        modality_sample, forced_modality_id, forced_modality_shape = self.prepare_prompt_sample(prompt, force_modality_at_start, prepend_sos = prepend_sos, schema = active_schema)
 
         num_prompt_parts = len(modality_sample)
         last_part = modality_sample[-1]
@@ -6112,12 +6321,14 @@ class Transfusion(Module):
         )
 
         meta = (None, 0) if (return_without_prompt or return_only_generated) else (num_prompt_parts, prompt_last_text_len)
-        return self._finalize_samples(
+        finalized = self._finalize_samples(
             modality_sample,
             return_unprocessed_modalities = return_unprocessed_modalities,
             batched = False,
-            sample_metas = meta
+            sample_metas = meta,
+            schema = active_schema
         )
+        return apply_free_sample_options(self, [finalized], schema = active_schema, output_format = output_format, save_to = save_to)[0]
 
     # `sample_one` is kept around as `sample` for backwards compatibility
 
@@ -6166,10 +6377,16 @@ class Transfusion(Module):
         force_modality_at_start,
         cfg_scale: float,
         commit_context_time: float,
-        guide_needs_prefilled: bool
+        guide_needs_prefilled: bool,
+        prepend_sos: bool = True,
+        open_last_discrete: list[bool] | None = None,
+        open_discrete_shape: list[tuple[int, ...] | None] | None = None,
+        schema: SampleSchema | None = None
     ) -> list[PrefilledContext]:
         ctxs: list[PrefilledContext | None] = [None] * len(prompts)
         use_cfg = cfg_scale != 1.
+        open_flags = open_last_discrete if exists(open_last_discrete) else [False] * len(prompts)
+        open_shapes = open_discrete_shape if exists(open_discrete_shape) else [None] * len(prompts)
 
         prefilled_indices = [i for i, ctx in enumerate(prefilled_list) if exists(ctx)]
 
@@ -6185,7 +6402,10 @@ class Transfusion(Module):
                 uncond_prompts = [
                     uncond_prompts_list[i] if exists(prompts[i]) else None
                     for i in prefilled_indices
-                ] if use_cfg else None
+                ] if use_cfg else None,
+                open_last_discrete = [open_flags[i] for i in prefilled_indices],
+                open_discrete_shape = [open_shapes[i] for i in prefilled_indices],
+                schema = schema
             )
 
             standalone_u = []
@@ -6193,7 +6413,7 @@ class Transfusion(Module):
                 ctxs[ind] = ctx_ext
                 u_prompt = uncond_prompts_list[ind]
                 if use_cfg and exists(u_prompt) and not exists(prompts[ind]):
-                    u_parts = self._normalize_raw_prompt_parts(u_prompt)
+                    u_parts = self._normalize_raw_prompt_parts(u_prompt, schema = schema)
                     if not exists(force_modality_at_start) and exists(tail := ctx_ext.forced_tail_tokens()):
                         u_parts = [*u_parts, tail]
                     standalone_u.append((ind, u_parts))
@@ -6203,7 +6423,9 @@ class Transfusion(Module):
                     [u_p for _, u_p in standalone_u],
                     force_modality_at_start = force_modality_at_start,
                     context_time = commit_context_time,
-                    cache_uncond = False
+                    cache_uncond = False,
+                    prepend_sos = prepend_sos,
+                    schema = schema
                 )
                 for (ind, _), u_ctx in zip(standalone_u, u_ctxs):
                     ctxs[ind] = ctxs[ind].with_uncond(u_ctx, list(u_ctx.sample))
@@ -6215,14 +6437,18 @@ class Transfusion(Module):
                 exists(force_modality_at_start)
                 or guide_needs_prefilled
                 or self.has_non_default_attn_rules
-                or has_chunk_or_learned_items(self, [self._normalize_raw_prompt_parts(prompts[i]) for i in raw_indices])
+                or has_chunk_or_learned_items(self, [self._normalize_raw_prompt_parts(prompts[i], schema = schema) for i in raw_indices])
             )
             raw_ctxs = self.prefill_many(
                 [prompts[i] for i in raw_indices],
                 force_modality_at_start = force_modality_at_start,
                 context_time = commit_context_time,
                 cache_uncond = want_uncond,
-                uncond_prompts = [uncond_prompts_list[i] for i in raw_indices] if use_cfg else None
+                uncond_prompts = [uncond_prompts_list[i] for i in raw_indices] if use_cfg else None,
+                prepend_sos = prepend_sos,
+                open_last_discrete = [open_flags[i] for i in raw_indices],
+                open_discrete_shape = [open_shapes[i] for i in raw_indices],
+                schema = schema
             )
             for ind, ctx in zip(raw_indices, raw_ctxs):
                 ctxs[ind] = ctx
@@ -6253,8 +6479,17 @@ class Transfusion(Module):
         max_modalities: int | None = None,
         max_text_tokens: int | None = None,
         return_only_generated: bool = False,
-        return_prefilled: bool = False
-    ) -> list[ModalitySample] | tuple[list[ModalitySample], list[PrefilledContext]]:
+        return_prefilled: bool = False,
+        output_modality: Any = None,
+        output_format: str | None = None,
+        save_to: Any = None,
+        continue_modality: bool | Literal['auto'] = 'auto',
+        include_prompt: bool = False,
+        prepend_sos: bool = True,
+        schema: SampleSchema | None = None,
+        codecs: dict[ModalityKey, FieldCodec] | None = None,
+        _step_control: _StepControl | None = None
+    ) -> Any:
 
         """
         batched version of `sample_one` - decodes a batch of interleaved text + modality samples in parallel.
@@ -6310,6 +6545,49 @@ class Transfusion(Module):
             return ([], []) if return_prefilled else []
 
         prefilled_list: list[PrefilledContext | None] = normalize_batch_arg(prefilled, len(prompts), 'prefilled')
+        active_schema = resolve_active_schema(self, schema = schema, codecs = codecs)
+
+        if not exists(_step_control) and not exists(force_modality_at_start):
+            output_modality = infer_output_modality(
+                self, prompts,
+                output_modality = output_modality,
+                output_format = output_format,
+                save_to = save_to,
+                schema = active_schema,
+            )
+
+        # targeted output_modality / modality sequence / inline Generate(...) templates
+
+        if not exists(_step_control) and (exists(output_modality) or any(_has_inline_generate(p) for p in prompts)):
+            assert not exists(force_modality_at_start), 'cannot pass both `output_modality` / `Generate(...)` and `force_modality_at_start`'
+            assert not return_without_prompt, 'cannot combine `output_modality` / `Generate(...)` with `return_without_prompt = True`'
+            uncond_prompts_list = normalize_batch_arg(uncond_prompts, len(prompts), 'uncond_prompts')
+            return run_sampling_program(
+                self, prompts,
+                output_modality = output_modality,
+                output_format = output_format,
+                save_to = save_to,
+                continue_modality = continue_modality,
+                include_prompt = include_prompt,
+                prefilled_list = prefilled_list,
+                uncond_prompts_list = uncond_prompts_list,
+                max_length = max_length,
+                max_text_tokens = max_text_tokens,
+                text_temperature = text_temperature,
+                text_min_p = text_min_p,
+                fixed_modality_shape = fixed_modality_shape,
+                init_modality_noise = init_modality_noise,
+                modality_steps = modality_steps,
+                return_unprocessed_modalities = return_unprocessed_modalities,
+                return_only_generated = return_only_generated,
+                cfg_scale = cfg_scale,
+                velocity_guide_fn = velocity_guide_fn,
+                commit_context_time = commit_context_time,
+                show_pbar = show_pbar,
+                prepend_sos = prepend_sos,
+                schema = active_schema,
+                return_prefilled = return_prefilled,
+            )
 
         if self.num_text_tokens == 0 and self.num_discrete_modalities == 0:
             assert not return_prefilled, '`return_prefilled` is not supported when `num_text_tokens == 0` and `num_discrete_modalities == 0`'
@@ -6337,18 +6615,29 @@ class Transfusion(Module):
 
         forced_modality_id, forced_modality_shape = parse_forced_modality_at_start(force_modality_at_start)
 
+        open_flags, open_shapes = (
+            resolve_open_discrete_prompts(self, prompts, active_schema)
+            if continue_modality is True and not exists(_step_control) else
+            (None, None)
+        )
+
         ctxs = self._prepare_sampling_contexts(
             prompts, prefilled_list, uncond_prompts_list,
             force_modality_at_start = force_modality_at_start,
             cfg_scale = cfg_scale,
             commit_context_time = commit_context_time,
-            guide_needs_prefilled = guide_needs_prefilled
+            guide_needs_prefilled = guide_needs_prefilled,
+            prepend_sos = prepend_sos,
+            open_last_discrete = open_flags,
+            open_discrete_shape = open_shapes,
+            schema = active_schema
         )
         has_pad_roles = any(ctx.has_pad_roles for ctx in ctxs)
         keep_meta = self.has_non_default_attn_rules or guide_needs_prefilled or has_pad_roles or return_prefilled
 
         states = [_SamplingState.from_prefilled(ctx, batch_idx = i, keep_meta = keep_meta, device = device) for i, ctx in enumerate(ctxs)]
         first_logits = stack([state.last_logits for state in states], dim = 0)
+        text_masks, meta_masks = build_step_control_masks(self, _step_control, device)
 
         def reached_text_limit(state: _SamplingState) -> bool:
             return exists(max_text_tokens) and state.num_text_tokens >= max_text_tokens
@@ -6359,6 +6648,17 @@ class Transfusion(Module):
                 or (exists(max_modalities) and state.num_modalities + add_modalities >= max_modalities)
                 or reached_text_limit(state)
             )
+
+        def enter_modality(state, slot: int, modality_shape: tuple[int, ...]):
+            mod = self.get_modality_info_by_slot(slot)
+            proj_shape = self._proj_shape_for_latent_shape(mod, modality_shape)
+            state.curr_modality_id = slot
+            state.modality_shape = modality_shape
+            state.modality_length = math.prod(modality_shape)
+            state.proj_shape = proj_shape
+            state.proj_length = math.prod(proj_shape)
+            state.dim_latent = mod.dim_latent
+            state.phase = 'modality'
 
         def maybe_transition_to_modality(state, last_token_id = None):
             f_id = None if state.forced_consumed else forced_modality_id
@@ -6376,18 +6676,7 @@ class Transfusion(Module):
 
             curr_modality_id, modality_shape = transition
             state.forced_consumed = True
-
-            mod = self.get_modality_info_by_slot(curr_modality_id)
-            proj_shape = self._proj_shape_for_latent_shape(mod, modality_shape)
-
-            state.curr_modality_id = curr_modality_id
-            state.modality_shape = modality_shape
-            state.modality_length = math.prod(modality_shape)
-            state.proj_shape = proj_shape
-            state.proj_length = math.prod(proj_shape)
-            state.dim_latent = mod.dim_latent
-            state.phase = 'modality'
-
+            enter_modality(state, curr_modality_id, modality_shape)
             return True
 
         def maybe_transition_to_discrete(state, last_token_id = None):
@@ -6433,12 +6722,31 @@ class Transfusion(Module):
             state.phase = 'done' if reached_limits(state) else 'text'
             return close_tok
 
+        def merge_discrete_suffix(state, dmod, suffix: Tensor):
+            prev_idx = state.num_prompt_parts - 1
+            if not (0 <= prev_idx < len(state.sample)):
+                return
+            prev_item = state.sample[prev_idx]
+            prev_inner = prev_item.item if isinstance(prev_item, Chunk) else prev_item
+            if not (isinstance(prev_inner, tuple) and len(prev_inner) >= 2 and same_modality_key(prev_inner[0], dmod.key) and is_tensor(prev_inner[1])):
+                return
+            merged = cat((prev_inner[1].to(device).reshape(-1), suffix.reshape(-1)), dim = 0)
+            if exists(state.discrete_shape) and merged.numel() == math.prod(state.discrete_shape):
+                merged = merged.reshape(*state.discrete_shape)
+            new_inner = (dmod.key, merged, *prev_inner[2:])
+            state.sample[prev_idx] = replace(prev_item, item = new_inner) if isinstance(prev_item, Chunk) else new_inner
+
         def append_discrete_result(state, dmod):
             sampled_discrete = tensor(state.discrete_tokens, device = device, dtype = torch.long)
-            if exists(state.discrete_shape):
+            if exists(state.discrete_shape) and state.discrete_prefix_len == 0:
                 sampled_discrete = sampled_discrete.reshape(*state.discrete_shape)
 
-            state.sample.append((dmod.key, sampled_discrete))
+            if state.discrete_prefix_len > 0:
+                state.generated_discrete_suffix = (dmod.key, sampled_discrete)
+                merge_discrete_suffix(state, dmod, sampled_discrete)
+            else:
+                state.sample.append((dmod.key, sampled_discrete))
+
             state.pending_token_meta = (self.attn_mod_key_to_id[dmod.key], state.curr_chunk_id, ROLE_SUFFIX_FRAME)
             state.clear_discrete()
             state.alloc_chunk_id(force = True)
@@ -6468,11 +6776,60 @@ class Transfusion(Module):
                 else:
                     state.needs_finalize_discrete = True
 
-        def commit_text_token(state, token, token_id, pbar = None):
+        def push_text_token(state, token):
             state.curr_seq = append_text_token(state.sample, token)
             state.last_token = token
             state.needs_commit_last_token = True
             state.num_tokens += 1
+
+        def commit_meta_token(state, token, token_id, pbar = None):
+            slot, som_id = _step_control.predict_meta_for
+            push_text_token(state, token)
+            state.meta_tokens += 1
+
+            if exists(pbar):
+                pbar.update(1)
+
+            if token_id != som_id:
+                return
+
+            mod = self.get_modality_info_by_slot(slot)
+            maybe_meta_tensor = get_tokens_since_rightmost_id(state.curr_seq, self.meta_id)
+            parsed = parse_modality_shape(self.decode_chars(maybe_meta_tensor[:-1]), mod.to_shape_fn) if maybe_meta_tensor.numel() > 1 else None
+            valid = (
+                exists(parsed)
+                and len(parsed) > 0
+                and all(d > 0 for d in parsed)
+                and (not exists(mod.num_dim) or len(parsed) == mod.num_dim)
+                and math.prod(parsed) <= max_length
+            )
+            modality_shape = parsed if valid else mod.default_shape
+            assert exists(modality_shape), (
+                f'model did not predict a valid shape for continuous modality {self.continuous_id_to_key[slot]!r} '
+                f'(received {parsed!r}) and no `default_shape` is set'
+            )
+
+            state.alloc_chunk_id()
+            enter_modality(state, slot, modality_shape)
+
+        def commit_text_token(state, token, token_id, pbar = None):
+            if exists(_step_control) and _step_control.target_kind == 'text':
+                if token_id in _step_control.text_intercept_ids or token_id in _step_control.stop_token_ids:
+                    state.phase = 'done'
+                    return
+                if token_id in _step_control.text_allowed_openers:
+                    push_text_token(state, token)
+                    opener_key = (
+                        self.continuous_id_to_key[self._som_id_to_slot[token_id]] if token_id in self._som_id_to_slot else
+                        self.sod_id_to_key.get(token_id)
+                    )
+                    opener_mod_id = self.attn_mod_key_to_id[opener_key] if exists(opener_key) else 0
+                    state.pending_token_meta = (opener_mod_id, state.alloc_chunk_id(), ROLE_CAUSAL)
+                    state.pending_chunk_kind = 'forced'
+                    state.phase = 'done'
+                    return
+
+            push_text_token(state, token)
             state.num_text_tokens += 1
 
             if token_id < self.num_text_tokens:
@@ -6486,6 +6843,14 @@ class Transfusion(Module):
                 state.is_done = True
                 state.phase = 'done'
                 return
+
+            if exists(_step_control) and _step_control.target_kind == 'text' and _step_control.stop_strings and exists(_step_control.text_decoder):
+                gen_text = state.curr_seq[state.prompt_last_text_len:] if len(state.sample) == state.num_prompt_parts else state.curr_seq
+                valid_gen = gen_text[(gen_text >= 0) & (gen_text < self.num_text_tokens)]
+                decoded_so_far = _step_control.text_decoder(valid_gen)
+                if any(decoded_so_far.endswith(s) for s in _step_control.stop_strings):
+                    state.phase = 'done'
+                    return
 
             if maybe_transition_to_modality(state, token_id):
                 next_key = self.continuous_id_to_key[state.curr_modality_id]
@@ -6515,15 +6880,18 @@ class Transfusion(Module):
             if exists(pbar):
                 pbar.set_description(desc)
 
-        # determine if to transition from start (a prompt ending in [som] or [sod])
+        # determine if to transition from start (a prompt ending in [som], [sod], or [meta])
 
         for state in states:
-            if state.phase == 'done':
+            if state.phase in ('done', 'discrete'):
+                continue
+            if exists(_step_control) and exists(_step_control.predict_meta_for) and state.curr_seq.numel() > 0 and int(state.curr_seq[-1].item()) == self.meta_id:
+                state.phase = 'meta'
                 continue
             if not maybe_transition_to_modality(state):
                 maybe_transition_to_discrete(state)
 
-        ar_init_states = [(ind, state) for ind, state in enumerate(states) if state.phase in ('text', 'discrete')]
+        ar_init_states = [(ind, state) for ind, state in enumerate(states) if state.phase in ('text', 'discrete', 'meta')]
 
         # kv cache & attention mask helpers
 
@@ -6541,15 +6909,22 @@ class Transfusion(Module):
             if state.phase == 'discrete':
                 commit_discrete_token(state, token, token_id, pbar = pbar)
                 return
+            if state.phase == 'meta':
+                commit_meta_token(state, token, token_id, pbar = pbar)
+                return
 
             commit_text_token(state, token, token_id, pbar = pbar)
 
-        # sample first token for all samples starting in text or causal discrete phase in one batched pass
+        # sample first token for all samples starting in text, causal discrete, or meta shape phase in one batched pass
 
         if ar_init_states:
             indices, group = zip(*ar_init_states)
             init_logits = first_logits[list(indices)]
-            sampled, sampled_ids = sample_ar_batch(self, group, init_logits, temperature = text_temperature, min_p = text_min_p)
+            sampled, sampled_ids = sample_ar_batch(
+                self, group, init_logits,
+                temperature = text_temperature, min_p = text_min_p,
+                step_control = _step_control, text_masks = text_masks, meta_masks = meta_masks
+            )
 
             # note: `tokens_seen` is not advanced here - the first sampled token only gets its
             # kv cache (and its rotary position) on the first autoregressive decoding step
@@ -6571,7 +6946,11 @@ class Transfusion(Module):
                         to_sample = [ar_group[i] for i in sample_idx]
                         step_embed = embed[:, -1] if len(sample_idx) == len(ar_group) else embed[:, -1].index_select(0, tensor(sample_idx, device = device, dtype = torch.long))
                         logits = self.to_text_logits(step_embed)
-                        sampled, sampled_ids = sample_ar_batch(self, to_sample, logits, temperature = text_temperature, min_p = text_min_p)
+                        sampled, sampled_ids = sample_ar_batch(
+                            self, to_sample, logits,
+                            temperature = text_temperature, min_p = text_min_p,
+                            step_control = _step_control, text_masks = text_masks, meta_masks = meta_masks
+                        )
 
                         for state, logits_row, token, token_id in zip(to_sample, logits, sampled, sampled_ids):
                             state.last_logits = logits_row
@@ -6580,7 +6959,7 @@ class Transfusion(Module):
                     for state in to_finalize:
                         append_discrete_result(state, self.get_discrete_modality_info(state.curr_discrete_key))
 
-                    next_ar = [s for s in ar_group if s.phase in ('text', 'discrete')]
+                    next_ar = [s for s in ar_group if s.phase in ('text', 'discrete', 'meta')]
                     if len(next_ar) != len(ar_group):
                         ar_group = next_ar
                         break
@@ -6907,7 +7286,7 @@ class Transfusion(Module):
 
         with tqdm(total = len(states) * max_length, disable = not show_pbar) as pbar:
             while not all(state.phase == 'done' for state in states):
-                ar_group = [state for state in states if state.phase in ('text', 'discrete')]
+                ar_group = [state for state in states if state.phase in ('text', 'discrete', 'meta')]
 
                 if ar_group:
                     run_ar_group(ar_group)
@@ -6921,14 +7300,16 @@ class Transfusion(Module):
         for state in states:
             logger.info(f'sampling stopped at length: {state.num_tokens} / {max_length}')
 
-        samples = [
-            slice_sample_output(
+        samples = []
+        for state in states:
+            sliced = slice_sample_output(
                 state.sample, state.num_prompt_parts, state.prompt_last_text_len,
                 return_without_prompt = return_without_prompt,
                 return_only_generated = return_only_generated
             )
-            for state in states
-        ]
+            if exists(state.generated_discrete_suffix) and (return_without_prompt or return_only_generated):
+                sliced = [state.generated_discrete_suffix, *sliced]
+            samples.append(sliced)
 
         sample_metas = [
             (None, 0) if (return_without_prompt or return_only_generated) else (state.num_prompt_parts, state.prompt_last_text_len)
@@ -6938,8 +7319,13 @@ class Transfusion(Module):
             samples,
             return_unprocessed_modalities = return_unprocessed_modalities,
             batched = True,
-            sample_metas = sample_metas
+            sample_metas = sample_metas,
+            skip_discrete_decode = bool(exists(_step_control) and _step_control.skip_discrete_decode),
+            schema = active_schema
         )
+
+        if not exists(_step_control):
+            finalized = apply_free_sample_options(self, finalized, schema = active_schema, output_format = output_format, save_to = save_to)
 
         if not return_prefilled:
             return finalized
@@ -6982,7 +7368,7 @@ class Transfusion(Module):
         return_prefilled: bool = True,
         show_pbar: bool = False,
         **kwargs
-    ) -> tuple[ModalitySample, PrefilledContext] | ModalitySample:
+    ) -> Any:
         """ generate one modality at a time (or up to `max_text_tokens` text tokens, e.g. 1) and return `(generated, prefilled)` for closed-loop rollouts """
 
         kwargs.setdefault('cache_kv', True)
@@ -7010,7 +7396,7 @@ class Transfusion(Module):
         return_prefilled: bool = True,
         show_pbar: bool = False,
         **kwargs
-    ) -> tuple[list[ModalitySample], list[PrefilledContext]] | list[ModalitySample]:
+    ) -> Any:
         """ batched counterpart to `sample_next` - advance a batch of rollouts by one modality (or `max_text_tokens` text tokens) """
 
         eff_return_only_generated = default(return_only_generated, not kwargs.get('return_without_prompt', False))
@@ -7852,7 +8238,7 @@ class Transfusion(Module):
     def forward(
         self,
         modalities: (
-            list[ModalitySampleInput] |
+            list[Any] |
             BatchedModalitySample |
             ModalityBatch |
             ModalitySample |
@@ -7989,9 +8375,11 @@ class Transfusion(Module):
         if isinstance(modalities, ModalityBatch):
             modalities = [list(sample) for sample in modalities.unbind()]
 
-        # normalize a list of batched modalities `[text_(b, n), ('video', video_(b, ...)), ...]` into per-sample lists
+        # auto-encode raw payloads (files, strings, PIL, dicts) when codecs are attached on the model
 
         if isinstance(modalities, list):
+            if self._codecs and not already_lowered:
+                modalities = encode_raw_batch_for_forward(self, modalities)
             modalities = _normalize_batched_modalities(
                 self, modalities,
                 check_sampled_framing = return_loss and not already_lowered
