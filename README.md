@@ -198,6 +198,22 @@ loss.backward()
 sampled = model.generate_text_only(text[:, :1], 1024)
 ```
 
+For variable-length text batches, right-pad with `model.ignore_index` (default `-1`). Choose an ignore index that never occurs as a real text token.
+
+```python
+from torch.nn.utils.rnn import pad_sequence
+
+texts = [torch.tensor([0, 1, 2]), torch.tensor([3, 4, 5, 6, 7])]
+text = pad_sequence(texts, batch_first = True, padding_value = model.ignore_index).to(model.device)
+
+loss = model(text)
+loss.backward()
+```
+
+The text-only path shifts inputs and targets by one without adding BOS/EOS tokens. Include any tokenizer BOS/EOS IDs from the text vocabulary before padding. The first token supplies context, and every later real token, including the final one, is a target. The batch needs at least one such target.
+
+`ignore_index` excludes padding targets from the loss but does not mask padding keys in attention. With right padding, causal attention keeps real tokens from seeing later padding. Left padding can change their logits, so use right padding for this path.
+
 ### `ModalitySample` and `ModalityBatch`
 
 `sample` / `sample_one` / `sample_many` / `sample_next` return first-class `ModalitySample` objects (backwards-compatible with indexing, slicing, iteration, and `ModalityItem` tuples), while raw lists continue to work everywhere on input. `ModalitySample` and `ModalityBatch` eagerly validate keys, dtypes, shapes, `loss_weight`s, and `Chunk` rules with informative assertions:
