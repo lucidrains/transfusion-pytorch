@@ -19,6 +19,7 @@ from .triton_transfusion_attention import (
     MASK_CHUNK,
     MASK_DENSE,
     BC_PAD_BLOCK,
+    LOG2E,
     TransfusionAttnPlan,
     ceil_div,
     dummy_buffers,
@@ -1759,9 +1760,9 @@ class MPSTransfusionAttention(torch.autograd.Function):
         ctx.save_for_backward(fwd.q, fwd.k, fwd.v, fwd.out, fwd.lse)
         ctx.plan = plan
         ctx.spec = fwd.spec
+        ctx.return_lse = return_lse
         ctx.params = (float(scale), float(softclamp_value), fwd.mask_strides, fwd.q_strides, fwd.k_strides, fwd.v_strides)
         if return_lse:
-            ctx.mark_non_differentiable(fwd.lse)
             return fwd.out, fwd.lse
 
         return fwd.out
@@ -1775,7 +1776,9 @@ class MPSTransfusionAttention(torch.autograd.Function):
 
         _, elem_bytes = DTYPE_TO_MSL[q.dtype]
         v_vec = vec_align_elems(v.shape[-1], round_up_multiple(v.shape[-1], 8), elem_bytes)
-        go_cast = grad_outputs[0].to(q.dtype)
+        raw_go = torch.zeros_like(out) if not exists(grad_outputs[0]) else grad_outputs[0]
+        grad_lse = grad_outputs[1] if (ctx.return_lse and len(grad_outputs) > 1) else None
+        go_cast = raw_go.to(q.dtype)
 
         if spec.strided:
             grad_out, do_s = ensure_mps_strided(go_cast, v_vec)
@@ -1801,6 +1804,8 @@ class MPSTransfusionAttention(torch.autograd.Function):
                 threads = (q_len * 32, heads, batch),
                 group_size = (32, 1, 1)
             )
+            if exists(grad_lse):
+                delta_vec.sub_(grad_lse.to(torch.float32), alpha = LOG2E)
         else:
             delta_vec = dummy_buffers(device)[3]
 

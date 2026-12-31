@@ -1,3 +1,4 @@
+import math
 import pytest
 param = pytest.mark.parametrize
 from beartype.roar import BeartypeCallHintParamViolation
@@ -7,7 +8,7 @@ from copy import deepcopy
 from unittest.mock import patch
 
 import torch
-from torch import nn, randint, randn, tensor, cuda
+from torch import nn, randint, randn, tensor, cuda, allclose, equal, isfinite, zeros_like, no_grad, manual_seed, autograd
 
 import einx
 from einops import rearrange, repeat, einsum
@@ -3276,62 +3277,567 @@ def test_modality_attn_rules_sampling_and_edge_cases():
         vq.prefill([tensor([1, 2])], force_modality_at_start = 'v')
 
 
-def test_learned_tokens_zero_positional_width():
-    torch.manual_seed(7)
+def eval_learned(model, seq, key, **kwargs):
+    (out,) = model.forward_learned_tokens(seq, **kwargs).get(key)
+    return out
+
+def learned_param(model, key):
+    slot = model.get_learned_token_info(key).slot
+    return next(p for idx, p in enumerate(model.learned_tokens) if idx == slot)
+
+
+@param('block_causal', (True, False))
+def test_learned_tokens_positional_width(block_causal: bool):
+    manual_seed(7)
 
     model = Transfusion(
-        num_text_tokens = 12,
+        num_text_tokens = 16,
         modalities = dict(
             obs = Modality(dim_latent = 6, default_shape = (2,)),
             actions = Modality(dim_latent = 4, default_shape = (2,)),
             v = Modality(num_learned_tokens = 1, attend_to = ('text', 'obs')),
             q = Modality(num_learned_tokens = 1, attend_to = ('text', 'obs', 'actions')),
-            summary_z = Modality(num_learned_tokens = 2, attended_by = 'all'),                   # default pos_width = 0
-            summary_w = Modality(num_learned_tokens = 2, attended_by = 'all', pos_width = 2),    # explicit pos_width = 2
+            cls_w1 = Modality(num_learned_tokens = 1, pos_width = 1),
+            cls_4_w1 = Modality(num_learned_tokens = 4, pos_width = 1),
+            cls_4_w4 = Modality(num_learned_tokens = 4, pos_width = 4),
+            cls_full_w2 = Modality(num_learned_tokens = 2, pos_width = 2, cross_attn = 'full'),
+            summary_z = Modality(num_learned_tokens = 2, attended_by = 'all'),
+            summary_w = Modality(num_learned_tokens = 2, attended_by = 'all', pos_width = 2),
         ),
-        block_causal = True,
+        block_causal = block_causal,
         prob_uncond = 0.,
         transformer = dict(dim = 24, depth = 2, dim_head = 12, heads = 2),
     ).eval()
 
-    text = tensor([1, 2, 3])
+    text_a = tensor((1, 2, 3))
+    text_b = tensor((4, 5))
     obs, act = randn(2, 6), randn(2, 4)
 
-    # 1. non-attended token blocks ('v', 'q') have pos_width = 0: dropping 'v' leaves 'q' identical
-    q_with_v = model.forward_learned_tokens([[text, ('obs', obs), 'v', ('actions', act), 'q']])['q'][0]
-    q_no_v = model.forward_learned_tokens([[text, ('obs', obs), ('actions', act), 'q']])['q'][0]
-    ctx = model.prefill([text, ('obs', obs)])
-    q_cached = model.forward_learned_tokens([[('actions', act), 'q']], prefilled = ctx)['q'][0]
-    assert torch.allclose(q_with_v, q_no_v, atol = 1e-5)
-    assert torch.allclose(q_with_v, q_cached, atol = 1e-5)
+    with no_grad():
+        # default pos_width = 0 sponges leave downstream positions & sibling tokens unchanged
 
-    # 2. attendable token block with default pos_width = 0 leaves downstream rotary positions & tokens_seen unchanged
-    ctx_base = model.prefill([text, ('obs', obs)])
-    ctx_zero = model.prefill([text, 'summary_z', ('obs', obs)])
-    ctx_wide = model.prefill([text, 'summary_w', ('obs', obs)])
-    assert ctx_zero.tokens_seen == ctx_base.tokens_seen
-    assert ctx_wide.tokens_seen == ctx_base.tokens_seen + 2
+        q_with_v = eval_learned(model, [text_a, ('obs', obs), 'v', ('actions', act), 'q'], 'q')
+        q_no_v = eval_learned(model, [text_a, ('obs', obs), ('actions', act), 'q'], 'q')
+        ctx_base = model.prefill([text_a, ('obs', obs)])
+        q_cached = eval_learned(model, [('actions', act), 'q'], 'q', prefilled = ctx_base)
 
-    # verify full forward rotary embeddings match between [text, obs, actions] and [text, summary_z, obs, actions]
-    captured = []
-    handle = model.transformer.register_forward_pre_hook(
-        lambda m, args, kwargs: captured.append(kwargs['rotary_emb'].detach().clone()),
-        with_kwargs = True
+        assert allclose(q_with_v, q_no_v, atol = 1e-5)
+        assert allclose(q_with_v, q_cached, atol = 1e-5)
+
+        # explicit pos_width advances tokens_seen & downstream rotary positions (0 extra KV slots for sponges)
+
+        base_head, base_tail = ctx_base.cache_rot_pos.split((4, ctx_base.seq_len - 4))
+
+        for tok, delta_width, delta_seq in (
+            ('v', 0, 0),
+            ('cls_w1', 1, 0),
+            ('cls_4_w1', 1, 0),
+            ('cls_4_w4', 4, 0),
+            ('summary_z', 0, 2),
+            ('summary_w', 2, 2),
+        ):
+            ctx = model.prefill([text_a, tok, ('obs', obs)])
+            assert ctx.tokens_seen == ctx_base.tokens_seen + delta_width
+            assert ctx.seq_len == ctx_base.seq_len + delta_seq
+
+            if delta_seq == 0:
+                head, tail = ctx.cache_rot_pos.split((4, ctx.seq_len - 4))
+                assert equal(head, base_head)
+                assert equal(tail, base_tail + delta_width)
+
+        ctx_override = model.prefill([text_a, Chunk('v', pos_width = 1), ('obs', obs)])
+        assert ctx_override.tokens_seen == ctx_base.tokens_seen + 1
+        assert equal(model.prefill(['cls_full_w2', text_a]).cache_rot_pos, tensor((0, 3, 4, 5)))
+
+        # extend_prefill & strip_forced_prefix preserve trailing wide sponge offset
+
+        ctx_a = model.prefill([text_a])
+        ctx_ext = model.extend_prefill(ctx_a, ['cls_4_w4'])
+        assert ctx_ext.seq_len == ctx_a.seq_len
+        assert ctx_ext.tokens_seen == ctx_a.tokens_seen + 4
+
+        ctx_forced = model.prefill([text_a, 'cls_w1'], force_modality_at_start = ('obs', (2,)))
+        assert ctx_forced.strip_forced_prefix().tokens_seen == ctx_a.tokens_seen + 1
+
+        # consecutive wide sponges: prefill parity & cached/uncached sampling parity
+
+        q_uncached = eval_learned(model, [text_a, 'cls_w1', 'cls_4_w4', ('obs', obs), text_b, 'q'], 'q')
+        ctx_mid = model.prefill([text_a, 'cls_w1', 'cls_4_w4', ('obs', obs)])
+        q_prefilled = eval_learned(model, [text_b, 'q'], 'q', prefilled = ctx_mid)
+        assert allclose(q_uncached, q_prefilled, atol = 1e-5)
+
+        sample_kw = dict(max_length = 3, text_temperature = 0., cfg_scale = 1.)
+        for prompt in ([text_a, 'cls_w1', text_b], [text_a, 'cls_w1']):
+            *_, sample_uncached = model.sample_one(prompt, cache_kv = False, **sample_kw)
+            *_, sample_cached = model.sample_one(prompt, cache_kv = True, **sample_kw)
+            (*_, sample_batched), = model.sample_many([prompt], **sample_kw)
+            assert equal(sample_uncached, sample_cached)
+            assert equal(sample_uncached, sample_batched)
+
+        # full forward rotary positions match with zero-width summary block inserted
+
+        captured_rot = []
+        handle = model.transformer.register_forward_pre_hook(
+            lambda m, args, kwargs: captured_rot.append(kwargs.get('rotary_emb').detach().clone()),
+            with_kwargs = True
+        )
+        try:
+            times = tensor(((0.4, 0.7),))
+            model([[text_a, ('obs', obs), ('actions', act)]], times = times)
+            model([[text_a, 'summary_z', ('obs', obs), ('actions', act)]], times = times)
+        finally:
+            handle.remove()
+
+        rot_plain, rot_summary = captured_rot
+        plain_len = rot_plain.size(-2)
+        plain_head, plain_tail = rot_plain.split((4, plain_len - 4), dim = -2)
+        sum_head, _, sum_tail = rot_summary.split((4, 2, plain_len - 4), dim = -2)
+        assert allclose(plain_head, sum_head)
+        assert allclose(plain_tail, sum_tail)
+
+        # processing strategy parity with wide sponges
+
+        wide_sample = [[text_a, 'cls_w1', ('obs', obs), 'cls_4_w4', text_b]]
+        wide_times = tensor(((0.4,),))
+
+        with patch('torch.randn_like', side_effect = zeros_like):
+            model.modality_processing = 'naive'
+            ref_loss, ref_tokens = model(wide_sample, times = wide_times, return_learned_tokens = True)
+
+            for strategy in ('grouped', 'flat', 'auto'):
+                model.modality_processing = strategy
+                loss, tokens = model(wide_sample, times = wide_times, return_learned_tokens = True)
+                assert allclose(loss, ref_loss, atol = 1e-5)
+
+                for key in ('cls_w1', 'cls_4_w4'):
+                    (tok,), (ref_tok,) = tokens.get(key), ref_tokens.get(key)
+                    assert allclose(tok, ref_tok, atol = 1e-5)
+
+    # wide sponges remain non-attended (zero grad from main loss) + validation guards
+
+    model.train()
+    w1_param = learned_param(model, 'cls_w1')
+    loss, tokens = model([[text_a, 'cls_w1', ('obs', obs), text_b]], return_learned_tokens = True)
+    (w1_out,) = tokens.get('cls_w1')
+
+    grad_main, = autograd.grad(loss, w1_param, allow_unused = True, retain_graph = True)
+    grad_aux, = autograd.grad(w1_out.square().sum(), w1_param)
+    assert _is_zero_grad(grad_main)
+    assert grad_aux.abs().sum() > 0.
+
+    for invalid in (
+        lambda: Modality(num_learned_tokens = 3, pos_width = 2),
+        lambda: Modality(num_learned_tokens = 2, pos_width = True),
+        lambda: Modality(dim_latent = 4, pos_width = 1),
+        lambda: Chunk('v', pos_width = True),
+        lambda: model.forward_learned_tokens([text_a, Chunk('cls_4_w1', pos_width = 2)]),
+        lambda: model.forward_learned_tokens([Chunk(text_a, pos_width = 1), 'v']),
+    ):
+        with pytest.raises(AssertionError, match = 'pos_width'):
+            invalid()
+
+
+def test_cls_attend_without_pos_invariance():
+    manual_seed(42)
+
+    model_1l = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            cls_pos = Modality(num_learned_tokens = 1),
+            cls_np = Modality(num_learned_tokens = 1, attend_without_pos = True),
+            summary = Modality(num_learned_tokens = 2, attend_to = 'none', attended_by = 'all'),
+            probe = Modality(num_learned_tokens = 1, attend_to = ('text', 'summary')),
+        ),
+        prob_uncond = 0.,
+        transformer = dict(dim = 24, depth = 1, dim_head = 12, heads = 2),
+    ).eval()
+
+    model_3l = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            obs = Modality(dim_latent = 6, default_shape = (2,), self_attn = 'self', ignore = ('text',)),
+            cls_pos = Modality(num_learned_tokens = 2, attend_to = ('obs',)),
+            cls_np = Modality(num_learned_tokens = 2, attend_to = ('obs',), attend_without_pos = True),
+        ),
+        prob_uncond = 0.,
+        transformer = dict(dim = 24, depth = 3, dim_head = 12, heads = 2),
+    ).eval()
+
+    with no_grad():
+        for m in (model_1l, model_3l):
+            learned_param(m, 'cls_np').copy_(learned_param(m, 'cls_pos'))
+
+        # 1-layer query-side ('from' / 'both' / True) permutation invariance + per-chunk overrides
+
+        seq_a = tensor((2, 7, 11))
+        seq_b = tensor((11, 2, 7))
+
+        (pos_a,) = eval_learned(model_1l, [seq_a, 'cls_pos'], 'cls_pos', prepend_sos = False)
+        (np_a,) = eval_learned(model_1l, [seq_a, 'cls_np'], 'cls_np', prepend_sos = False)
+
+        for mode, expect_q_inv in ((False, False), ('none', False), ('to', False), ('from', True), ('both', True), (True, True)):
+            (out_a,) = eval_learned(model_1l, [seq_a, Chunk('cls_pos', attend_without_pos = mode)], 'cls_pos', prepend_sos = False)
+            (out_b,) = eval_learned(model_1l, [seq_b, Chunk('cls_pos', attend_without_pos = mode)], 'cls_pos', prepend_sos = False)
+            assert allclose(out_a, out_b, atol = 1e-5) == expect_q_inv
+
+        mixed = model_1l.forward_learned_tokens(
+            [seq_a, 'cls_pos', Chunk('cls_pos', attend_without_pos = 'from'), Chunk('cls_np', attend_without_pos = False)],
+            prepend_sos = False
+        )
+        (mixed_pos, mixed_pos_override), = mixed.get('cls_pos')
+        (mixed_np_override,), = mixed.get('cls_np')
+        assert allclose(mixed_pos, pos_a, atol = 1e-5)
+        assert allclose(mixed_pos_override, np_a, atol = 1e-5)
+        assert allclose(mixed_np_override, pos_a, atol = 1e-5)
+
+        # key-side ('to' / 'both' / True) invariance: moving zero-width summary leaves text & probe positions fixed
+
+        text_left, text_right = tensor((1, 4, 9)), tensor((5, 8))
+        for mode, expect_k_inv in ((False, False), ('none', False), ('from', False), ('to', True), ('both', True), (True, True)):
+            sum_chunk = Chunk('summary', attend_without_pos = mode)
+            (probe_early,) = eval_learned(model_1l, [sum_chunk, text_left, text_right, 'probe'], 'probe', prepend_sos = False)
+            (probe_mid,) = eval_learned(model_1l, [text_left, sum_chunk, text_right, 'probe'], 'probe', prepend_sos = False)
+            assert allclose(probe_early, probe_mid, atol = 1e-5) == expect_k_inv
+
+            # pure key-only invariance when both summary & probe positions shift
+            sum_w2 = Chunk('summary', attend_without_pos = mode, pos_width = 2)
+            probe_only = Chunk('probe', attend_to = ('summary',), pos_width = 1)
+            (only_near,) = eval_learned(model_1l, [sum_w2, probe_only], 'probe', prepend_sos = False)
+            (only_far,) = eval_learned(model_1l, [text_left, sum_w2, text_right, probe_only], 'probe', prepend_sos = False)
+            assert allclose(only_near, only_far, atol = 1e-5) == expect_k_inv
+
+        # non-attended CLS configurability (default attended_by = 'none' & per-chunk override both ways)
+
+        ctx_plain = model_1l.prefill([text_left, text_right])
+        ctx_non_att = model_1l.prefill([text_left, Chunk('summary', attended_by = 'none', attend_without_pos = True), text_right])
+        ctx_att_override = model_1l.prefill([text_left, Chunk('cls_pos', attended_by = 'all', attend_without_pos = 'to'), text_right])
+        assert ctx_non_att.seq_len == ctx_plain.seq_len
+        assert allclose(ctx_non_att.last_logits, ctx_plain.last_logits, atol = 1e-5)
+        assert ctx_att_override.seq_len == ctx_plain.seq_len + 1
+        assert ctx_att_override.cache_no_pos_keys.sum().item() == 1
+
+        # 3-layer chunk reorder invariance across isolated obs blocks
+
+        obs_1, obs_2 = randn(2, 6), randn(2, 6)
+        seq_ord_a = [tensor((1,)), ('obs', obs_1), tensor((2, 3)), ('obs', obs_2), 'cls_pos', 'cls_np']
+        seq_ord_b = [tensor((1, 2, 3, 4, 5)), ('obs', obs_2), tensor((6, 7, 8, 9, 10)), ('obs', obs_1), 'cls_pos', 'cls_np']
+        order_a = model_3l.forward_learned_tokens(seq_ord_a)
+        order_b = model_3l.forward_learned_tokens(seq_ord_b)
+
+        (pos_ord_a,), (pos_ord_b,) = order_a.get('cls_pos'), order_b.get('cls_pos')
+        (np_ord_a,), (np_ord_b,) = order_a.get('cls_np'), order_b.get('cls_np')
+
+        assert not allclose(pos_ord_a, pos_ord_b, atol = 1e-4)
+        assert allclose(np_ord_a, np_ord_b, atol = 1e-5)
+
+    # validation guards
+
+    for invalid in (
+        lambda: Modality(dim_latent = 4, attend_without_pos = True),
+        lambda: Modality(num_tokens = 8, attend_without_pos = True),
+        lambda: Modality(num_learned_tokens = 1, attend_without_pos = 1),
+        lambda: Modality(num_learned_tokens = 1, attend_without_pos = 'invalid'),
+        lambda: Chunk('cls_pos', attend_without_pos = 'yes'),
+        lambda: model_1l.forward_learned_tokens([seq_a, Chunk(seq_a, attend_without_pos = True), 'cls_pos']),
+    ):
+        with pytest.raises(AssertionError, match = 'attend_without_pos'):
+            invalid()
+
+
+@param('block_causal', (True, False))
+def test_cls_attend_without_pos_prefill_and_grad(block_causal: bool):
+    manual_seed(17)
+
+    model = Transfusion(
+        num_text_tokens = 16,
+        modalities = dict(
+            obs = Modality(dim_latent = 6, default_shape = (2,)),
+            actions = Modality(dim_latent = 4, default_shape = (3,)),
+            v = Modality(num_learned_tokens = 1, attend_to = ('text', 'obs'), attend_without_pos = True, head = nn.Linear(24, 5)),
+            q = Modality(num_learned_tokens = 2, attend_to = ('text', 'obs', 'actions'), attend_without_pos = True, head = nn.Linear(24, 5)),
+            summary = Modality(num_learned_tokens = 2, attended_by = 'all', attend_without_pos = True),
+        ),
+        block_causal = block_causal,
+        prob_uncond = 0.,
+        transformer = dict(dim = 24, depth = 2, dim_head = 12, heads = 2, use_value_residual = True),
+    ).eval()
+
+    text = tensor((1, 4, 7))
+    obs, act, act_alt = randn(2, 6), randn(3, 4), randn(3, 4)
+
+    with no_grad():
+        v_full = eval_learned(model, [text, ('obs', obs), 'v'], 'v')
+        q_full = eval_learned(model, [text, ('obs', obs), ('actions', act), 'q'], 'q')
+        q_alt = eval_learned(model, [text, ('obs', obs), ('actions', act_alt), 'q'], 'q')
+
+        # prefill, ragged batch, extend_prefill, strip_forced_prefix
+
+        ctx = model.prefill([text, ('obs', obs)])
+        assert allclose(eval_learned(model, 'v', 'v', prefilled = ctx), v_full, atol = 1e-5)
+        assert allclose(eval_learned(model, [('actions', act), 'q'], 'q', prefilled = ctx), q_full, atol = 1e-5)
+
+        ragged = model.forward_learned_tokens([['v'], [('actions', act_alt), 'v', 'q']], prefilled = ctx)
+        v_first, v_second = ragged.get('v')
+        _, q_second = ragged.get('q')
+        assert allclose(v_first, v_full, atol = 1e-5)
+        assert allclose(v_second, v_full, atol = 1e-5)
+        assert allclose(q_second, q_alt, atol = 1e-5)
+
+        ctx_ext = model.extend_prefill(ctx, [('actions', act)])
+        ctx_strip = model.prefill([text, ('obs', obs)], force_modality_at_start = ('actions', (3,))).strip_forced_prefix()
+        assert allclose(eval_learned(model, 'q', 'q', prefilled = ctx_ext), q_full, atol = 1e-5)
+        assert allclose(eval_learned(model, 'v', 'v', prefilled = ctx_strip), v_full, atol = 1e-5)
+
+        # sample_one(return_prefilled = True) preserves cache_rot_pos for inverse RoPE
+
+        _, sampled_ctx = model.sample_one(
+            [text, ('obs', obs)],
+            max_length = 4,
+            text_temperature = 0.,
+            cfg_scale = 1.,
+            force_modality_at_start = ('actions', (3,)),
+            modality_steps = 2,
+            return_prefilled = True
+        )
+        ctx_rebuilt = model.prefill(sampled_ctx.sample, prepend_sos = False)
+        assert equal(sampled_ctx.cache_rot_pos, ctx_rebuilt.cache_rot_pos)
+        assert allclose(
+            eval_learned(model, 'q', 'q', prefilled = sampled_ctx),
+            eval_learned(model, 'q', 'q', prefilled = ctx_rebuilt),
+            atol = 1e-5
+        )
+
+        # C-stream attendable no-pos ('gather'/'keys' modes), extend_prefill, & cached decode + CFG parity
+
+        for sum_mode in ('from', 'to', 'both'):
+            sum_item = Chunk('summary', attend_without_pos = sum_mode)
+            ctx_sum = model.prefill([text, sum_item, ('obs', obs)])
+            assert ctx_sum.tokens_seen == ctx.tokens_seen
+
+            ctx_sum_ext = model.extend_prefill(model.prefill([text]), [sum_item, ('obs', obs)])
+            assert allclose(ctx_sum.last_logits, ctx_sum_ext.last_logits, atol = 1e-5)
+
+            for probe_key, probe_chunk in (('q', 'q'), ('q', Chunk('q', attend_without_pos = False))):
+                sum_uncached = eval_learned(model, [text, sum_item, ('obs', obs), ('actions', act), probe_chunk], probe_key)
+                sum_cached = eval_learned(model, [('actions', act), probe_chunk], probe_key, prefilled = ctx_sum)
+                sum_ext_cached = eval_learned(model, [('actions', act), probe_chunk], probe_key, prefilled = ctx_sum_ext)
+                assert allclose(sum_uncached, sum_cached, atol = 1e-5)
+                assert allclose(sum_uncached, sum_ext_cached, atol = 1e-5)
+
+            # AR text + continuous flow ODE + CFG: cache_kv = False vs cache_kv = True exact parity
+            init_noise = randn(3, 4)
+            sample_kw = dict(
+                prompt = [text, sum_item, ('obs', obs)],
+                uncond_prompt = [tensor((2,)), ('obs', obs)],
+                force_modality_at_start = ('actions', (3,)),
+                init_modality_noise = init_noise,
+                modality_steps = 2,
+                max_length = 8,
+                text_temperature = 0.,
+                cfg_scale = 2.,
+                return_only_generated = True
+            )
+            gen_nocache = model.sample_one(**sample_kw, cache_kv = False)
+            gen_cached = model.sample_one(**sample_kw, cache_kv = True)
+            assert len(gen_nocache) == len(gen_cached)
+            for item_a, item_b in zip(gen_nocache, gen_cached):
+                if isinstance(item_a, tuple):
+                    (_, val_a, *_), (_, val_b, *_) = item_a, item_b
+                    assert allclose(val_a, val_b, atol = 1e-4)
+                else:
+                    assert equal(item_a, item_b)
+
+        assert eval_learned(model, 'v', 'v', prepend_sos = False).shape == (1, 1, 5)
+
+        # training loss invariance + ragged strategy parity
+
+        times = tensor(((0.25, 0.75),))
+        with patch('torch.randn_like', side_effect = zeros_like):
+            base_loss, base_bd = model([[text, ('obs', obs), ('actions', act)]], times = times, return_breakdown = True)
+            vq_loss, vq_bd, vq_toks = model(
+                [[text, ('obs', obs), 'v', ('actions', act), 'q']],
+                times = times, return_breakdown = True, return_learned_tokens = True
+            )
+
+        assert allclose(base_loss, vq_loss, atol = 1e-5)
+        assert allclose(base_bd.text, vq_bd.text, atol = 1e-5)
+        for flow_a, flow_b in zip(base_bd.flow, vq_bd.flow):
+            assert allclose(flow_a, flow_b, atol = 1e-5)
+
+        if block_causal:
+            (v_train,), (q_train,) = vq_toks.get('v'), vq_toks.get('q')
+            assert allclose(v_train, v_full, atol = 1e-5)
+            assert allclose(q_train, q_full, atol = 1e-5)
+
+        ragged_batch = [
+            [text, ('obs', obs), 'v', ('actions', act), 'q', Chunk('v', attend_without_pos = False)],
+            [tensor((2,)), ('obs', obs), 'q'],
+        ]
+        ragged_times = tensor(((0.3, 0.7), (0.5, 0.0)))
+
+        with patch('torch.randn_like', side_effect = zeros_like):
+            model.modality_processing = 'naive'
+            ref_loss, ref_tokens = model(ragged_batch, times = ragged_times, return_learned_tokens = True)
+
+            for strategy in ('grouped', 'flat', 'hybrid', 'auto'):
+                model.modality_processing = strategy
+                loss, tokens = model(ragged_batch, times = ragged_times, return_learned_tokens = True)
+                assert allclose(loss, ref_loss, atol = 1e-5)
+
+                for key in ('v', 'q'):
+                    for tok, ref_tok in zip(tokens.get(key), ref_tokens.get(key)):
+                        assert allclose(tok, ref_tok, atol = 1e-5)
+
+    # strict gradient isolation + differentiable cached-prefix QGF
+
+    model.train()
+    obs_req = obs.clone().requires_grad_()
+    act_req = act.clone().requires_grad_()
+    v_param, q_param = learned_param(model, 'v'), learned_param(model, 'q')
+
+    loss, tok_out = model([[text, ('obs', obs_req), 'v', ('actions', act_req), 'q']], return_learned_tokens = True)
+    (v_out,), (q_out,) = tok_out.get('v'), tok_out.get('q')
+
+    for grad in autograd.grad(loss, (v_param, q_param), allow_unused = True, retain_graph = True):
+        assert _is_zero_grad(grad)
+
+    v_grad_obs, v_grad_act, v_grad_v, v_grad_q = autograd.grad(
+        v_out.square().sum(), (obs_req, act_req, v_param, q_param), allow_unused = True, retain_graph = True
     )
-    try:
-        times = tensor([[0.4, 0.7]])
-        model([[text, ('obs', obs), ('actions', act)]], times = times)
-        model([[text, 'summary_z', ('obs', obs), ('actions', act)]], times = times)
-    finally:
-        handle.remove()
+    q_grad_obs, q_grad_act, q_grad_v, q_grad_q = autograd.grad(
+        q_out.square().sum(), (obs_req, act_req, v_param, q_param), allow_unused = True
+    )
 
-    rot_plain, rot_with_blk = captured
-    assert torch.allclose(rot_plain[:, :, :4], rot_with_blk[:, :, :4])
-    assert torch.allclose(rot_plain[:, :, 4:], rot_with_blk[:, :, 6:])
+    assert v_grad_obs.abs().sum() > 0.
+    assert _is_zero_grad(v_grad_act)
+    assert v_grad_v.abs().sum() > 0.
+    assert _is_zero_grad(v_grad_q)
 
-    # 3. pos_width validation guard
-    with pytest.raises(AssertionError, match = 'pos_width'):
-        Modality(num_learned_tokens = 3, pos_width = 2)
+    assert q_grad_obs.abs().sum() > 0.
+    assert q_grad_act.abs().sum() > 0.
+    assert _is_zero_grad(q_grad_v)
+    assert q_grad_q.abs().sum() > 0.
+
+    model.eval()
+    act_qgf = act.clone().detach().requires_grad_()
+    q_qgf = eval_learned(model, [('actions', act_qgf), 'q'], 'q', prefilled = model.prefill([text, ('obs', obs)]))
+    grad_act, = autograd.grad(q_qgf.square().sum(), act_qgf)
+    assert grad_act.abs().sum() > 0.
+
+
+def test_cls_attend_without_pos_variants_and_backends():
+    manual_seed(29)
+
+    # LASER, MoT experts, qk_rmsnorm = False
+
+    for attn_laser, qk_norm, use_mot in ((True, True, False), (False, False, True)):
+        model = Transfusion(
+            num_text_tokens = 12,
+            modalities = dict(
+                obs = Modality(dim_latent = 4, default_shape = (2,), expert = use_mot),
+                cls_np = Modality(num_learned_tokens = 2, attend_without_pos = True, expert = use_mot),
+                summary_np = Modality(num_learned_tokens = 1, attended_by = 'all', attend_without_pos = True, expert = use_mot),
+            ),
+            prob_uncond = 0.,
+            transformer = dict(dim = 16, depth = 2, dim_head = 8, heads = 2, attn_laser = attn_laser, qk_rmsnorm = qk_norm),
+        )
+
+        seq_text, seq_obs = tensor((1, 2, 3)), randn(2, 4)
+        loss, toks = model([[seq_text, 'summary_np', ('obs', seq_obs), 'cls_np']], return_learned_tokens = True)
+        (cls_out,) = toks.get('cls_np')
+        (loss + cls_out.square().sum()).backward()
+        assert isfinite(loss)
+        assert isfinite(cls_out).all()
+
+        model.eval()
+        with no_grad():
+            ref = eval_learned(model, [seq_text, 'summary_np', ('obs', seq_obs), 'cls_np'], 'cls_np')
+            ctx = model.prefill([seq_text, 'summary_np', ('obs', seq_obs)])
+            got = eval_learned(model, 'cls_np', 'cls_np', prefilled = ctx)
+            assert allclose(ref, got, atol = 1e-4)
+
+    # hardware accelerator forward / backward / prefill parity (MPS, Triton, FlexAttention)
+
+    targets = tuple(
+        (torch.device(dev_name), backend)
+        for avail, dev_name, backend in (
+            (is_mps_transfusion_available(), 'mps', 'mps'),
+            (cuda_available and is_triton_transfusion_available(), 'cuda', 'triton'),
+            (cuda_available and exists(flex_attention), 'cuda', 'flex'),
+        )
+        if avail
+    )
+
+    if not targets:
+        return
+
+    cpu_model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(
+            obs = Modality(dim_latent = 6, default_shape = (2,)),
+            actions = Modality(dim_latent = 4, default_shape = (2,)),
+            v = Modality(num_learned_tokens = 1, attend_to = ('text', 'obs'), attend_without_pos = True),
+            q = Modality(num_learned_tokens = 2, attend_to = ('text', 'obs', 'actions'), attend_without_pos = True),
+            summary = Modality(num_learned_tokens = 2, attended_by = 'all', attend_without_pos = True),
+        ),
+        block_causal = True,
+        prob_uncond = 0.,
+        transformer = dict(dim = 32, depth = 2, dim_head = 16, heads = 2, attn_backend = 'default'),
+    )
+    t_cpu, obs_cpu, act_cpu = tensor((1, 2, 3)), randn(2, 6), randn(2, 4)
+    times_cpu = tensor(((0.3, 0.7),))
+
+    for dev, backend in targets:
+        acc_model = deepcopy(cpu_model).to(dev)
+        acc_model.transformer.attn_backend = backend
+        cpu_model.train()
+
+        for mid in (
+            (),
+            (Chunk('summary', attend_without_pos = 'from'),),
+            (Chunk('summary', attend_without_pos = 'to'),),
+            ('summary',),
+        ):
+            obs_c, act_c = obs_cpu.clone().requires_grad_(), act_cpu.clone().requires_grad_()
+            obs_d, act_d = obs_cpu.to(dev).detach().requires_grad_(), act_cpu.to(dev).detach().requires_grad_()
+            seq_c = [t_cpu, *mid, ('obs', obs_c), 'v', ('actions', act_c), 'q']
+            seq_d = [t_cpu.to(dev), *mid, ('obs', obs_d), 'v', ('actions', act_d), 'q']
+
+            with patch('torch.randn_like', side_effect = zeros_like):
+                loss_c, toks_c = cpu_model([seq_c], times = times_cpu, return_learned_tokens = True)
+                loss_d, toks_d = acc_model([seq_d], times = times_cpu.to(dev), return_learned_tokens = True)
+
+            (v_c,), (q_c,) = toks_c.get('v'), toks_c.get('q')
+            (v_d,), (q_d,) = toks_d.get('v'), toks_d.get('q')
+
+            assert allclose(loss_c, loss_d.cpu(), atol = 1e-4)
+            assert allclose(v_c, v_d.cpu(), atol = 1e-4)
+            assert allclose(q_c, q_d.cpu(), atol = 1e-4)
+
+            grads_c = autograd.grad(loss_c + v_c.square().sum() + q_c.square().sum(), (obs_c, act_c))
+            grads_d = autograd.grad(loss_d + v_d.square().sum() + q_d.square().sum(), (obs_d, act_d))
+            for g_c, g_d in zip(grads_c, grads_d):
+                assert allclose(g_c, g_d.cpu(), atol = 2e-4)
+
+        # empty-row positional pass edge case: leading 'to'-only summary with prepend_sos = False
+        obs_c, obs_d = obs_cpu.clone().requires_grad_(), obs_cpu.to(dev).detach().requires_grad_()
+        sum_to = Chunk('summary', attend_without_pos = 'to')
+        (lead_c,) = cpu_model.forward_learned_tokens([sum_to, ('obs', obs_c), 'v'], prepend_sos = False).get('v')
+        (lead_d,) = acc_model.forward_learned_tokens([sum_to, ('obs', obs_d), 'v'], prepend_sos = False).get('v')
+        assert allclose(lead_c, lead_d.cpu(), atol = 1e-4)
+        (g_lead_c,), (g_lead_d,) = autograd.grad(lead_c.square().sum(), obs_c), autograd.grad(lead_d.square().sum(), obs_d)
+        assert allclose(g_lead_c, g_lead_d.cpu(), atol = 2e-4)
+
+        cpu_model.eval()
+        acc_model.eval()
+        with no_grad():
+            ctx_d = acc_model.prefill([t_cpu.to(dev), 'summary', ('obs', obs_cpu.to(dev))])
+            v_cpu = eval_learned(cpu_model, [t_cpu, 'summary', ('obs', obs_cpu), 'v'], 'v')
+            q_cpu = eval_learned(cpu_model, [t_cpu, 'summary', ('obs', obs_cpu), ('actions', act_cpu), 'q'], 'q')
+            v_dev = eval_learned(acc_model, 'v', 'v', prefilled = ctx_d).cpu()
+            q_dev = eval_learned(acc_model, [('actions', act_cpu.to(dev)), 'q'], 'q', prefilled = ctx_d).cpu()
+            assert allclose(v_cpu, v_dev, atol = 1e-4)
+            assert allclose(q_cpu, q_dev, atol = 1e-4)
 
 
 @pytest.mark.parametrize('block_causal', (True, False))
@@ -3450,7 +3956,7 @@ def test_mixture_of_transformers_experts(block_causal: bool):
 
 # custom triton (cuda) & metal (mps) flash attention parity
 
-def _ref_attention(q, k, v, mask = None, attn_bias = None, softclamp_value = None):
+def _ref_attention(q, k, v, mask = None, attn_bias = None, softclamp_value = None, return_lse = False):
     k = repeat_interleave_to_match(k, q, dim = 1)
     v = repeat_interleave_to_match(v, q, dim = 1)
 
@@ -3464,7 +3970,11 @@ def _ref_attention(q, k, v, mask = None, attn_bias = None, softclamp_value = Non
 
     all_masked = sim.isinf().all(dim = -1, keepdim = True)
     attn = sim.masked_fill(all_masked, 0.).softmax(dim = -1).masked_fill(all_masked, 0.)
-    return einsum(attn, v.float(), 'b h i j, b h j d -> b h i d').to(q.dtype)
+    out = einsum(attn, v.float(), 'b h i j, b h j d -> b h i d').to(q.dtype)
+    if not return_lse:
+        return out
+    lse = torch.where(all_masked.squeeze(-1), float('inf'), torch.logsumexp(sim.masked_fill(all_masked, 0.), dim = -1) / math.log(2.0))
+    return out, lse
 
 
 def _assert_backend_modes_parity(attn_fn, device, *, test_bias = False):
@@ -3626,7 +4136,36 @@ def test_triton_transfusion_attention_modes():
     if not (cuda_available and is_triton_transfusion_available()):
         return pytest.skip('requires CUDA + Triton')
 
-    _assert_backend_modes_parity(triton_transfusion_attention, torch.device('cuda'), test_bias = True)
+    dev = torch.device('cuda')
+    _assert_backend_modes_parity(triton_transfusion_attention, dev, test_bias = True)
+
+    # differentiable return_lse (fwd + bwd w.r.t. both out and lse, including empty rows and lse-only grad)
+    q = (randn(2, 2, 40, 32, device = dev) * 0.5).requires_grad_()
+    k = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
+    v = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
+    out, lse = triton_transfusion_attention(q, k, v, causal = True, softclamp_value = 30., return_lse = True)
+    assert lse.requires_grad
+
+    i = torch.arange(40, device = dev)[:, None]
+    j = torch.arange(16, device = dev)[None, :]
+    cm = (j <= i + (16 - 40))[None, None]
+    qr, kr, vr = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    ref, ref_lse = _ref_attention(qr, kr, vr, mask = cm, softclamp_value = 30., return_lse = True)
+    valid_rows = isfinite(ref_lse)
+    assert allclose(out, ref, atol = 1e-3, rtol = 1e-3)
+    assert allclose(lse[valid_rows], ref_lse[valid_rows], atol = 1e-3, rtol = 1e-3)
+
+    w_o, w_l = randn(out.shape, device = dev), randn(lse.shape, device = dev)
+    grads_tri = autograd.grad((out * w_o).sum() + (lse[valid_rows] * w_l[valid_rows]).sum(), (q, k, v), retain_graph = True)
+    grads_ref = autograd.grad((ref * w_o).sum() + (ref_lse[valid_rows] * w_l[valid_rows]).sum(), (qr, kr, vr), retain_graph = True)
+    for gt, gr in zip(grads_tri, grads_ref):
+        assert allclose(gt, gr, atol = 2e-3, rtol = 2e-3)
+
+    # lse-only gradient (grad_out = None)
+    lse_tri_g = autograd.grad((lse[valid_rows] * w_l[valid_rows]).sum(), (q, k))
+    lse_ref_g = autograd.grad((ref_lse[valid_rows] * w_l[valid_rows]).sum(), (qr, kr))
+    for gt, gr in zip(lse_tri_g, lse_ref_g):
+        assert allclose(gt, gr, atol = 2e-3, rtol = 2e-3)
 
 
 @pytest.mark.parametrize('block_causal', (False, True))
@@ -4426,18 +4965,27 @@ def test_attn_plan_validation_dense_broadcast_and_backend_fallback():
     loss_big.backward()
     assert torch.isfinite(loss_big)
 
-    # 4. MPS return_lse marks lse non-differentiable, and handles C=64/128 bit boundaries + N_q > N_k causal
+    # 4. MPS return_lse is differentiable (fwd + bwd w.r.t. lse), and handles C=64/128 bit boundaries + N_q > N_k causal
     q = (randn(2, 2, 40, 32, device = dev) * 0.5).requires_grad_()
     k = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
     v = (randn(2, 2, 16, 32, device = dev) * 0.5).requires_grad_()
-    out, lse = mps_transfusion_attention(q, k, v, causal = True, return_lse = True)
-    assert not lse.requires_grad
+    out, lse = mps_transfusion_attention(q, k, v, causal = True, softclamp_value = 30., return_lse = True)
+    assert lse.requires_grad
 
     i = torch.arange(40, device = dev)[:, None]
     j = torch.arange(16, device = dev)[None, :]
     cm = (j <= i + (16 - 40))[None, None]
-    ref = _ref_attention(q.detach(), k.detach(), v.detach(), mask = cm)
-    assert torch.allclose(out, ref, atol = 1e-3, rtol = 1e-3)
+    qr, kr, vr = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    ref, ref_lse = _ref_attention(qr, kr, vr, mask = cm, softclamp_value = 30., return_lse = True)
+    assert allclose(out, ref, atol = 1e-3, rtol = 1e-3)
+    valid_rows = isfinite(ref_lse)
+    assert allclose(lse[valid_rows], ref_lse[valid_rows], atol = 1e-3, rtol = 1e-3)
+
+    w_o, w_l = randn(out.shape, device = dev), randn(lse.shape, device = dev)
+    grads_mps = autograd.grad((out * w_o).sum() + (lse[valid_rows] * w_l[valid_rows]).sum(), (q, k, v))
+    grads_ref = autograd.grad((ref * w_o).sum() + (ref_lse[valid_rows] * w_l[valid_rows]).sum(), (qr, kr, vr))
+    for gm, gr in zip(grads_mps, grads_ref):
+        assert allclose(gm, gr, atol = 2e-3, rtol = 2e-3)
 
     for num_chunks in (64, 128):
         qc = (randn(2, 2, 48, 32, device = dev) * 0.5).requires_grad_()
@@ -4955,7 +5503,7 @@ def test_e2e_prefill_cfg_chunk_rules_and_learned_tokens(cache_uncond: bool, attn
     # prefilled learned-token parity (causal self_attn, out-of-order p-to-p, excluded & learned-to-learned Chunk)
     suffix = [Chunk('p2', attend_to = ('img', 'p1'), cross_attn = 'full'), 'p1', Chunk('p1', loss_weight = False)]
     ref_l = model.forward_learned_tokens([[t1, 'c1', ('img', img_x), *suffix]], context_time = 1.0)
-    ctx_l = model.prefill([t1, Chunk('p1', attended_by = 'p2'), 'c1', ('img', img_x)], context_time = 1.0)
+    ctx_l = model.prefill([t1, Chunk('p1', attended_by = 'p2', pos_width = 0), 'c1', ('img', img_x)], context_time = 1.0)
     pre_l = model.forward_learned_tokens([suffix], prefilled = ctx_l, context_time = 1.0)
     for key in ('p1', 'p2'):
         assert torch.allclose(ref_l[key][0], pre_l[key][0], atol = 1e-5)

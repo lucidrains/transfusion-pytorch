@@ -634,6 +634,43 @@ align_loss = sum(
 pooled = intermediates.clean.map(lambda h: h.mean(dim = -2))
 ```
 
+### Learned / CLS tokens
+
+Register learned token blocks with `Modality(num_learned_tokens = ...)`. By default they act as pure information sponges: not attended to (`attended_by = 'none'`) and zero positional width (`pos_width = 0`, never advancing RoPE positions).
+
+```python
+from torch import nn, randint, randn
+from transfusion_pytorch import Transfusion, Modality, Chunk
+
+model = Transfusion(
+    num_text_tokens = 256,
+    modalities = dict(
+        image = Modality(dim_latent = 16, default_shape = (4,)),
+        cls = Modality(
+            num_learned_tokens = 1,                  # defaults: attended_by = 'none', pos_width = 0
+            attend_without_pos = True,               # True/'both' | 'from' | 'to' | False/'none'
+            head = nn.Linear(512, 1)
+        ),
+        memory = Modality(
+            num_learned_tokens = 4,
+            attended_by = 'all',                     # 'none' (default) | 'all' | ('text', ...)
+            attend_without_pos = 'both',             # no RoPE attending to or from this block
+            pos_width = 1                            # 0 (default) | 1 | num_learned_tokens
+        )
+    ),
+    transformer = dict(dim = 512, depth = 8)
+)
+
+batch = [
+    [randint(0, 256, (16,)), 'memory', ('image', randn(4, 16)), 'cls'],
+    [randint(0, 256, (12,)), Chunk('memory', attended_by = 'none', attend_without_pos = 'from', pos_width = 0)]
+]
+
+loss, tokens = model(batch, return_learned_tokens = True)
+cls_out = tokens['cls'][0]                           # (num_occurrences, 1, 1)
+(loss + cls_out.square().mean()).backward()
+```
+
 ## Citations
 
 ```bibtex

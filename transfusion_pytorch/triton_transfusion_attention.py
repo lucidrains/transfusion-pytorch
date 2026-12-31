@@ -1956,19 +1956,19 @@ class TritonTransfusionAttention(torch.autograd.Function):
         ctx.return_lse = return_lse
 
         if return_lse:
-            ctx.mark_non_differentiable(lse)
             return out, lse
 
         return out
 
     @staticmethod
     def backward(ctx, *grad_outputs):
-        grad_out = grad_outputs[0]
         q, k, v, out, lse, bias_f32 = ctx.saved_tensors
         plan: TransfusionAttnPlan = ctx.plan
         config: TransfusionAttnConfig = ctx.config
         rng_seed: int = ctx.rng_seed
 
+        grad_out = torch.zeros_like(out) if not exists(grad_outputs[0]) else grad_outputs[0]
+        grad_lse = grad_outputs[1] if (ctx.return_lse and len(grad_outputs) > 1) else None
         grad_out = grad_out.contiguous().to(q.dtype)
         batch, heads, q_len, dim_qk = shape(q, 'b h n d')
         _, kv_heads, k_len, dim_v = shape(v, 'b hkv n d')
@@ -1991,6 +1991,8 @@ class TritonTransfusionAttention(torch.autograd.Function):
                 D_V = dim_v, D_V_PAD = dim_v_pad, D_V_EXACT = (dim_v == dim_v_pad),
                 BLOCK_M = 64, num_warps = 4
             )
+            if exists(grad_lse):
+                delta_vec.sub_(grad_lse.to(torch.float32), alpha = LOG2E)
         else:
             delta_vec = dummy_f32
 
