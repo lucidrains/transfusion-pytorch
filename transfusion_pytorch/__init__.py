@@ -1,5 +1,8 @@
 from transfusion_pytorch.transfusion import (
     Transfusion,
+    Transformer,
+    ExpertRoute,
+    build_expert_route,
     Modality,
     LogitNormal,
     logit_normal_time_dist,
@@ -48,6 +51,9 @@ from transfusion_pytorch.mps_transfusion_attention import (
 
 __all__ = (
     'Transfusion',
+    'Transformer',
+    'ExpertRoute',
+    'build_expert_route',
     'Modality',
     'ModalityItem',
     'ModalitySample',

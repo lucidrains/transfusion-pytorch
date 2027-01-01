@@ -2850,6 +2850,54 @@ class RMSNorm(Module):
     def forward(self, x):
         return F.rms_norm(x, (self.dim,), (self.gamma + self.init_scale).to(x.dtype), eps = self.eps) # use unit offset from Ohad Rubin
 
+class RMSNormWrapper(Module):
+    @beartype
+    def __init__(
+        self,
+        fn: Module,
+        dim: int,
+        num_experts: int = 1
+    ):
+        super().__init__()
+        self.fn = fn
+        self.dim = dim
+        self.num_experts = num_experts
+        self.norms = ModuleList([RMSNorm(dim) for _ in range(num_experts)])
+
+    @typecheck
+    def forward(
+        self,
+        x: Float['b n {self.dim}'],
+        expert_ids: ExpertRoute | Int['b n'] | None = None,
+        **kwargs
+    ):
+        route = None if (self.num_experts == 1 or not exists(expert_ids)) else (
+            expert_ids if isinstance(expert_ids, ExpertRoute) else build_expert_route(expert_ids, self.num_experts)
+        )
+
+        if not exists(route) or exists(route.single):
+            h = self.norms[route.single if exists(route) else 0](x)
+            return self.fn(h, expert_ids = route, **kwargs) if exists(route) else self.fn(h, **kwargs)
+
+        if isinstance(self.fn, FeedForward):
+            return route.merge([
+                self.fn.experts[idx](self.norms[idx](xc))
+                for (idx, _), xc in zip(route.active, route.split(x))
+            ])
+
+        if isinstance(self.fn, Attention):
+            out_c, orig_v, kv_cache = self.fn._forward_expert_chunks(
+                route.split(x), route,
+                pre_norms = self.norms,
+                **kwargs
+            )
+            out: Any = route.merge(out_c)
+            if kwargs.get('return_values', False):
+                out = (out, orig_v)
+            return (out, kv_cache) if kwargs.get('return_kv_cache', False) else out
+
+        return self.fn(route_experts(x, self.norms, route), expert_ids = route, **kwargs)
+
 # attention residual
 # https://arxiv.org/abs/2603.15031 (Attention Residuals, Kimi)
 # https://arxiv.org/abs/2607.27230 (Multi-Head Attention Residuals, Luo et al.)
@@ -2964,9 +3012,12 @@ class FeedForward(Module):
         num_experts: int = 1,
         swiglu: bool = False,
         bias: bool = True,
+        dim_inner: int | None = None,
     ):
         super().__init__()
-        dim_inner = int(dim * expansion_factor * 2 / 3)
+        dim_inner = default(dim_inner, int(dim * expansion_factor * 2 / 3))
+        assert dim_inner > 0, '`dim_inner` must be positive'
+        self.dim_inner = dim_inner
         self.swiglu = swiglu
 
         def make_ff():
@@ -3512,6 +3563,13 @@ class Attention(Module):
         gate_outs: list[Tensor] | None = [] if self.gate_values else None
         mix_outs: list[Tensor] | None = [] if need_mix else None
         used_fused_rope = False
+        is_ada_pre = bool(pre_norms) and isinstance(pre_norms[0], AdaNorm)
+
+        def apply_pre(i: int, idx: int) -> Tensor:
+            if not exists(pre_norms):
+                return x_c[i]
+            norm = pre_norms[idx]
+            return norm(x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i]) if is_ada_pre else norm(x_c[i])
 
         if exists(fused_qk_fn):
             rot_chunks = _expert_rot_chunks
@@ -3521,10 +3579,7 @@ class Attention(Module):
             used_fused_rope = exists(rot)
             qs, ks, vs = [], [], []
             for i, (idx, _) in enumerate(route.active):
-                h = (
-                    pre_norms[idx](x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i])
-                    if exists(pre_norms) else x_c[i]
-                )
+                h = apply_pre(i, idx)
                 exp = self.experts[idx]
                 cos_i, sin_i = rot_chunks[i] if exists(rot_chunks) else (None, None)
                 qi, ki, vi = exp.qkv_tuple_fused_cs(h, cos_i, sin_i, fused_qk_fn)
@@ -3546,10 +3601,7 @@ class Attention(Module):
         else:
             qkv_outs: list[Tensor] = []
             for i, (idx, _) in enumerate(route.active):
-                h = (
-                    pre_norms[idx](x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i])
-                    if exists(pre_norms) else x_c[i]
-                )
+                h = apply_pre(i, idx)
                 exp = self.experts[idx]
                 qkv_outs.append(stack(exp._project_qkv(h), dim = -3))
                 if self.gate_values:
@@ -3684,6 +3736,7 @@ class Transformer(Module):
         heads = 8,
         dropout = 0.,
         ff_expansion_factor = 4,
+        ff_dim_inner: int | None = None,
         ff_swiglu: bool = False,
         attn_kwargs: dict = dict(),
         ff_kwargs: dict = dict(),
@@ -3696,6 +3749,8 @@ class Transformer(Module):
         flash: bool | None = None,
         qk_rmsnorm = True,
         use_value_residual = False,
+        use_ada_norm: bool = True,
+        use_attn_res: bool = True,
         attn_res_heads: int = 1,
         num_experts: int = 1
     ):
@@ -3703,12 +3758,15 @@ class Transformer(Module):
 
         assert depth > 0, '`depth` must be > 0'
         assert num_experts >= 1, '`num_experts` must be >= 1'
-        assert attn_res_heads >= 1 and divisible_by(dim, attn_res_heads), '`dim` must be divisible by `attn_res_heads`'
+        if use_attn_res:
+            assert attn_res_heads >= 1 and divisible_by(dim, attn_res_heads), '`dim` must be divisible by `attn_res_heads`'
         use_flex_attn, use_triton_attn, use_mps_attn = resolve_attn_backend(attn_backend, use_flex_attn, use_triton_attn, use_mps_attn, flash = flash)
         self.use_flex_attn = use_flex_attn
         self.use_triton_attn = use_triton_attn
         self.use_mps_attn = use_mps_attn
         self.use_value_residual = use_value_residual
+        self.use_ada_norm = use_ada_norm
+        self.use_attn_res = use_attn_res
         self.unet_skips = unet_skips
         self.num_experts = num_experts
 
@@ -3720,7 +3778,7 @@ class Transformer(Module):
             RandomFourierEmbed(dim),
             Linear(dim + 1, dim * 4),
             nn.SiLU()
-        )
+        ) if use_ada_norm else None
 
         # layers
 
@@ -3735,18 +3793,48 @@ class Transformer(Module):
 
             attn = Attention(dim = dim, dim_head = dim_head, heads = heads, dropout = dropout, use_flex_attn = use_flex_attn, use_triton_attn = use_triton_attn, use_mps_attn = use_mps_attn, learned_value_residual_mix = not is_first and use_value_residual, laser = attn_laser, qk_rmsnorm = qk_rmsnorm, num_experts = num_experts, **attn_kwargs)
 
-            ff = FeedForward(dim = dim, expansion_factor = ff_expansion_factor, num_experts = num_experts, **{'dropout': dropout, 'swiglu': ff_swiglu, **ff_kwargs})
+            ff = FeedForward(dim = dim, expansion_factor = ff_expansion_factor, num_experts = num_experts, **{'dropout': dropout, 'swiglu': ff_swiglu, 'dim_inner': ff_dim_inner, **ff_kwargs})
 
-            attn = AdaptiveWrapper(attn, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
-            ff = AdaptiveWrapper(ff, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
+            wrap = (
+                partial(AdaptiveWrapper, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
+                if use_ada_norm else
+                partial(RMSNormWrapper, dim = dim, num_experts = num_experts)
+            )
 
-            attn_res = ModuleList([AttentionResidual(dim = dim, heads = attn_res_heads) for _ in range(num_experts)])
+            attn = wrap(attn)
+            ff = wrap(ff)
+
+            attn_res = ModuleList([AttentionResidual(dim = dim, heads = attn_res_heads) for _ in range(num_experts)]) if use_attn_res else None
 
             layers.append(ModuleList([skip_proj, attn, ff, attn_res]))
 
         self.layers = layers
         self.norm = ModuleList([RMSNorm(dim) for _ in range(num_experts)])
         self.has_laser = attn_laser
+
+    def expert_parameters(self, *expert_ids: int) -> list[nn.Parameter]:
+        assert len(expert_ids) > 0, 'pass at least one expert id to `expert_parameters`'
+        assert all(isinstance(eid, int) and not isinstance(eid, bool) and 0 <= eid < self.num_experts for eid in expert_ids), (
+            f'expert ids must be ints in [0, {self.num_experts}), received {expert_ids!r}'
+        )
+
+        target_ids = set(expert_ids)
+        mods: list[Module | None] = [self.to_time_cond] if 0 in target_ids else []
+
+        for eid in target_ids:
+            for skip_proj, attn, ff, attn_res in self.layers:
+                mods.extend((
+                    skip_proj[eid] if exists(skip_proj) else None,
+                    (attn.ada_norms if self.use_ada_norm else attn.norms)[eid],
+                    attn.fn.experts[eid],
+                    (ff.ada_norms if self.use_ada_norm else ff.norms)[eid],
+                    ff.fn.experts[eid],
+                    attn_res[eid] if exists(attn_res) else None,
+                ))
+            mods.append(self.norm[eid])
+
+        pids = {id(p) for mod in mods if exists(mod) for p in mod.parameters()}
+        return [p for p in self.parameters() if id(p) in pids]
 
     def _effective_dtype(self, t: Tensor) -> torch.dtype:
         return torch.get_autocast_dtype(t.device.type) if torch.is_autocast_enabled(t.device.type) else t.dtype
@@ -3887,19 +3975,33 @@ class Transformer(Module):
 
         cond = None
         resolved_slot_cond = None
-        use_slot_cond = (
-            exists(slot_time_cond)
-            and not modality_only
-            and (not is_decoding_with_cache or slot_time_cond.layout.total_len == x.shape[1])
-        )
+        if self.use_ada_norm:
+            use_slot_cond = (
+                exists(slot_time_cond)
+                and not modality_only
+                and (not is_decoding_with_cache or slot_time_cond.layout.total_len == x.shape[1])
+            )
 
-        if use_slot_cond:
-            resolved_slot_cond = resolve_slot_time_cond(slot_time_cond, self.to_time_cond)
-        elif exists(times):
-            if times.ndim == 0:
-                times = times.reshape(1, 1)
+            if use_slot_cond:
+                resolved_slot_cond = resolve_slot_time_cond(slot_time_cond, self.to_time_cond)
+            elif exists(times):
+                if times.ndim == 0:
+                    times = times.reshape(1, 1)
 
-            cond = self.to_time_cond(times)
+                cond = self.to_time_cond(times)
+        else:
+            has_active_time = (
+                (exists(slot_time_cond) and slot_time_cond.compact_times.numel() > 0)
+                or (
+                    exists(times) and times.numel() > 0 and (
+                        modality_only
+                        or not exists(is_any_modality)
+                        or is_any_modality is True
+                        or (is_tensor(is_any_modality) and bool(is_any_modality.any().item()))
+                    )
+                )
+            )
+            assert not has_active_time, 'time conditioning (`times` / `slot_time_cond`) requires `use_ada_norm = True`'
 
         # create the specialized mask needed for autoregressive text + bidirectional flow attention
 
@@ -4001,22 +4103,23 @@ class Transformer(Module):
         empty_chunks = (None,) * len(expert_route.active) if multi_expert else ()
         cond_c = mod_c = slot_c = empty_chunks
 
-        if exists(resolved_slot_cond):
-            if multi_expert:
-                slot_c = split_slot_cond_for_experts(resolved_slot_cond, expert_route)
-                adaptive_kwargs['_slot_cond_chunks'] = slot_c
+        if self.use_ada_norm:
+            if exists(resolved_slot_cond):
+                if multi_expert:
+                    slot_c = split_slot_cond_for_experts(resolved_slot_cond, expert_route)
+                    adaptive_kwargs['_slot_cond_chunks'] = slot_c
+                else:
+                    adaptive_kwargs['_slot_cond'] = resolved_slot_cond
             else:
-                adaptive_kwargs['_slot_cond'] = resolved_slot_cond
-        else:
-            eff_cond, eff_is_mod, eff_mod_only = normalize_adaptive_cond(cond, is_any_modality, modality_only)
-            adaptive_kwargs.update(cond = eff_cond, modality_only = eff_mod_only, is_any_modality = eff_is_mod)
+                eff_cond, eff_is_mod, eff_mod_only = normalize_adaptive_cond(cond, is_any_modality, modality_only)
+                adaptive_kwargs.update(cond = eff_cond, modality_only = eff_mod_only, is_any_modality = eff_is_mod)
 
-            if multi_expert:
-                split_cond = eff_cond
-                if exists(split_cond) and split_cond.shape[:-1] != x.shape[:-1] and not expert_route.uniform:
-                    split_cond = split_cond.expand(*x.shape[:-1], -1)
-                cond_c, mod_c = expert_route.split(split_cond), expert_route.split(eff_is_mod)
-                adaptive_kwargs.update(_cond_chunks = cond_c, _mod_chunks = mod_c)
+                if multi_expert:
+                    split_cond = eff_cond
+                    if exists(split_cond) and split_cond.shape[:-1] != x.shape[:-1] and not expert_route.uniform:
+                        split_cond = split_cond.expand(*x.shape[:-1], -1)
+                    cond_c, mod_c = expert_route.split(split_cond), expert_route.split(eff_is_mod)
+                    adaptive_kwargs.update(_cond_chunks = cond_c, _mod_chunks = mod_c)
 
         # handle cache / preallocated workspace
 
@@ -4029,7 +4132,8 @@ class Transformer(Module):
         new_cache = [] if return_kv_cache else None
         initial_embeds = x if return_intermediates else None
         layer_hiddens = [] if return_intermediates else None
-        hiddens = [x]
+        track_hiddens = self.use_attn_res or return_hiddens
+        hiddens = [x] if track_hiddens else None
 
         if multi_expert:
             # keep residual stream in expert-bucketed order across the entire transformer depth:
@@ -4037,8 +4141,8 @@ class Transformer(Module):
             active = expert_route.active
             x_c = list(expert_route.split(x))
             skips_c: list[list[Tensor]] = []
-            expert_hiddens = [[xc] for xc in x_c]
-            expert_inv_rms = [[_rms_inv(xc)] for xc in x_c]
+            expert_hiddens = [[xc] for xc in x_c] if self.use_attn_res else None
+            expert_inv_rms = [[_rms_inv(xc)] for xc in x_c] if self.use_attn_res else None
 
             expert_rot_chunks = None
             if (
@@ -4071,8 +4175,8 @@ class Transformer(Module):
 
                 attn_out_c, orig_v, kv_cache = attn.fn._forward_expert_chunks(
                     x_c, expert_route,
-                    pre_norms = attn.ada_norms,
-                    post_norms = attn.ada_norms,
+                    pre_norms = attn.ada_norms if self.use_ada_norm else attn.norms,
+                    post_norms = attn.ada_norms if self.use_ada_norm else None,
                     cond_c = cond_c,
                     mod_c = mod_c,
                     slot_c = slot_c,
@@ -4096,10 +4200,13 @@ class Transformer(Module):
 
                 for i, (idx, _) in enumerate(active):
                     xc = x_c[i] + attn_out_c[i]
-                    ff_norm = ff.ada_norms[idx]
-                    h_ff = ff_norm(xc, cond_c[i], mod_c[i], mode = 'pre', modality_only = eff_mod_only, _slot_cond = slot_c[i])
-                    h_ff = ff.fn.experts[idx](h_ff)
-                    x_c[i] = xc + ff_norm(h_ff, cond_c[i], mod_c[i], mode = 'post', modality_only = eff_mod_only, _slot_cond = slot_c[i])
+                    if self.use_ada_norm:
+                        ff_norm = ff.ada_norms[idx]
+                        h_ff = ff_norm(xc, cond_c[i], mod_c[i], mode = 'pre', modality_only = eff_mod_only, _slot_cond = slot_c[i])
+                        h_ff = ff.fn.experts[idx](h_ff)
+                        x_c[i] = xc + ff_norm(h_ff, cond_c[i], mod_c[i], mode = 'post', modality_only = eff_mod_only, _slot_cond = slot_c[i])
+                    else:
+                        x_c[i] = xc + ff.fn.experts[idx](ff.norms[idx](xc))
 
                 if return_hiddens and (early_stop or ind < active_layers - 1):
                     hiddens.append(expert_route.merge(x_c))
@@ -4109,10 +4216,11 @@ class Transformer(Module):
                         layer_hiddens.append(expert_route.merge(x_c))
                     break
 
-                for i, (idx, _) in enumerate(active):
-                    expert_hiddens[i].append(x_c[i])
-                    expert_inv_rms[i].append(_rms_inv(x_c[i]))
-                    x_c[i] = attn_res[idx].forward_fast(expert_hiddens[i], expert_inv_rms[i])
+                if exists(attn_res):
+                    for i, (idx, _) in enumerate(active):
+                        expert_hiddens[i].append(x_c[i])
+                        expert_inv_rms[i].append(_rms_inv(x_c[i]))
+                        x_c[i] = attn_res[idx].forward_fast(expert_hiddens[i], expert_inv_rms[i])
 
                 if return_intermediates:
                     layer_hiddens.append(expert_route.merge(x_c))
@@ -4126,7 +4234,7 @@ class Transformer(Module):
                 hiddens.append(out)
         else:
             skips = []
-            inv_rms_list = [_rms_inv(x)]
+            inv_rms_list = [_rms_inv(x)] if self.use_attn_res else None
             single_expert_idx = expert_route.single if (exists(expert_route) and exists(expert_route.single)) else 0
 
             for ind, (skip_proj, attn, ff, attn_res) in enumerate(self.layers):
@@ -4178,16 +4286,18 @@ class Transformer(Module):
 
                 x = ff_out + x
 
-                hiddens.append(x)
+                if track_hiddens:
+                    hiddens.append(x)
 
                 if early_stop and ind == stop_at_layer:
                     if return_intermediates:
                         layer_hiddens.append(x)
                     break
 
-                inv_rms = _rms_inv(x)
-                inv_rms_list.append(inv_rms)
-                x = attn_res[single_expert_idx].forward_fast(hiddens, inv_rms_list)
+                if exists(attn_res):
+                    inv_rms = _rms_inv(x)
+                    inv_rms_list.append(inv_rms)
+                    x = attn_res[single_expert_idx].forward_fast(hiddens, inv_rms_list)
 
                 if return_intermediates:
                     layer_hiddens.append(x)
@@ -4195,7 +4305,8 @@ class Transformer(Module):
             if not early_stop:
                 assert len(skips) == 0
                 x = self.norm[single_expert_idx](x)
-                hiddens[-1] = x
+                if track_hiddens:
+                    hiddens[-1] = x
 
             out = x
 
@@ -5566,16 +5677,7 @@ class Transfusion(Module):
                 if exists(mod):
                     pids.update(id(p) for p in mod.parameters())
 
-            t = self.transformer
-            for skip_proj, attn, ff, attn_res in t.layers:
-                if exists(skip_proj):
-                    add_mod(skip_proj[exp_id])
-                add_mod(attn.ada_norms[exp_id])
-                add_mod(attn.fn.experts[exp_id])
-                add_mod(ff.ada_norms[exp_id])
-                add_mod(ff.fn.experts[exp_id])
-                add_mod(attn_res[exp_id])
-            add_mod(t.norm[exp_id])
+            pids.update(id(p) for p in self.transformer.expert_parameters(exp_id))
 
             for mod_key, mod_id in self.attn_mod_key_to_id.items():
                 if mod_id == 0 or self.attn_mod_to_expert[mod_id] != exp_id:

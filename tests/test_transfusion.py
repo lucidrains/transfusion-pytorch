@@ -21,7 +21,6 @@ cuda_available = cuda.is_available()
 
 from transfusion_pytorch.transfusion import (
     Transfusion,
-    Transformer,
     AttentionResidual,
     Modality,
     LogitNormal,
@@ -38,6 +37,9 @@ from transfusion_pytorch.transfusion import (
     SelfMaskedRepTraining
 )
 from transfusion_pytorch import (
+    Transformer,
+    ExpertRoute,
+    build_expert_route,
     LayerIntermediates,
     stack_intermediates,
     cat_intermediates,
@@ -7459,4 +7461,81 @@ def test_step_by_step_batched_cfg_rules_and_guidance():
         h_uncond.append(('img', out_i[0].tensor))
 
 
+@param('use_ada_norm', (False, True))
+@param('use_attn_res', (False, True))
+def test_standalone_mot_transformer(
+    use_ada_norm: bool,
+    use_attn_res: bool
+):
+    model = Transformer(
+        dim = 32,
+        depth = 2,
+        heads = 4,
+        dim_head = 8,
+        ff_dim_inner = 48,
+        ff_swiglu = True,
+        ff_kwargs = dict(bias = False),
+        attn_kwargs = dict(gate_values = False, softcap_value = None),
+        unet_skips = False,
+        qk_rmsnorm = False,
+        use_ada_norm = use_ada_norm,
+        use_attn_res = use_attn_res,
+        num_experts = 3,
+        flash = False
+    )
+
+    assert exists(model.to_time_cond) == use_ada_norm
+    assert all(exists(attn_res) == use_attn_res for *_, attn_res in model.layers)
+    assert all(ff.fn.dim_inner == 48 for _, _, ff, _ in model.layers)
+
+    param_sets = [set(id(p) for p in model.expert_parameters(i)) for i in range(3)]
+    assert set().union(*param_sets) == {id(p) for p in model.parameters()}
+    assert sum(map(len, param_sets)) == len(list(model.parameters()))
+
+    x = randn(2, 9, 32)
+    mask = torch.ones((2, 9, 9), dtype = torch.bool)
+    mask[:, :4, 6:] = False
+
+    route = build_expert_route(tensor([0, 0, 0, 0, 1, 1, 2, 2, 2]).expand(2, -1), 3)
+    assert isinstance(route, ExpertRoute) and route.is_sorted
+
+    out, hiddens, inter = model(x, attn_mask = mask, expert_ids = route, return_hiddens = True, return_intermediates = True)
+    assert out.shape == x.shape and len(hiddens) == 2 and len(inter.hiddens) == 2
+    out.sum().backward()
+
+    if not use_ada_norm:
+        assert all(exists(p.grad) and p.grad.abs().sum() > 0 for p in model.parameters())
+
+        with pytest.raises(AssertionError):
+            model(x, times = tensor([0.5, 0.5]))
+
+    # interleaved routing and inactive expert skipping
+
+    interleaved = tensor([0, 2, 1, 0, 1, 2, 0, 2, 0]).expand(2, -1)
+    assert model(x, attn_mask = mask, expert_ids = interleaved).shape == x.shape
+
+    model.zero_grad()
+    subset_route = build_expert_route(tensor([0, 0, 2, 2]).expand(2, -1), 3)
+    model(randn(2, 4, 32), expert_ids = subset_route).sum().backward()
+    assert all(not exists(p.grad) for p in model.expert_parameters(1))
+
+def test_transfusion_without_ada_norm_and_attn_res():
+    model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(cls = Modality(num_learned_tokens = 1, head = nn.Linear(16, 4), expert = 'cls')),
+        transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8, use_ada_norm = False, use_attn_res = False, flash = False)
+    )
+
+    model(randint(0, 12, (2, 6))).backward()
+    assert len(model.expert_parameters('cls')) > 0
+    assert model.forward_learned_tokens([[randint(0, 12, (4,)), 'cls']])['cls'][0].shape == (1, 1, 4)
+
+    flow_model = Transfusion(
+        num_text_tokens = 12,
+        modalities = dict(img = Modality(dim_latent = 4, default_shape = (2,))),
+        transformer = dict(dim = 16, depth = 2, heads = 2, dim_head = 8, use_ada_norm = False, use_attn_res = False, flash = False)
+    )
+
+    with pytest.raises(AssertionError):
+        flow_model([[randint(0, 12, (4,)), ('img', randn(2, 4))]])
 
