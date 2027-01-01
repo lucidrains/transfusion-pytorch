@@ -556,6 +556,164 @@ def _select_1d(src: Tensor, sel: slice | Tensor) -> Tensor:
     flat = src.reshape(-1)
     return flat[sel] if isinstance(sel, slice) else flat.index_select(0, sel)
 
+def _select_rows(src: Tensor, sel: slice | Tensor | None) -> Tensor:
+    if not exists(sel):
+        return src
+    return src[sel] if isinstance(sel, slice) else src.index_select(0, sel)
+
+def _constant_step_slice(indices: list[int]) -> slice | None:
+    n = len(indices)
+    if n == 0:
+        return slice(0, 0)
+    first = indices[0]
+    if n == 1:
+        return slice(first, first + 1)
+    step = indices[1] - first
+    if step > 0 and all(indices[i] == first + i * step for i in range(2, n)):
+        return slice(first, first + n * step, step)
+    return None
+
+@dataclass(eq = False)
+class _ExpertSlotPlan(_SlotIndexCache):
+    num_mod_slots: int
+    slot_idx_2d: Tensor
+    slot_idx_flat: Tensor
+    slot_idx_cpu: Tensor | None = None
+    cond_sel: slice | Tensor | None = None
+    all_single_mod: bool = False
+    _reduce_mat: Tensor | None = None
+    _reduce_mat_built: bool = False
+    _csr_plan: SlotCSRPlan | None = None
+
+    def _flat_slot_idx(self) -> Tensor:
+        return self.slot_idx_flat
+
+def _build_expert_slot_plans(
+    slot_idx_2d: Tensor,
+    slot_idx_cpu: Tensor | None,
+    num_mod_slots: int,
+    expert_route
+) -> tuple[_ExpertSlotPlan, ...]:
+    device = slot_idx_2d.device
+    num_active = len(expert_route.active)
+
+    if num_mod_slots == 0:
+        empty = slot_idx_2d.new_empty((0,))
+        return tuple(
+            _ExpertSlotPlan(
+                num_mod_slots = 0,
+                slot_idx_2d = empty,
+                slot_idx_flat = empty,
+                slot_idx_cpu = None,
+                cond_sel = slice(0, 0)
+            )
+            for _ in range(num_active)
+        )
+
+    cpu_chunks = expert_route.split_cpu(slot_idx_cpu)
+    if not exists(slot_idx_cpu) or any(not exists(c) for c in cpu_chunks):
+        slot_chunks = expert_route.split(slot_idx_2d)
+        return tuple(
+            _ExpertSlotPlan(
+                num_mod_slots = num_mod_slots,
+                slot_idx_2d = s_chunk,
+                slot_idx_flat = s_chunk.reshape(-1).contiguous(),
+                slot_idx_cpu = s_cpu,
+                cond_sel = None
+            )
+            for s_chunk, s_cpu in zip(slot_chunks, cpu_chunks)
+        )
+
+    # compact each expert's slots on CPU to only the global slots its tokens reference,
+    # coalescing all remapped index buffers into a single H2D transfer
+
+    with torch.inference_mode(False), torch.no_grad():
+        empty_dev = slot_idx_2d.new_empty((0,))
+        specs: list[tuple[int, Tensor | None, tuple[int, ...] | None, slice | Tensor | None, bool]] = []
+        staged: list[Tensor] = []
+
+        def stage(t: Tensor) -> int:
+            idx = len(staged)
+            staged.append(t.reshape(-1))
+            return idx
+
+        slot_stage_ids: list[int | None] = []
+        cond_stage_ids: list[int | None] = []
+
+        for s_cpu in cpu_chunks:
+            flat_cpu = s_cpu.reshape(-1)
+            if flat_cpu.numel() == 0:
+                specs.append((0, None, None, slice(0, 0), False))
+                slot_stage_ids.append(None)
+                cond_stage_ids.append(None)
+                continue
+
+            counts = torch.bincount(flat_cpu, minlength = num_mod_slots + 1)
+            used_slots = torch.nonzero(counts[1:] > 0, as_tuple = False).squeeze(-1) + 1
+            k = int(used_slots.numel())
+
+            if k == 0:
+                specs.append((0, None, None, slice(0, 0), False))
+                slot_stage_ids.append(None)
+                cond_stage_ids.append(None)
+                continue
+
+            all_single = (k == 1 and int(counts[0].item()) == 0)
+            if k == num_mod_slots:
+                local_cpu = s_cpu.contiguous()
+                cond_sel: slice | Tensor | None = None
+                c_sid = None
+            else:
+                if all_single:
+                    local_cpu = None
+                else:
+                    remap = torch.zeros((num_mod_slots + 1,), dtype = torch.int64)
+                    remap[used_slots] = torch.arange(1, k + 1, dtype = torch.int64)
+                    local_cpu = remap[s_cpu].contiguous()
+                cond_idxs = used_slots - 1
+                sl = _constant_step_slice(cond_idxs.tolist())
+                if exists(sl):
+                    cond_sel = sl
+                    c_sid = None
+                else:
+                    cond_sel = None
+                    c_sid = stage(cond_idxs)
+
+            if all_single:
+                specs.append((1, None, None, cond_sel, True))
+                slot_stage_ids.append(None)
+                cond_stage_ids.append(c_sid)
+            else:
+                specs.append((k, local_cpu, tuple(local_cpu.shape), cond_sel, False))
+                slot_stage_ids.append(stage(local_cpu))
+                cond_stage_ids.append(c_sid)
+
+        if staged:
+            lens = [t.shape[0] for t in staged]
+            packed = (staged[0] if len(staged) == 1 else cat(staged, dim = 0)).to(device)
+            dev_bufs = packed.split(lens, dim = 0) if len(staged) > 1 else (packed,)
+        else:
+            dev_bufs = ()
+
+        plans: list[_ExpertSlotPlan] = []
+        for (k, local_cpu, local_shape, cond_sel, all_single), s_sid, c_sid in zip(specs, slot_stage_ids, cond_stage_ids):
+            if exists(s_sid):
+                s_flat = dev_bufs[s_sid]
+                s_2d = s_flat.view(local_shape)
+            else:
+                s_flat = s_2d = empty_dev
+            eff_cond_sel = dev_bufs[c_sid] if exists(c_sid) else cond_sel
+            plans.append(_ExpertSlotPlan(
+                num_mod_slots = k,
+                slot_idx_2d = s_2d,
+                slot_idx_flat = s_flat,
+                slot_idx_cpu = local_cpu,
+                cond_sel = eff_cond_sel,
+                all_single_mod = all_single
+            ))
+
+        return tuple(plans)
+
 @dataclass(eq = False)
 class SlotLayout(_SlotIndexCache):
     batch: int
@@ -566,14 +724,41 @@ class SlotLayout(_SlotIndexCache):
     include_clean_one: bool = False
     clean_time_sel: slice | Tensor | None = None
     noisy_time_sel: slice | Tensor | None = None
+    all_single_mod: bool = False
     _one_t: Tensor | None = None
     _reduce_mat: Tensor | None = None
     _reduce_mat_built: bool = False
     _csr_plan: SlotCSRPlan | None = None
     _padded_cache: dict[int, SlotLayout] = field(default_factory = dict)
+    _expert_plans_cache: list[tuple[object, tuple[_ExpertSlotPlan, ...]]] = field(default_factory = list)
 
     def _flat_slot_idx(self) -> Tensor:
         return self.slot_idx.reshape(-1)
+
+    def get_expert_plans(self, expert_route) -> tuple[_ExpertSlotPlan, ...]:
+        for cached_route, plans in self._expert_plans_cache:
+            if cached_route is expert_route:
+                return plans
+            if (
+                cached_route.batch_shape == expert_route.batch_shape
+                and cached_route.active == expert_route.active
+                and cached_route.uniform == expert_route.uniform
+                and cached_route.is_sorted == expert_route.is_sorted
+                and (
+                    expert_route.is_sorted
+                    or (
+                        exists(cached_route.order_cpu)
+                        and exists(expert_route.order_cpu)
+                        and torch.equal(cached_route.order_cpu, expert_route.order_cpu)
+                    )
+                )
+            ):
+                return plans
+        plans = _build_expert_slot_plans(self.slot_idx, self.slot_idx_cpu, self.num_mod_slots, expert_route)
+        if len(self._expert_plans_cache) >= 4:
+            self._expert_plans_cache.pop(0)
+        self._expert_plans_cache.append((expert_route, plans))
+        return plans
 
     def gather_compact_times(self, times_aligned: Tensor, context_times: Tensor | None = None) -> Tensor:
         if self.num_mod_slots == 0:
@@ -586,7 +771,8 @@ class SlotLayout(_SlotIndexCache):
                 with torch.inference_mode(False), torch.no_grad():
                     self._one_t = torch.ones((1,), device = times_aligned.device, dtype = times_aligned.dtype)
             parts.append(self._one_t)
-        elif exists(self.clean_time_sel):
+
+        if exists(self.clean_time_sel):
             parts.append(_select_1d(context_times if exists(context_times) else times_aligned, self.clean_time_sel))
 
         if exists(self.noisy_time_sel):
@@ -617,6 +803,7 @@ class SlotLayout(_SlotIndexCache):
             include_clean_one = self.include_clean_one,
             clean_time_sel = self.clean_time_sel,
             noisy_time_sel = self.noisy_time_sel,
+            all_single_mod = False,
             _one_t = self._one_t,
         )
         self._padded_cache[pad_len] = out
@@ -642,8 +829,9 @@ class ResolvedSlotCond(_SlotIndexCache):
     slot_idx_2d: Tensor
     slot_idx_flat: Tensor
     num_mod_slots: int
-    layout: SlotLayout | None = None
+    layout: _SlotIndexCache | None = None
     slot_idx_cpu: Tensor | None = None
+    all_single_mod: bool = False
     _reduce_mat: Tensor | None = None
     _reduce_mat_built: bool = False
     _csr_plan: SlotCSRPlan | None = None
@@ -660,22 +848,48 @@ def resolve_slot_time_cond(slot_time_cond: SlotTimeCond, to_time_cond) -> Resolv
         slot_idx_flat = layout.slot_idx.reshape(-1),
         num_mod_slots = layout.num_mod_slots,
         layout = layout,
-        slot_idx_cpu = layout.slot_idx_cpu
+        slot_idx_cpu = layout.slot_idx_cpu,
+        all_single_mod = layout.all_single_mod
     )
 
 def split_slot_cond_for_experts(resolved: ResolvedSlotCond, expert_route) -> tuple[ResolvedSlotCond, ...]:
-    slot_chunks = expert_route.split(resolved.slot_idx_2d)
-    cpu_chunks = expert_route.split_cpu(resolved.slot_idx_cpu)
+    if isinstance(resolved.layout, SlotLayout):
+        plans = resolved.layout.get_expert_plans(expert_route)
+    else:
+        plans = _build_expert_slot_plans(resolved.slot_idx_2d, resolved.slot_idx_cpu, resolved.num_mod_slots, expert_route)
+
     return tuple(
         ResolvedSlotCond(
-            cond_mod = resolved.cond_mod,
-            slot_idx_2d = s_chunk,
-            slot_idx_flat = s_chunk.reshape(-1).contiguous(),
-            num_mod_slots = resolved.num_mod_slots,
-            slot_idx_cpu = s_cpu
+            cond_mod = _select_rows(resolved.cond_mod, plan.cond_sel),
+            slot_idx_2d = plan.slot_idx_2d,
+            slot_idx_flat = plan.slot_idx_flat,
+            num_mod_slots = plan.num_mod_slots,
+            layout = plan,
+            slot_idx_cpu = plan.slot_idx_cpu,
+            all_single_mod = plan.all_single_mod
         )
-        for s_chunk, s_cpu in zip(slot_chunks, cpu_chunks)
+        for plan in plans
     )
+
+def build_chunked_slot_time_cond(
+    slot_idx_cpu: Tensor,
+    compact_times: Tensor,
+    device: torch.device
+) -> SlotTimeCond:
+    batch, total_len = slot_idx_cpu.shape
+    num_mod_slots = int(compact_times.shape[0])
+    all_single = num_mod_slots == 1 and bool((slot_idx_cpu == 1).all().item())
+    with torch.inference_mode(False), torch.no_grad():
+        slot_idx_dev = slot_idx_cpu.to(device)
+    layout = SlotLayout(
+        batch = batch,
+        total_len = total_len,
+        num_mod_slots = num_mod_slots,
+        slot_idx = slot_idx_dev,
+        slot_idx_cpu = slot_idx_cpu,
+        all_single_mod = all_single
+    )
+    return SlotTimeCond(layout = layout, compact_times = compact_times.to(device))
 
 # entrypoints called by `AdaNorm.forward`
 
@@ -692,6 +906,11 @@ def _zero_touch(out: Tensor, fn, cond: Tensor) -> Tensor:
         return out
     return out + (fn(cond).sum() * 0.).to(out.dtype)
 
+def _zero_touch_param(out: Tensor, param: Tensor) -> Tensor:
+    if not torch.is_grad_enabled():
+        return out
+    return out + (param.sum() * 0.).to(out.dtype)
+
 def _slot_gather(table: Tensor, slot_cond: ResolvedSlotCond) -> Tensor:
     if torch.is_grad_enabled():
         rmat = slot_cond.get_reduce_mat()
@@ -705,6 +924,11 @@ def slot_adanorm_pre(x: Tensor, layernorm, layernorm_gamma: Tensor, to_film, slo
         return _zero_touch(h * (layernorm_gamma + 1.).to(h.dtype), to_film, slot_cond.cond_mod)
 
     film_mod = to_film(slot_cond.cond_mod)
+    if slot_cond.all_single_mod:
+        g_mod, b_mod = film_mod.chunk(2, dim = -1)
+        out = layernorm(x) * (g_mod + 1.) + b_mod
+        return _zero_touch_param(out, layernorm_gamma)
+
     if can_use_triton_slot_adanorm(x, film_mod):
         csr = slot_cond.get_csr_plan()
         if exists(csr):
@@ -730,6 +954,9 @@ def slot_adanorm_post(x: Tensor, layerscale: Tensor, to_ada_ln_zero, slot_cond: 
         return _zero_touch(x * (layerscale + 1.).to(x.dtype), to_ada_ln_zero, slot_cond.cond_mod)
 
     gate_logits = to_ada_ln_zero(slot_cond.cond_mod)
+    if slot_cond.all_single_mod:
+        return _zero_touch_param(x * gate_logits.sigmoid(), layerscale)
+
     if can_use_triton_slot_adanorm(x, gate_logits):
         csr = slot_cond.get_csr_plan()
         if exists(csr):

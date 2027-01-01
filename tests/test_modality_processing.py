@@ -1577,6 +1577,8 @@ def test_fused_transformer_ops_parity(backend):
             mps_qk_rmsnorm_rope as qk_rope_fn,
             mps_rope_qk as rope_qk_fn,
             mps_attention_residual as attn_res_fn,
+            mps_swiglu as swiglu_fn,
+            mps_swiglu_ffn as swiglu_ffn_fn,
         )
         device, amp_dtype, amp_l_tol, amp_g_tol = torch.device('mps'), torch.float16, 5e-3, 5e-2
         dtype_cases = ((torch.float32, 1e-5, 2e-5), (torch.float16, 1.5e-2, 5e-2))
@@ -1586,6 +1588,8 @@ def test_fused_transformer_ops_parity(backend):
             triton_qk_rmsnorm_rope as qk_rope_fn,
             triton_rope_qk as rope_qk_fn,
             triton_attention_residual as attn_res_fn,
+            triton_swiglu as swiglu_fn,
+            triton_swiglu_ffn as swiglu_ffn_fn,
         )
         if not (HAS_TRITON and torch.cuda.is_available()):
             pytest.skip('CUDA with Triton required')
@@ -1663,22 +1667,82 @@ def test_fused_transformer_ops_parity(backend):
             assert max((a.grad - b.grad).abs().max().item() for a, b in zip(hs_r, hs_f)) <= 5e-5
         assert (w_r.grad - w_f.grad).abs().max().item() <= 1e-4
 
-    # 3. End-to-end Transfusion (depth=9 K>8, autocast, MoT, multi-head attn_res)
+    # 2b. fused SwiGLU + FeedForward(swiglu=True) (fp32/amp, bias/no-bias, 2D/3D/empty, extreme gates, hooks)
+    from transfusion_pytorch.transfusion import FeedForward
+    for dt, atol_f, atol_g in dtype_cases:
+        for lead in ((2, 11), (0, 5), (7,)):
+            for d_inner in (10, 85, 341):
+                for has_bias in (False, True):
+                    x_r = torch.randn(*lead, 2 * d_inner, device = device, dtype = dt, requires_grad = True)
+                    x_f = x_r.detach().clone().requires_grad_(True)
+                    b_r = torch.randn(2 * d_inner, device = device, requires_grad = True) if has_bias else None
+                    b_f = b_r.detach().clone().requires_grad_(True) if has_bias else None
+                    if x_r.numel() > 0:
+                        with torch.no_grad():
+                            x_r.view(-1, 2 * d_inner)[0, d_inner] = -100.0 if dt == torch.float32 else -20.0
+                            x_f.copy_(x_r)
+
+                    up_r = x_r.float() + b_r.to(dt).float() if has_bias else x_r.float()
+                    v_r, g_r = up_r.chunk(2, dim = -1)
+                    y_r = (F.silu(g_r) * v_r).to(dt)
+                    y_f = swiglu_fn(x_f, b_f)
+                    dy = torch.randn_like(y_r)
+                    (y_r.float() * dy.float()).sum().backward()
+                    (y_f.float() * dy.float()).sum().backward()
+
+                    if y_r.numel() > 0:
+                        assert torch.isfinite(y_f).all() and torch.isfinite(x_f.grad).all()
+                        assert (y_r - y_f).abs().max().item() <= atol_f
+                        assert (x_r.grad - x_f.grad).abs().max().item() <= atol_g
+                    if has_bias:
+                        btol = atol_g * (2.0 if dt == torch.float32 else 15.0)
+                        assert (b_r.grad - b_f.grad).abs().max().item() <= btol
+
+    for has_bias in (False, True):
+        ff_r = FeedForward(32, expansion_factor = 3., swiglu = True, bias = has_bias).to(device)
+        ff_f = deepcopy(ff_r)
+        xr = torch.randn(2, 9, 32, device = device, requires_grad = True)
+        xf = xr.detach().clone().requires_grad_(True)
+        with patch.dict(os.environ, {'TRANSFUSION_USE_FUSED_SWIGLU': '0'}):
+            yr = ff_r(xr)
+        with patch.dict(os.environ, {'TRANSFUSION_USE_FUSED_SWIGLU': '1'}):
+            yf = ff_f(xf)
+        dy = torch.randn_like(yr)
+        (yr * dy).sum().backward()
+        (yf * dy).sum().backward()
+        assert (yr - yf).abs().max().item() <= 1e-5
+        assert (xr.grad - xf.grad).abs().max().item() <= 2e-5
+        for p1, p2 in zip(ff_r.parameters(), ff_f.parameters()):
+            assert (p1.grad - p2.grad).abs().max().item() <= 5e-5
+        y_direct = swiglu_ffn_fn(xf.detach(), ff_f.experts[0][0].weight, ff_f.experts[0][3].weight, ff_f.experts[0][0].bias, ff_f.experts[0][3].bias)
+        assert (y_direct - yf.detach()).abs().max().item() <= 1e-5
+
+    # verify forward hooks on inner Linear still fire with swiglu=True
+    ff_hook = FeedForward(32, swiglu = True).to(device)
+    seen_hook = []
+    h_ff = ff_hook.experts[0][0].register_forward_hook(lambda *_: seen_hook.append(1))
+    try:
+        ff_hook(torch.randn(2, 5, 32, device = device))
+    finally:
+        h_ff.remove()
+    assert seen_hook == [1]
+
+    # 3. End-to-end Transfusion (depth=9 K>8, autocast, MoT, multi-head attn_res, ff_swiglu)
     batch = [
         [torch.randint(0, 16, (5,), device = device), torch.randn(4, 4, 8, device = device)]
         for _ in range(2)
     ]
-    env_keys = ('TRANSFUSION_USE_COMPACT_TIME_COND', 'TRANSFUSION_USE_FUSED_ADANORM', 'TRANSFUSION_USE_FUSED_QK_ROPE', 'TRANSFUSION_USE_FUSED_ATTN_RES')
+    env_keys = ('TRANSFUSION_USE_COMPACT_TIME_COND', 'TRANSFUSION_USE_FUSED_ADANORM', 'TRANSFUSION_USE_FUSED_QK_ROPE', 'TRANSFUSION_USE_FUSED_ATTN_RES', 'TRANSFUSION_USE_FUSED_SWIGLU')
     for cfg, use_amp in (
         (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
               transformer = dict(dim = 32, depth = 9, heads = 2, dim_head = 16, attn_backend = 'default')), False),
         (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
               transformer = dict(dim = 32, depth = 9, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), False),
         (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
-              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), True),
+              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, ff_swiglu = True, attn_backend = 'default')), True),
         (dict(num_text_tokens = 16, dim_latent = 8, channel_first_latent = False, modality_default_shape = (4, 4),
               modality_experts = True,
-              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, attn_backend = 'default')), False),
+              transformer = dict(dim = 32, depth = 3, heads = 2, dim_head = 16, attn_res_heads = 4, ff_swiglu = True, attn_backend = 'default')), False),
     ):
         torch.manual_seed(7)
         m_ref = Transfusion(**cfg).to(device)
@@ -1699,3 +1763,327 @@ def test_fused_transformer_ops_parity(backend):
         assert set(g_ref) == set(g_opt)
         assert (l_ref - l_opt).abs().item() <= (amp_l_tol if use_amp else 1e-5)
         assert max((g_ref[k] - g_opt[k]).abs().max().item() for k in g_ref) <= (amp_g_tol if use_amp else 5e-5)
+
+
+def test_interleaved_state_action_mot_efficiency_and_parity():
+    from collections import Counter
+    from transfusion_pytorch import ModalityBatch, slot_adanorm, transfusion as tf_mod
+
+    torch.manual_seed(17)
+    B, T, D, depth = 4, 16, 32, 3
+
+    def make_sa_model(*, block_causal = True, context_noise = 0., use_val_res = False, gate_values = True, with_critics = False):
+        mods = dict(
+            state = Modality(dim_latent = 6, default_shape = (1,), expert = True),
+            action = Modality(dim_latent = 4, default_shape = (1,), expert = True),
+        )
+        if with_critics:
+            mods['v'] = Modality(num_learned_tokens = 1, attend_to = ('state', 'action'), expert = True)
+        return Transfusion(
+            num_text_tokens = 12,
+            block_causal = block_causal,
+            block_causal_context_noise = context_noise,
+            prob_uncond = 0.,
+            modalities = mods,
+            transformer = dict(
+                dim = D, depth = depth, heads = 2, dim_head = D // 2,
+                use_value_residual = use_val_res,
+                attn_kwargs = dict(gate_values = gate_values),
+                attn_backend = 'default',
+            ),
+        )
+
+    sa_items_both = [
+        (k, randn(B, 1, d))
+        for _ in range(T)
+        for k, d in (('state', 6), ('action', 4))
+    ]
+    sa_items_rl = [
+        (('state', randn(B, 1, 6), 0.) if i % 2 == 0 else ('action', randn(B, 1, 4)))
+        for i in range(2 * T)
+    ]
+    batch_both = ModalityBatch(sa_items_both)
+    batch_rl = ModalityBatch(sa_items_rl)
+
+    # variable-length interleaved trajectories (non-uniform ExpertRoute)
+    batch_var = [
+        [('state', randn(1, 6), 0.), ('action', randn(1, 4))] * 4,
+        [('state', randn(1, 6), 0.), ('action', randn(1, 4))] * 2,
+    ]
+
+    # 1. exact forward & backward parity vs dense non-slot reference across all regimes
+    def check_parity(model_fn, batch, *, times = None, return_loss = True):
+        torch.manual_seed(31)
+        m_ref = model_fn()
+        m_opt = deepcopy(m_ref)
+        with patch('torch.randn_like', side_effect = torch.zeros_like):
+            with patch.dict(os.environ, {'TRANSFUSION_USE_COMPACT_TIME_COND': '0'}):
+                torch.manual_seed(44)
+                out_ref = m_ref(batch, times = times, return_loss = return_loss)
+                (out_ref if return_loss else out_ref.sum()).backward()
+            with patch.dict(os.environ, {'TRANSFUSION_USE_COMPACT_TIME_COND': '1'}):
+                torch.manual_seed(44)
+                out_opt = m_opt(batch, times = times, return_loss = return_loss)
+                (out_opt if return_loss else out_opt.sum()).backward()
+
+        assert torch.allclose(out_ref, out_opt, atol = 1e-5)
+        g_ref = {k: p.grad for k, p in m_ref.named_parameters() if p.grad is not None}
+        g_opt = {k: p.grad for k, p in m_opt.named_parameters() if p.grad is not None}
+        assert set(g_ref) == set(g_opt)
+        for k in g_ref:
+            assert torch.allclose(g_ref[k], g_opt[k], atol = 2e-5), f'grad mismatch on {k}'
+
+    check_parity(lambda: make_sa_model(block_causal = True), batch_both)
+    check_parity(lambda: make_sa_model(block_causal = True), batch_rl)
+    check_parity(lambda: make_sa_model(block_causal = True, context_noise = 0.2), batch_rl)
+    check_parity(lambda: make_sa_model(block_causal = False), batch_rl)
+    check_parity(lambda: make_sa_model(block_causal = True, use_val_res = True, gate_values = True), batch_rl)
+    check_parity(lambda: make_sa_model(block_causal = True, gate_values = False), batch_var)
+    check_parity(lambda: make_sa_model(block_causal = True), batch_rl, times = torch.rand(B))
+    check_parity(lambda: make_sa_model(block_causal = False), batch_both, times = tensor(1.0), return_loss = False)
+    check_parity(lambda: make_sa_model(block_causal = True), batch_both, times = tensor(0.5))
+
+    # 2. projection counts, per-expert slot compaction, cached routing & batched prefill assertions
+    model = make_sa_model(block_causal = True)
+    # warmup compiled plan + expert route + per-expert slot plans
+    loss = model(batch_rl)
+    loss.backward()
+    model.zero_grad()
+
+    counts = Counter()
+    shapes = {}
+    handles = []
+
+    def rec(name):
+        def _h(mod, inp, out):
+            counts[name] += 1
+            shapes.setdefault(name, []).append(tuple(inp[0].shape))
+        return _h
+
+    handles.append(model.transformer.to_time_cond.register_forward_hook(rec('to_time_cond')))
+    handles.append(model.text_embed.register_forward_hook(rec('text_embed')))
+    for e_i, k in enumerate(model.expert_keys):
+        l0 = model.transformer.layers[0]
+        handles.append(l0[1].ada_norms[e_i].to_film.register_forward_hook(rec(f'ada[{k}].to_film')))
+        handles.append(l0[1].ada_norms[e_i].to_ada_ln_zero.register_forward_hook(rec(f'ada[{k}].to_gate')))
+        handles.append(l0[1].fn.experts[e_i].to_qk.register_forward_hook(rec(f'attn[{k}].to_qk')))
+        handles.append(l0[1].fn.experts[e_i].to_out.register_forward_hook(rec(f'attn[{k}].to_out')))
+        handles.append(l0[2].fn.experts[e_i][0].register_forward_hook(rec(f'ff[{k}].w1')))
+    for s_i, k in enumerate(model.continuous_id_to_key):
+        handles.append(model.latent_to_model_projs[s_i].register_forward_hook(rec(f'l2m[{k}]')))
+        handles.append(model.model_to_latent_projs[s_i].register_forward_hook(rec(f'm2l[{k}]')))
+
+    orig_split, orig_merge = tf_mod.ExpertRoute.split, tf_mod.ExpertRoute.merge
+    orig_route, orig_chunk, orig_csr = tf_mod.build_expert_route, tf_mod.prepare_chunk_batch, slot_adanorm._build_csr_plan
+
+    def spy_split(self, t):
+        if t is not None:
+            counts['split'] += 1
+        return orig_split(self, t)
+
+    def spy_merge(self, outs):
+        counts['merge'] += 1
+        return orig_merge(self, outs)
+
+    def spy_route(*a, **kw):
+        if not isinstance(a[0], tf_mod.ExpertRoute):
+            counts['build_expert_route'] += 1
+        return orig_route(*a, **kw)
+
+    def spy_chunk(*a, **kw):
+        counts['prepare_chunk_batch'] += 1
+        return orig_chunk(*a, **kw)
+
+    def spy_csr(*a, **kw):
+        counts['_build_csr_plan'] += 1
+        return orig_csr(*a, **kw)
+
+    try:
+        with patch.object(tf_mod.ExpertRoute, 'split', spy_split), \
+             patch.object(tf_mod.ExpertRoute, 'merge', spy_merge), \
+             patch.object(tf_mod, 'build_expert_route', spy_route), \
+             patch.object(tf_mod, 'prepare_chunk_batch', spy_chunk), \
+             patch.object(slot_adanorm, '_build_csr_plan', spy_csr):
+
+            # A. steady-state training (state withheld w=0, action diffused)
+            loss = model(batch_rl)
+            loss.backward()
+            model.zero_grad()
+            assert counts['prepare_chunk_batch'] == 0
+            assert counts['build_expert_route'] == 0
+            assert counts['_build_csr_plan'] == 0
+            assert counts['split'] == depth + 1
+            assert counts['merge'] == depth + 1
+            for k in model.expert_keys:
+                assert counts[f'attn[{k}].to_qk'] == 1
+                assert counts[f'attn[{k}].to_out'] == 1
+                assert counts[f'ff[{k}].w1'] == 1
+            # per-expert slot compaction: default -> 0 slots, state -> 1 slot (t=1.0), action -> 1 + B*T slots
+            assert shapes['ada[default].to_film'] == [(0, 4 * D)]
+            assert shapes['ada[default].to_gate'] == [(0, 4 * D)]
+            assert shapes['ada[state].to_film'] == [(1, 4 * D)]
+            assert shapes['ada[state].to_gate'] == [(1, 4 * D)]
+            assert shapes['ada[action].to_film'] == [(1 + B * T, 4 * D)]
+
+            # B. shared per-trajectory times=(B,) collapses to 1 + B slots instead of 1 + B*T
+            _ = model(batch_rl, times = torch.rand(B))
+            counts.clear()
+            shapes.clear()
+            _ = model(batch_rl, times = torch.rand(B))
+            assert shapes['to_time_cond'] == [(1, 1 + B)]
+            assert shapes['ada[state].to_film'] == [(1, 4 * D)]
+            assert shapes['ada[action].to_film'] == [(1 + B, 4 * D)]
+
+            # C. clean scalar return_loss=False collapses to 1 slot total
+            _ = model(batch_both, times = tensor(1.0), return_loss = False)
+            counts.clear()
+            shapes.clear()
+            _ = model(batch_both, times = tensor(1.0), return_loss = False)
+            assert shapes['to_time_cond'] == [(1, 1)]
+            assert shapes['ada[state].to_film'] == [(1, 4 * D)]
+            assert shapes['ada[action].to_film'] == [(1, 4 * D)]
+
+            # D. prefill_many batches all B*T slices into 1 l2m call/modality, 1 text_embed, 1 time slot
+            counts.clear()
+            shapes.clear()
+            ctxs = model.prefill_many(batch_both.unbind())
+            assert counts['l2m[state]'] == 1 and shapes['l2m[state]'] == [(B * T, 1, 6)]
+            assert counts['l2m[action]'] == 1 and shapes['l2m[action]'] == [(B * T, 1, 4)]
+            assert counts['text_embed'] == 1
+            assert shapes['to_time_cond'] == [(1, 1)]
+            assert counts['ada[default].to_film'] == 0
+            assert shapes['ada[state].to_film'] == [(1, 4 * D)]
+            assert shapes['ada[action].to_film'] == [(1, 4 * D)]
+            assert counts['split'] == depth + 1 and counts['merge'] == depth + 1
+
+            # E. extend_prefill_many matches fresh prefill_many and batches projections
+            half_items = sa_items_both[:T]
+            tail_items = sa_items_both[T:]
+            ctxs_half = model.prefill_many(ModalityBatch(half_items).unbind())
+            counts.clear()
+            shapes.clear()
+            ctxs_ext = model.extend_prefill_many(ctxs_half, ModalityBatch(tail_items).unbind())
+            assert counts['l2m[state]'] == 1 and counts['l2m[action]'] == 1
+            assert shapes['to_time_cond'] == [(1, 1)]
+            for c_full, c_ext in zip(ctxs, ctxs_ext):
+                assert torch.allclose(c_full.cache, c_ext.cache, atol = 1e-4)
+                assert torch.allclose(c_full.last_logits, c_ext.last_logits, atol = 1e-4)
+    finally:
+        for h in handles:
+            h.remove()
+
+    # 3. forward_learned_tokens on clean SASASASASASA uses 1 time slot and matches cached prefill with autograd
+    m_crit = make_sa_model(with_critics = True)
+    seen_tc = []
+    h_tc = m_crit.transformer.to_time_cond.register_forward_hook(lambda m, inp, out: seen_tc.append(tuple(inp[0].shape)))
+    try:
+        full_v = m_crit.forward_learned_tokens(ModalityBatch([*sa_items_both, 'v']))['v']
+        assert seen_tc == [(1, 1)]
+    finally:
+        h_tc.remove()
+
+    ctxs_c = m_crit.prefill_many(ModalityBatch(sa_items_both[:-1]).unbind())
+    last_a = sa_items_both[-1][1].clone().requires_grad_(True)
+    cached_v = m_crit.forward_learned_tokens(ModalityBatch([('action', last_a), 'v']), prefilled = ctxs_c)['v']
+    for vf, vc in zip(full_v, cached_v):
+        assert torch.allclose(vf, vc, atol = 1e-4)
+    sum(v.sum() for v in cached_v).backward()
+    assert last_a.grad is not None and last_a.grad.abs().sum() > 0.
+
+    # 4. multi-step cached SASASASA rollout via sample_many(..., return_prefilled=True) preserves exact KV parity
+    m_roll = make_sa_model(block_causal = True).eval()
+    with torch.no_grad():
+        s0 = randn(2, 1, 6)
+        a0, a1 = randn(2, 1, 4), randn(2, 1, 4)
+        base_ctxs = m_roll.prefill_many(ModalityBatch([('state', s0)]).unbind())
+        assert all(c.last_token_id == m_roll.get_modality_info('state').eom_id for c in base_ctxs)
+        torch.manual_seed(77)
+        s1_list, ctxs1 = m_roll.sample_many(
+            ModalityBatch([('action', a0)]).unbind(),
+            prefilled = base_ctxs, output_modality = ('state', (1,)),
+            modality_steps = 3, cfg_scale = 1.0,
+            return_unprocessed_modalities = True, return_prefilled = True, show_pbar = False,
+        )
+        s1 = torch.stack(s1_list)
+        # verify incremental KV cache matches fresh prefill on [s0, a0, s1]
+        fresh_ctxs1 = m_roll.prefill_many(ModalityBatch([('state', s0), ('action', a0), ('state', s1)]).unbind())
+        for c_inc, c_fr in zip(ctxs1, fresh_ctxs1):
+            assert c_inc.seq_len == c_fr.seq_len
+            assert torch.allclose(c_inc.cache, c_fr.cache, atol = 1e-4)
+        s2_list, ctxs2 = m_roll.sample_many(
+            ModalityBatch([('action', a1)]).unbind(),
+            prefilled = ctxs1, output_modality = ('state', (1,)),
+            modality_steps = 3, cfg_scale = 1.0,
+            return_unprocessed_modalities = True, return_prefilled = True, show_pbar = False,
+        )
+        assert len(s2_list) == 2 and all(t.shape == (1, 6) for t in s2_list)
+        assert all(c.last_token_id == m_roll.get_modality_info('state').eom_id for c in ctxs2)
+
+        # verify `sample_many` inline Generate fast KV-workspace path matches general `_ProgramRunner` path
+        from transfusion_pytorch import Generate
+        from transfusion_pytorch import sampling as sampling_mod
+
+        m_euler = make_sa_model(block_causal = True).eval()
+        m_euler._odeint_kwargs = dict(method = 'euler')
+        e_ctxs = m_euler.prefill_many(ModalityBatch([('state', s0)]))
+        a_roll = torch.stack((a0, a1), dim = 1)  # (2, 2, 1, 4)
+        gen_s = Generate('state', shape = (1,), steps = 3)
+        zero_z = torch.zeros((1, 6))
+
+        mb_prompt = ModalityBatch([item for h in range(2) for item in (('action', a_roll[:, h]), gen_s)])
+        fast_samples = m_euler.sample_many(
+            mb_prompt, prefilled = e_ctxs, cfg_scale = 1.0,
+            init_modality_noise = zero_z, return_only_generated = True,
+            return_unprocessed_modalities = True, show_pbar = False,
+        )
+        fast_roll = torch.stack([s.stack('state') for s in fast_samples])
+
+        # compare against general `_ProgramRunner` path (fast path disabled)
+        with patch.object(sampling_mod, '_try_fast_continuous_rollout', return_value = None):
+            ref_samples = m_euler.sample_many(
+                mb_prompt, prefilled = e_ctxs, cfg_scale = 1.0,
+                init_modality_noise = zero_z, return_only_generated = True,
+                return_unprocessed_modalities = True, show_pbar = False,
+            )
+        ref_roll = torch.stack([s.stack('state') for s in ref_samples])
+        assert torch.allclose(fast_roll, ref_roll, atol = 1e-5)
+
+        # verify repeated prefilled contexts (E=2 -> B=6 candidates) + regular list prompts hit the fast path
+        ctxs_rep = [c for c in e_ctxs for _ in range(3)]
+        a_bcast = a_roll.repeat_interleave(3, dim = 0)
+        list_prompts = [[item for h in range(2) for item in (('action', a_bcast[b, h]), gen_s)] for b in range(6)]
+        bcast_samples = m_euler.sample_many(
+            list_prompts, prefilled = ctxs_rep, cfg_scale = 1.0,
+            init_modality_noise = zero_z, return_only_generated = True,
+            return_unprocessed_modalities = True, show_pbar = False,
+        )
+        bcast_roll = torch.stack([s.stack('state') for s in bcast_samples])
+        assert bcast_roll.shape == (6, 2, 1, 6)
+        assert torch.allclose(bcast_roll[::3], fast_roll, atol = 1e-5)
+
+        # multi-token shaped modality rollout parity (2x2 obs, 2-token act) via `sample_many`
+        m_grid = Transfusion(
+            num_text_tokens = 8, block_causal = True, prob_uncond = 0.,
+            odeint_kwargs = dict(method = 'euler'),
+            modalities = dict(
+                obs = Modality(dim_latent = 4, default_shape = (2, 2), expert = True),
+                act = Modality(dim_latent = 2, default_shape = (2,), expert = True),
+            ),
+            transformer = dict(dim = 32, depth = 2, heads = 2, dim_head = 16, ff_swiglu = True, attn_backend = 'default'),
+        ).eval()
+        g_ctxs = m_grid.prefill_many(ModalityBatch([('obs', randn(2, 2, 2, 4))]))
+        g_acts = randn(2, 2, 2, 2)
+        gen_o = Generate('obs', shape = (2, 2), steps = 3)
+        g_mb = ModalityBatch([item for h in range(2) for item in (('act', g_acts[:, h]), gen_o)])
+        g_fast = torch.stack([s.stack('obs') for s in m_grid.sample_many(
+            g_mb, prefilled = g_ctxs, cfg_scale = 1.0,
+            init_modality_noise = torch.zeros((4, 4)),
+            return_only_generated = True, return_unprocessed_modalities = True, show_pbar = False,
+        )])
+        with patch.object(sampling_mod, '_try_fast_continuous_rollout', return_value = None):
+            g_ref = torch.stack([s.stack('obs') for s in m_grid.sample_many(
+                g_mb, prefilled = g_ctxs, cfg_scale = 1.0,
+                init_modality_noise = torch.zeros((4, 4)),
+                return_only_generated = True, return_unprocessed_modalities = True, show_pbar = False,
+            )])
+        assert torch.allclose(g_fast, g_ref, atol = 1e-5)

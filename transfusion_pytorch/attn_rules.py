@@ -983,7 +983,11 @@ def prepare_chunk_batch(
 
     has_any_c = add_sos_eos or add_sos_only
     has_c_learned = has_p_learned = False
-    attn_cache: dict[tuple, tuple[Tensor, dict[int, bool]]] = {}
+    model_attn_cache = getattr(model, '_sample_chunk_attn_cache', None)
+    if not isinstance(model_attn_cache, dict):
+        model_attn_cache = {}
+        model._sample_chunk_attn_cache = model_attn_cache
+    rules_key = tuple(rules_cpu.reshape(-1).tolist())
 
     def parse_non_learned(p):
         inner = attach_loss_weight(p.inner, p.outer.loss_weight) if (exists(p.outer) and exists(p.outer.loss_weight)) else p.inner
@@ -1065,20 +1069,24 @@ def prepare_chunk_batch(
             metas.append(ChunkMeta(attn_mod_id = 0, kind = 'eos'))
 
         cache_key = (
+            rules_key,
             tuple((m.attn_mod_id, m.kind, m.not_attended, exists(m.user_chunk_idx)) for m in metas),
             tuple(spec_keys)
         ) if cacheable else None
-        cached = attn_cache.get(cache_key) if cacheable else None
+        cached = model_attn_cache.get(cache_key) if cacheable else None
 
         if exists(cached):
             chunk_attn, learned_attended = cached
         else:
-            chunk_attn = build_sample_chunk_attn(
-                metas, rules_cpu, model.attn_mod_key_to_id, model._attn_cross_levels, user_chunk_mask = user_masks[b]
-            )
+            with torch.inference_mode(False), torch.no_grad():
+                chunk_attn = build_sample_chunk_attn(
+                    metas, rules_cpu, model.attn_mod_key_to_id, model._attn_cross_levels, user_chunk_mask = user_masks[b]
+                )
             learned_attended = compute_learned_attended(metas, chunk_attn)
             if cacheable:
-                attn_cache[cache_key] = (chunk_attn, learned_attended)
+                if len(model_attn_cache) >= 64:
+                    model_attn_cache.pop(next(iter(model_attn_cache)))
+                model_attn_cache[cache_key] = (chunk_attn, learned_attended)
 
         # partition learned token blocks into non-attended P stream vs attendable C stream
 

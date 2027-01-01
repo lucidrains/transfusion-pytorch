@@ -469,10 +469,15 @@ def _normalize_tuple_item(item: tuple, *, allow_raw: bool, pos: str, index: int 
         f'received {type(first).__name__}: {first!r}'
     )
 
+def _is_generate_spec(x: Any) -> bool:
+    return bool(getattr(x, '_is_generate_spec', False))
+
 def _normalize_item(item: Any, *, allow_raw: bool = False, index: int | None = None, batched: bool = False) -> Any:
     pos = f' at index {index}' if exists(index) else ''
 
     assert exists(item), f'sample item{pos} cannot be None; omit empty entries instead'
+    if batched and _is_generate_spec(item):
+        return item
     assert not isinstance(item, (ModalitySample, ModalityBatch)), (
         f'nested {type(item).__name__}{pos} is not allowed inside a sample; '
         f'combine with `sample_a + sample_b` or pass `list[ModalitySample]` to `forward`'
@@ -1256,7 +1261,10 @@ class ModalityBatch(_ItemSequence):
         if exists(inferred_b):
             assert isinstance(inferred_b, int) and inferred_b > 0, f'`batch_size` must be a positive int, received {inferred_b!r}'
 
-        for idx, s in enumerate(self._slots()):
+        for idx, el in enumerate(self._items):
+            if _is_generate_spec(el):
+                continue
+            s = _decompose_item(el)
             if not s.is_learned and is_tensor(s.value):
                 assert s.value.ndim >= 1 and s.value.shape[0] > 0, (
                     f'item {idx} ({s.key!r}): batched tensor must have non-zero leading batch dim, received {tuple(s.value.shape)}'
@@ -1330,14 +1338,21 @@ class ModalityBatch(_ItemSequence):
 
         return cls(batched_items, batch_size = len(wrapped))
 
-    def unbind(self) -> list[ModalitySample]:
+    def unbind(self) -> list[Any]:
+        has_gen = any(_is_generate_spec(el) for el in self._items)
         per_slot: list[list[Any]] = []
-        for s in self._slots():
+        for el in self._items:
+            if _is_generate_spec(el):
+                per_slot.append([el] * self._batch_size)
+                continue
+            s = _decompose_item(el)
             lws = unbind_batch_loss_weight(s.loss_weight, self._batch_size)
             if s.is_learned:
                 per_slot.append([s.rebuild(loss_weight = w) for w in lws])
             else:
                 per_slot.append([s.rebuild(value = t, loss_weight = w) for t, w in zip(s.value.unbind(dim = 0), lws)])
+        if has_gen:
+            return [list(items) for items in zip(*per_slot)]
         return [ModalitySample(items, _trusted = True) for items in zip(*per_slot)]
 
     def _wrap_slice(self, items: Sequence[Any]) -> ModalityBatch:

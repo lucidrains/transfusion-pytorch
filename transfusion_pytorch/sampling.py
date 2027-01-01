@@ -3,7 +3,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -12,11 +12,12 @@ import torch
 from torch import Tensor, cat, is_tensor, tensor
 
 from torch_einops_utils import temp_eval
-from torch_einops_utils.shape import default, exists
+from torch_einops_utils.shape import default, divisible_by, exists
 
 from .attn_rules import Chunk, is_key as is_modality_key
 from .codecs import FieldCodec, SampleSchema, _is_ext_repr, _is_file_like, _is_path_like
 from .modality_sample import (
+    ModalityBatch,
     ModalityItem,
     ModalityKey,
     ModalitySample,
@@ -65,7 +66,11 @@ def last_tail_token(ctx: PrefilledContext) -> int | None:
     if not ctx.sample:
         return None
     last = ctx.sample[-1]
-    return int(last.reshape(-1)[-1].item()) if is_int_tensor(last) and last.numel() > 0 else None
+    if not (is_int_tensor(last) and last.numel() > 0):
+        return None
+    if exists(ctx.last_token_id):
+        return ctx.last_token_id
+    return int(last.reshape(-1)[-1].item())
 
 def expand_save_paths(save_to, batch_size: int) -> list:
     if not exists(save_to):
@@ -96,6 +101,8 @@ def is_registered_key(model, key) -> bool:
 @dataclass(frozen = True)
 class Generate:
     """ Declarative generation step for targeted, continued, or templated multimodal sampling. """
+
+    _is_generate_spec: bool = field(default = True, init = False, repr = False, compare = False)
 
     modality: ModalityKey
     shape: tuple[int, ...] | int | None = None
@@ -525,6 +532,8 @@ def _should_continue_discrete(model, target_key: ModalityKey, target_shape, last
 def _has_inline_generate(prompt) -> bool:
     if isinstance(prompt, Generate):
         return True
+    if isinstance(prompt, ModalityBatch):
+        return any(isinstance(el, Generate) for el in prompt)
     if isinstance(prompt, list):
         return any(isinstance(el, Generate) for el in prompt)
     if isinstance(prompt, Mapping):
@@ -1083,9 +1092,228 @@ def _run_continuous_only(model, batch_size: int, output_modality, output_format,
         for t, sp in zip(generated.unbind(0), expand_save_paths(eff_save, batch_size))
     ]
 
+def _extract_cond_pair(model: Transfusion, item: Any) -> tuple[ModalityKey, Tensor] | None:
+    if isinstance(item, ModalityItem):
+        if exists(item.loss_weight) or not is_tensor(item.tensor):
+            return None
+        key, value = item.key, item.tensor
+    elif isinstance(item, tuple) and len(item) == 2 and is_modality_key(item[0]) and is_tensor(item[1]):
+        key, value = item
+    else:
+        return None
+    return (key, value) if key in model.continuous_key_to_id else None
+
+def _validate_fast_gen_spec(
+    model: Transfusion,
+    raw_spec: Any,
+    *,
+    output_format: str | None,
+    schema: SampleSchema | None,
+    cfg: _SampleConfig,
+) -> tuple[ModalityKey, tuple[int, ...], int, Generate] | None:
+    spec = _coerce_generate(raw_spec, default_format = output_format)
+    if spec.continue_modality is True or exists(spec.save_to) or spec.predict_shape is True:
+        return None
+    if default(spec.cfg_scale, cfg.cfg_scale) != 1.:
+        return None
+
+    kind, slot = _classify_target(model, spec.modality)
+    if kind != 'continuous':
+        return None
+
+    mod = model.get_modality_info_by_slot(slot)
+    gen_key = model.continuous_id_to_key[slot]
+    explicit_shape = default(spec.shape, cfg.fixed_modality_shape)
+    if not exists(explicit_shape) and model.fallback_to_default_shape_if_invalid and model.num_modalities == 1:
+        return None
+
+    eff_shape = default(explicit_shape, mod.default_shape)
+    if not exists(eff_shape) or len(eff_shape) == 0:
+        return None
+
+    if not cfg.return_unprocessed_modalities and (
+        (exists(spec.output_format) and spec.output_format not in ('tensor', 'sample'))
+        or has_user_codec(model, gen_key, schema)
+    ):
+        return None
+
+    steps = default(spec.steps, cfg.modality_steps)
+    return (gen_key, eff_shape, steps, spec) if steps >= 2 else None
+
+def _collect_rollout_step_pairs(
+    prompts: list[Any] | ModalityBatch,
+    output_modality: Any,
+) -> tuple[list[tuple[list[Any], Any]], str] | None:
+    is_batched = isinstance(prompts, ModalityBatch)
+
+    if exists(output_modality):
+        if isinstance(output_modality, list) and len(output_modality) != 1:
+            return None
+        raw_spec = output_modality[0] if isinstance(output_modality, list) else output_modality
+        unwrap_mode = 'list' if isinstance(output_modality, list) else 'single'
+
+        if is_batched:
+            items = list(prompts)
+            return ([([items[0]], raw_spec)], unwrap_mode) if len(items) == 1 else None
+
+        rows = [list(p) if isinstance(p, (list, ModalitySample)) else ([p] if exists(p) else []) for p in prompts]
+        if not rows or any(len(r) != 1 for r in rows):
+            return None
+        return [([r[0] for r in rows], raw_spec)], unwrap_mode
+
+    if is_batched:
+        items = list(prompts)
+        if len(items) < 2 or not divisible_by(len(items), 2):
+            return None
+        if any(not isinstance(items[h + 1], Generate) for h in range(0, len(items), 2)):
+            return None
+        return [([items[h]], items[h + 1]) for h in range(0, len(items), 2)], 'sample'
+
+    if not prompts or not isinstance(prompts[0], list):
+        return None
+    n_items = len(prompts[0])
+    if n_items < 2 or not divisible_by(n_items, 2) or any(not isinstance(p, list) or len(p) != n_items for p in prompts):
+        return None
+
+    step_pairs = []
+    for h in range(0, n_items, 2):
+        spec_h = prompts[0][h + 1]
+        if not isinstance(spec_h, Generate) or any(p[h + 1] != spec_h for p in prompts[1:]):
+            return None
+        step_pairs.append(([p[h] for p in prompts], spec_h))
+    return step_pairs, 'sample'
+
+def _extract_fast_rollout_spec(
+    model: Transfusion,
+    prompts: list[Any] | ModalityBatch,
+    *,
+    output_modality: Any,
+    output_format: str | None,
+    schema: SampleSchema | None,
+    cfg: _SampleConfig,
+) -> tuple[ModalityKey, Tensor, ModalityKey, tuple[int, ...], int, str, Generate] | None:
+    collected = _collect_rollout_step_pairs(prompts, output_modality)
+    if not exists(collected):
+        return None
+
+    step_pairs, unwrap_mode = collected
+    is_batched = isinstance(prompts, ModalityBatch)
+    cond_key: ModalityKey | None = None
+    gen_info = None
+    step_tensors: list[Tensor] = []
+
+    for cond_col, raw_spec in step_pairs:
+        gi = _validate_fast_gen_spec(model, raw_spec, output_format = output_format, schema = schema, cfg = cfg)
+        if not exists(gi):
+            return None
+        if not exists(gen_info):
+            gen_info = gi
+        elif gi[:3] != gen_info[:3]:
+            return None
+
+        pairs = [_extract_cond_pair(model, it) for it in cond_col]
+        if any(not exists(pr) for pr in pairs):
+            return None
+
+        cond_key = default(cond_key, pairs[0][0])
+        if any(k != cond_key for k, _ in pairs):
+            return None
+
+        ts = [t for _, t in pairs]
+        if any(t.shape != ts[0].shape for t in ts):
+            return None
+
+        step_t = ts[0] if is_batched else torch.stack(ts, dim = 0)
+        if step_tensors and step_t.shape != step_tensors[0].shape:
+            return None
+        step_tensors.append(step_t)
+
+    gen_key, gen_shape, steps, gen_spec = gen_info
+    return cond_key, torch.stack(step_tensors, dim = 1), gen_key, gen_shape, steps, unwrap_mode, gen_spec
+
+def _try_fast_continuous_rollout(
+    model: Transfusion,
+    prompts: list[Any] | ModalityBatch,
+    *,
+    output_modality: Any,
+    output_format: str | None,
+    save_to: Any,
+    prefilled_list: list[PrefilledContext | None],
+    uncond_prompts_list: list[Any],
+    schema: SampleSchema | None,
+    return_prefilled: bool,
+    cfg: _SampleConfig,
+):
+    """ Fast KV-workspace path for uniform interleaved `[cond_mod, Generate(gen_mod)] * H` continuous rollouts. """
+    if (
+        return_prefilled
+        or model.num_text_tokens == 0
+        or exists(save_to)
+        or exists(cfg.velocity_guide_fn)
+        or model.has_non_default_attn_rules
+        or model.odeint_fn is not model._default_odeint_fn
+        or model._odeint_kwargs.get('method', 'dopri5') != 'euler'
+        or 'options' in model._odeint_kwargs
+        or cfg.commit_context_time != 1.
+        or any(exists(up) for up in uncond_prompts_list)
+        or not prefilled_list
+        or not all(
+            exists(c)
+            and not c.has_forced_tail
+            and not c.has_pad_roles
+            and not exists(c.cache_no_pos_keys)
+            and not exists(c.open_discrete)
+            and c.context_time == 1.
+            for c in prefilled_list
+        )
+    ):
+        return None
+
+    prefix_len, tokens_seen = prefilled_list[0].seq_len, prefilled_list[0].tokens_seen
+    if not all(c.seq_len == prefix_len and c.tokens_seen == tokens_seen for c in prefilled_list):
+        return None
+
+    parsed = _extract_fast_rollout_spec(
+        model, prompts,
+        output_modality = output_modality,
+        output_format = output_format,
+        schema = schema,
+        cfg = cfg,
+    )
+    if not exists(parsed):
+        return None
+
+    cond_key, cond_latents, gen_key, gen_shape, steps, unwrap_mode, gen_spec = parsed
+    out = model._rollout_continuous_kv(
+        prefilled_list, cond_key, cond_latents, gen_key, gen_shape,
+        modality_steps = steps,
+        init_modality_noise = cfg.init_modality_noise,
+        return_unprocessed_modalities = cfg.return_unprocessed_modalities,
+    )
+
+    if unwrap_mode == 'single' and gen_spec.output_format != 'sample':
+        return list(out[:, 0].unbind(0))
+    if unwrap_mode == 'list':
+        return [[t] for t in out[:, 0].unbind(0)]
+
+    final_schema = resolve_active_schema(model, schema = schema)
+    wrap = partial(
+        ModalitySample,
+        num_text_tokens = model.num_text_tokens,
+        eos_id = model.eos_id,
+        schema = final_schema,
+        _trusted = True,
+    )
+    if cfg.return_only_generated:
+        return [wrap([(gen_key, t) for t in row.unbind(0)]) for row in out.unbind(0)]
+    return [
+        wrap([item for c_t, g_t in zip(c_row.unbind(0), g_row.unbind(0)) for item in ((cond_key, c_t), (gen_key, g_t))])
+        for c_row, g_row in zip(cond_latents.unbind(0), out.unbind(0))
+    ]
+
 def run_sampling_program(
     model: Transfusion,
-    prompts: list[Any],
+    prompts: list[Any] | ModalityBatch,
     *,
     output_modality: Any = None,
     output_format: str | None = None,
@@ -1101,6 +1329,23 @@ def run_sampling_program(
 ):
     cfg = _SampleConfig(**sampling_kwargs)
     active_schema = resolve_active_schema(model, schema = schema, codecs = codecs)
+
+    fast_out = _try_fast_continuous_rollout(
+        model, prompts,
+        output_modality = output_modality,
+        output_format = output_format,
+        save_to = save_to,
+        prefilled_list = prefilled_list,
+        uncond_prompts_list = uncond_prompts_list,
+        schema = active_schema,
+        return_prefilled = return_prefilled,
+        cfg = cfg,
+    )
+    if exists(fast_out):
+        return fast_out
+
+    if isinstance(prompts, ModalityBatch):
+        prompts = prompts.unbind()
 
     if model.num_text_tokens == 0 and model.num_discrete_modalities == 0 and exists(output_modality):
         assert not return_prefilled, '`return_prefilled` is not supported when `num_text_tokens == 0` and `num_discrete_modalities == 0`'

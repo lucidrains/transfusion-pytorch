@@ -4888,7 +4888,7 @@ def test_self_flow_edge_cases_and_uniform_chunk_layout():
         first_img_t = t[nz[:4]]
         assert torch.allclose(first_img_t, torch.ones_like(first_img_t))
 
-    # 5. uniform compiled MoT batch hits O(1) uniform chunk layout fast path
+    # 5. default-rules MoT bypasses chunk stream entirely; custom-rules MoT hits O(1) uniform chunk layout fast path
     called = []
     orig_uniform = ar.is_uniform_chunk_layout
 
@@ -4905,6 +4905,17 @@ def test_self_flow_edge_cases_and_uniform_chunk_layout():
             transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
         )
         m_mot([[randint(0, 8, (4,)), ('img', randn(2, 2, 4))] for _ in range(4)])
+        assert called == []
+
+        m_mot_rules = Transfusion(
+            num_text_tokens = 8,
+            modalities = dict(
+                img = Modality(dim_latent = 4, default_shape = (2, 2), expert = True),
+                cls = Modality(num_learned_tokens = 1, attend_to = ('text', 'img'), expert = True),
+            ),
+            transformer = dict(dim = 16, depth = 1, dim_head = 8, heads = 2),
+        )
+        m_mot_rules([[randint(0, 8, (4,)), ('img', randn(2, 2, 4)), 'cls'] for _ in range(4)], return_learned_tokens = True)
     finally:
         ar.is_uniform_chunk_layout = orig_uniform
 

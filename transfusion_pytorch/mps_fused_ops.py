@@ -5,6 +5,7 @@ Fused Metal (MPS) Transformer kernels and shared shader helpers for Transfusion:
   - `mps_qk_rmsnorm_rope`: fuses `to_qk` unbind + QK-RMSNorm + RoPE + `(B, N, H, Dh) -> (B, H, N, Dh)` transpose
   - `mps_rope_qk`: fused RoPE on `(B, H, N, Dh)` Q/K (multi-expert MoT)
   - `mps_attention_residual`: tiled (8 hiddens/launch) single- and multi-head `AttentionResidual.forward_fast` fwd & bwd
+  - `mps_swiglu` / `mps_swiglu_ffn`: fused SwiGLU activation (+ optional up-projection bias) & FeedForward fwd & bwd
 """
 
 import math
@@ -13,6 +14,7 @@ import threading
 from functools import lru_cache
 
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from torch_einops_utils.shape import exists, default, divisible_by
@@ -130,6 +132,17 @@ def can_use_mps_attn_res(hiddens: list[Tensor], weight: Tensor) -> bool:
         and dim > 0
         and attn_res_weight_ok(weight, dim)
         and all(h.device.type == 'mps' and h.dtype == h0.dtype for h in hiddens[1:])
+    )
+
+def can_use_mps_swiglu(x: Tensor, bias: Tensor | None = None) -> bool:
+    return (
+        x.device.type == 'mps'
+        and env_enabled('TRANSFUSION_USE_FUSED_SWIGLU')
+        and mps_shader_supported(x.dtype)
+        and x.ndim >= 2
+        and x.shape[-1] > 0
+        and divisible_by(x.shape[-1], 2)
+        and (not exists(bias) or (bias.device.type == 'mps' and bias.ndim == 1 and bias.shape[0] == x.shape[-1]))
     )
 
 # qk rmsnorm + rope metal kernels
@@ -822,3 +835,151 @@ class _MPSAttentionResidualFn(torch.autograd.Function):
 
 def mps_attention_residual(hiddens: list[Tensor], inv_rms_list: list[Tensor], weight: Tensor) -> Tensor:
     return _MPSAttentionResidualFn.apply(weight, len(hiddens), *hiddens, *inv_rms_list)
+
+# fused swiglu metal kernels
+
+def _build_swiglu_source(msl_type: str) -> str:
+    return f"""
+#include <metal_stdlib>
+using namespace metal;
+
+using T = {msl_type};
+
+static inline float stable_sigmoid(float g) {{
+    if (g >= 0.0f) {{
+        return 1.0f / (1.0f + exp(-g));
+    }}
+    float eg = exp(g);
+    return eg / (1.0f + eg);
+}}
+
+kernel void swiglu_fwd(
+    device const T* x [[buffer(0)]],
+    device const T* bias [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    constant ulong4& dims [[buffer(3)]], // (M, D_inner, has_bias, 0)
+    uint2 gid [[thread_position_in_grid]]
+) {{
+    const ulong d = (ulong)gid.x, m = (ulong)gid.y;
+    const ulong M = dims.x, D = dims.y;
+    const bool has_bias = (dims.z != 0ul);
+    if (d >= D || m >= M) return;
+
+    const ulong row2 = m * (2ul * D);
+    float v = (float)x[row2 + d];
+    float g = (float)x[row2 + D + d];
+    if (has_bias) {{
+        v += (float)bias[d];
+        g += (float)bias[D + d];
+    }}
+
+    const float sig = stable_sigmoid(g);
+    out[m * D + d] = (T)(v * g * sig);
+}}
+
+kernel void swiglu_bwd(
+    device const T* dy [[buffer(0)]],
+    device const T* x [[buffer(1)]],
+    device const T* bias [[buffer(2)]],
+    device T* dx [[buffer(3)]],
+    constant ulong4& dims [[buffer(4)]], // (M, D_inner, has_bias, 0)
+    uint2 gid [[thread_position_in_grid]]
+) {{
+    const ulong d = (ulong)gid.x, m = (ulong)gid.y;
+    const ulong M = dims.x, D = dims.y;
+    const bool has_bias = (dims.z != 0ul);
+    if (d >= D || m >= M) return;
+
+    const ulong row2 = m * (2ul * D);
+    float v = (float)x[row2 + d];
+    float g = (float)x[row2 + D + d];
+    if (has_bias) {{
+        v += (float)bias[d];
+        g += (float)bias[D + d];
+    }}
+
+    const float dy_v = (float)dy[m * D + d];
+    const float sig = stable_sigmoid(g);
+    const float silu_g = g * sig;
+    const float dsilu = sig * (1.0f + g * (1.0f - sig));
+
+    dx[row2 + d] = (T)(dy_v * silu_g);
+    dx[row2 + D + d] = (T)(dy_v * v * dsilu);
+}}
+"""
+
+@lru_cache(maxsize = 4)
+def _compile_swiglu_lib(dtype: torch.dtype):
+    return compile_mps_shader(_build_swiglu_source(DTYPE_TO_MSL[dtype]))
+
+def _swiglu_group_size(m_tok: int, d_inner: int) -> tuple[int, int, int]:
+    gx = min(256, d_inner)
+    gy = min(max(1, 256 // gx), m_tok)
+    return (gx, gy, 1)
+
+class _MPSSwiGLUFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: Tensor, bias: Tensor | None) -> Tensor:
+        lead, d2 = x.shape[:-1], x.shape[-1]
+        d_inner = d2 // 2
+        m_tok = math.prod(lead)
+        device, dtype = x.device, x.dtype
+
+        x_2d = x.reshape(m_tok, d2).contiguous()
+        has_bias = exists(bias)
+        bias_c = bias.to(dtype).contiguous() if has_bias else _dummy_mps(device, dtype)
+        out = torch.empty((m_tok, d_inner), device = device, dtype = dtype)
+
+        if m_tok > 0:
+            _compile_swiglu_lib(dtype).swiglu_fwd(
+                x_2d, bias_c, out,
+                (m_tok, d_inner, int(has_bias), 0),
+                threads = (d_inner, m_tok, 1),
+                group_size = _swiglu_group_size(m_tok, d_inner),
+            )
+
+        ctx.save_for_backward(x_2d, bias_c)
+        ctx.meta = (lead, m_tok, d_inner, has_bias, bias.dtype if has_bias else dtype)
+        return out.view(*lead, d_inner)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        x_2d, bias_c = ctx.saved_tensors
+        lead, m_tok, d_inner, has_bias, bias_dtype = ctx.meta
+        device, dtype = x_2d.device, x_2d.dtype
+        need_dx, need_db = ctx.needs_input_grad[0], has_bias and ctx.needs_input_grad[1]
+
+        if m_tok == 0:
+            dx = torch.empty((*lead, 2 * d_inner), device = device, dtype = dtype) if need_dx else None
+            db = torch.zeros((2 * d_inner,), device = device, dtype = bias_dtype) if need_db else None
+            return dx, db
+
+        if not (need_dx or need_db):
+            return None, None
+
+        dy_2d = grad_out.reshape(m_tok, d_inner).to(dtype).contiguous()
+        dx_2d = torch.empty_like(x_2d)
+        _compile_swiglu_lib(dtype).swiglu_bwd(
+            dy_2d, x_2d, bias_c, dx_2d,
+            (m_tok, d_inner, int(has_bias), 0),
+            threads = (d_inner, m_tok, 1),
+            group_size = _swiglu_group_size(m_tok, d_inner),
+        )
+
+        db = dx_2d.sum(dim = 0, dtype = torch.float32).to(bias_dtype) if need_db else None
+        dx = dx_2d.view(*lead, 2 * d_inner) if need_dx else None
+        return dx, db
+
+def mps_swiglu(x: Tensor, bias: Tensor | None = None) -> Tensor:
+    return _MPSSwiGLUFn.apply(x, bias)
+
+def mps_swiglu_ffn(
+    x: Tensor,
+    w_in: Tensor,
+    w_out: Tensor,
+    b_in: Tensor | None = None,
+    b_out: Tensor | None = None,
+) -> Tensor:
+    up = F.linear(x, w_in)
+    act = mps_swiglu(up, b_in)
+    return F.linear(act, w_out, b_out)

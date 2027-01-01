@@ -17,9 +17,9 @@ import threading
 from collections import defaultdict, OrderedDict
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import partial, wraps
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 
 import torch
 import torch.nn.functional as F
@@ -3020,7 +3020,9 @@ class CompiledPlan:
     _rotary_emb_cache: tuple | None = None
     _pred_flow_closures_cache: tuple[int, GetPredFlows] | None = None
     slot_layout: SlotLayout | None = None
-    _ctx_slot_layout: SlotLayout | None = None
+    _slot_layout_cache: dict[tuple, SlotLayout | None] = field(default_factory = dict)
+    _expert_route_cache: tuple | None = None
+    _cont_expert_ids_cache: tuple | None = None
 
     @property
     def modality_positions_tensor(self) -> Tensor:
@@ -3155,23 +3157,45 @@ class CompiledPlan:
             noisy_times = padded.index_select(0, self.noisy_time_cond_map).view(self.batch, self.noisy_len)
         return cat((clean_times, noisy_times), dim = 1)
 
-    def _get_ctx_slot_layout(self) -> SlotLayout | None:
-        if not exists(self._ctx_slot_layout):
-            arena = _DeviceArena()
-            built = _stage_slot_layout(
-                self.batch, self.seq_len, self.noisy_len, self.time_schedule.max_modalities,
-                self.modality_positions, self.bc_noisy_blocks, arena,
-                block_causal = self.block_causal, use_context_times = True
-            )
-            arena.commit(self.device)
-            self._ctx_slot_layout = _finalize_slot_layout(built)
-        return self._ctx_slot_layout
+    def _get_slot_layout(
+        self,
+        *,
+        use_context_times: bool = False,
+        time_mode: Literal['scalar', 'per_sample', 'per_instance'] = 'per_instance',
+        withheld_key: tuple[tuple[int, int], ...] | None = None
+    ) -> SlotLayout | None:
+        if not use_context_times and time_mode == 'per_instance' and not exists(withheld_key):
+            return self.slot_layout
+
+        key = (use_context_times, time_mode, withheld_key)
+        if key in self._slot_layout_cache:
+            return self._slot_layout_cache[key]
+
+        arena = _DeviceArena()
+        built = _stage_slot_layout(
+            self.batch, self.seq_len, self.noisy_len, self.time_schedule.max_modalities,
+            self.modality_positions, self.bc_noisy_blocks, arena,
+            block_causal = self.block_causal,
+            use_context_times = use_context_times,
+            time_mode = time_mode,
+            withheld_set = set(withheld_key) if exists(withheld_key) else None
+        )
+        arena.commit(self.device)
+        layout = _finalize_slot_layout(built)
+        if len(self._slot_layout_cache) >= 8:
+            self._slot_layout_cache.pop(next(iter(self._slot_layout_cache)))
+        self._slot_layout_cache[key] = layout
+        return layout
 
     def compute_slot_time_cond(
         self,
         times_aligned: Tensor,
         context_times: Tensor | None = None,
-        group_outputs: list[GroupOutput] | None = None
+        group_outputs: list[GroupOutput] | None = None,
+        *,
+        input_times: Tensor | None = None,
+        using_default_times: bool = True,
+        withheld_mod_coords: list[tuple[int, int]] | None = None
     ) -> SlotTimeCond | None:
         if not use_compact_time_cond_enabled():
             return None
@@ -3179,11 +3203,80 @@ class CompiledPlan:
         if exists(group_outputs) and any(exists(g.dual) for g in group_outputs):
             return None
 
-        layout = self._get_ctx_slot_layout() if (self.block_causal and exists(context_times)) else self.slot_layout
+        use_ctx = self.block_causal and exists(context_times)
+        time_mode = _classify_input_times(input_times, self.batch, self.time_schedule.max_modalities)
+        withheld_key = (
+            tuple(withheld_mod_coords)
+            if (withheld_mod_coords and (use_ctx or (not self.block_causal and using_default_times)))
+            else None
+        )
+        layout = self._get_slot_layout(
+            use_context_times = use_ctx,
+            time_mode = time_mode,
+            withheld_key = withheld_key
+        )
         if not exists(layout):
             return None
 
         return layout.build_time_cond(times_aligned, context_times = context_times)
+
+    def _build_cont_expert_ids_cpu(self, cont_map: tuple[int, ...], total_len: int, use_bc: bool) -> Tensor:
+        with cached_tensor_context():
+            exp_cpu = torch.zeros((self.batch, total_len), dtype = torch.int64)
+            for b, mod_pos in enumerate(self.modality_positions):
+                for mtype, off, ln in mod_pos:
+                    eid = cont_map[mtype]
+                    if eid != 0 and ln > 0:
+                        s, e = off, min(off + ln, self.seq_len)
+                        if e > s:
+                            exp_cpu[b, s:e] = eid
+            if use_bc and exists(self.bc_noisy_blocks):
+                for b, blocks in enumerate(self.bc_noisy_blocks):
+                    mod_pos = self.modality_positions[b]
+                    for _, z_off, ln, m_i in blocks:
+                        if ln <= 0:
+                            continue
+                        eid = cont_map[mod_pos[m_i][0]]
+                        if eid != 0:
+                            exp_cpu[b, self.seq_len + z_off : self.seq_len + z_off + ln] = eid
+            return exp_cpu
+
+    def get_expert_route(self, model, build_route_fn, clean_text_ids: Tensor | None = None):
+        if model.num_experts <= 1:
+            return None
+
+        use_bc = self.block_causal and self.noisy_len > 0
+        total_len = self.seq_len + (self.noisy_len if use_bc else 0)
+        if self.batch == 0 or total_len == 0:
+            return None
+
+        cont_map = model._cont_id_to_expert_tuple
+        cache_key = (model.num_experts, cont_map)
+
+        if not model._has_discrete_experts:
+            if exists(self._expert_route_cache) and self._expert_route_cache[0] == cache_key:
+                return self._expert_route_cache[1]
+            exp_cpu = self._build_cont_expert_ids_cpu(cont_map, total_len, use_bc)
+            with cached_tensor_context():
+                route = build_route_fn(None, model.num_experts, ids_cpu = exp_cpu, device = self.device)
+            self._expert_route_cache = (cache_key, route)
+            return route
+
+        if not exists(self._cont_expert_ids_cache) or self._cont_expert_ids_cache[0] != cache_key:
+            exp_cpu = self._build_cont_expert_ids_cpu(cont_map, total_len, use_bc)
+            with cached_tensor_context():
+                exp_dev = exp_cpu.to(self.device)
+            self._cont_expert_ids_cache = (cache_key, exp_cpu, exp_dev)
+        _, _, exp_dev = self._cont_expert_ids_cache
+
+        if not exists(clean_text_ids) or self.seq_len == 0:
+            return build_route_fn(exp_dev, model.num_experts)
+
+        disc_exp = model._token_id_to_expert[clean_text_ids.clamp(0, model._token_id_to_expert.shape[0] - 1)]
+        tok_exp = exp_dev.clone()
+        is_disc = (disc_exp > 0) & ~self.is_any_modality[:, :self.seq_len]
+        tok_exp[:, :self.seq_len] = torch.where(is_disc, disc_exp, tok_exp[:, :self.seq_len])
+        return build_route_fn(tok_exp, model.num_experts)
 
     def compute_dual_masks(self, group_outputs: list[GroupOutput]) -> tuple[Tensor | None, Tensor | None]:
         if not self.groups or (self.block_causal and self.noisy_len == 0):
@@ -4163,6 +4256,38 @@ def _is_uniform_batch_slice(
         offsets[0] + rec_len <= total_len
     )
 
+def _classify_input_times(
+    input_times: Tensor | None,
+    batch: int,
+    max_m: int
+) -> Literal['scalar', 'per_sample', 'per_instance']:
+    if not exists(input_times) or max_m <= 0:
+        return 'per_instance'
+
+    if input_times.ndim == 0:
+        return 'scalar'
+
+    if input_times.ndim == 1:
+        if input_times.shape[0] == 1 or input_times.stride(0) == 0:
+            return 'scalar'
+        return 'per_sample'
+
+    if input_times.ndim == 2 and input_times.shape[1] >= max_m:
+        same_across_m = (max_m <= 1 or input_times.stride(1) == 0)
+        same_across_b = (input_times.shape[0] == 1 or input_times.stride(0) == 0)
+        if same_across_m and same_across_b:
+            return 'scalar'
+        if same_across_m:
+            return 'per_sample'
+        if input_times.is_cpu and input_times.numel() > 0:
+            t_view = input_times[:, :max_m]
+            if bool((t_view == t_view[0, 0]).all()):
+                return 'scalar'
+            if bool((t_view == t_view[:, :1]).all()):
+                return 'per_sample'
+
+    return 'per_instance'
+
 def _stage_slot_layout(
     batch: int,
     seq_len: int,
@@ -4173,7 +4298,9 @@ def _stage_slot_layout(
     arena: _DeviceArena,
     *,
     block_causal: bool,
-    use_context_times: bool = False
+    use_context_times: bool = False,
+    time_mode: Literal['scalar', 'per_sample', 'per_instance'] = 'per_instance',
+    withheld_set: set[tuple[int, int]] | None = None
 ) -> tuple | None:
     use_bc = block_causal and noisy_len > 0
     total_len = seq_len + (noisy_len if use_bc else 0)
@@ -4197,10 +4324,50 @@ def _stage_slot_layout(
         if has_any_clean_mod:
             include_clean_one = True
             next_slot = 2
-    else:
+    elif not block_causal and time_mode == 'scalar':
+        first_idx: int | None = None
         for b, mod_pos in enumerate(modality_positions):
             b_off = b * max_modalities
             for m_i, (_, off, ln) in enumerate(mod_pos):
+                s, e = off, min(off + ln, seq_len)
+                if e > s:
+                    slot_grid[b, s:e] = 1
+                    if not exists(first_idx):
+                        first_idx = b_off + m_i
+        if exists(first_idx):
+            clean_time_idxs.append(first_idx)
+            next_slot = 2
+    elif not block_causal and time_mode == 'per_sample':
+        for b, mod_pos in enumerate(modality_positions):
+            b_off = b * max_modalities
+            sample_slot: int | None = None
+            for m_i, (_, off, ln) in enumerate(mod_pos):
+                s, e = off, min(off + ln, seq_len)
+                if e > s:
+                    if not exists(sample_slot):
+                        sample_slot = next_slot
+                        next_slot += 1
+                        clean_time_idxs.append(b_off + m_i)
+                    slot_grid[b, s:e] = sample_slot
+    else:
+        has_withheld_clean = False
+        if withheld_set:
+            for b, mod_pos in enumerate(modality_positions):
+                for m_i, (_, off, ln) in enumerate(mod_pos):
+                    if (b, m_i) in withheld_set:
+                        s, e = off, min(off + ln, seq_len)
+                        if e > s:
+                            slot_grid[b, s:e] = 1
+                            has_withheld_clean = True
+            if has_withheld_clean:
+                include_clean_one = True
+                next_slot = 2
+
+        for b, mod_pos in enumerate(modality_positions):
+            b_off = b * max_modalities
+            for m_i, (_, off, ln) in enumerate(mod_pos):
+                if withheld_set and (b, m_i) in withheld_set:
+                    continue
                 s, e = off, min(off + ln, seq_len)
                 if e > s:
                     slot_grid[b, s:e] = next_slot
@@ -4214,16 +4381,22 @@ def _stage_slot_layout(
             for _, z_off, ln, m_i in blocks:
                 if ln <= 0:
                     continue
-                t_key = b_off + m_i
-                slot_id = seen_noisy.get(t_key)
+                if time_mode == 'scalar':
+                    group_key = 0
+                elif time_mode == 'per_sample':
+                    group_key = b
+                else:
+                    group_key = b_off + m_i
+                slot_id = seen_noisy.get(group_key)
                 if not exists(slot_id):
                     slot_id = next_slot
                     next_slot += 1
-                    seen_noisy[t_key] = slot_id
-                    noisy_time_idxs.append(t_key)
+                    seen_noisy[group_key] = slot_id
+                    noisy_time_idxs.append(b_off + m_i)
                 slot_grid[b, seq_len + z_off : seq_len + z_off + ln] = slot_id
 
     num_mod_slots = next_slot - 1
+    all_single_mod = (num_mod_slots == 1 and bool((slot_grid == 1).all().item()))
 
     def stage_sel(idxs: list[int]):
         if not idxs:
@@ -4239,13 +4412,14 @@ def _stage_slot_layout(
         slot_grid,
         include_clean_one,
         stage_sel(clean_time_idxs),
-        stage_sel(noisy_time_idxs)
+        stage_sel(noisy_time_idxs),
+        all_single_mod
     )
 
 def _finalize_slot_layout(staged: tuple | None) -> SlotLayout | None:
     if not exists(staged):
         return None
-    batch, total_len, num_mod_slots, slot_idx_slot, slot_grid, include_clean_one, clean_sel, noisy_sel = staged
+    batch, total_len, num_mod_slots, slot_idx_slot, slot_grid, include_clean_one, clean_sel, noisy_sel, all_single_mod = staged
     return SlotLayout(
         batch = batch,
         total_len = total_len,
@@ -4254,7 +4428,8 @@ def _finalize_slot_layout(staged: tuple | None) -> SlotLayout | None:
         slot_idx_cpu = slot_grid,
         include_clean_one = include_clean_one,
         clean_time_sel = clean_sel.tensor if isinstance(clean_sel, _ArenaSlot) else clean_sel,
-        noisy_time_sel = noisy_sel.tensor if isinstance(noisy_sel, _ArenaSlot) else noisy_sel
+        noisy_time_sel = noisy_sel.tensor if isinstance(noisy_sel, _ArenaSlot) else noisy_sel,
+        all_single_mod = all_single_mod
     )
 
 def _stage_noisy_selectors(
@@ -4814,7 +4989,14 @@ def run_compiled_forward_prep(
 
     tokens = plan.assemble_tokens(text_buf, group_outputs, model)
     times_cond = plan.compute_times_cond(times, context_times = context_times, group_outputs = group_outputs)
-    slot_time_cond = plan.compute_slot_time_cond(times, context_times = context_times, group_outputs = group_outputs)
+    slot_time_cond = plan.compute_slot_time_cond(
+        times,
+        context_times = context_times,
+        group_outputs = group_outputs,
+        input_times = input_times,
+        using_default_times = not exists(input_times) and not exists(num_modalities_to_times_fn),
+        withheld_mod_coords = scan.withheld_mod_coords
+    )
 
     if return_loss and is_student_dual(dual_ctx) and dual_ctx.record_align:
         valid_clean = (text_buf[:, :plan.seq_len] != model.ignore_index) | plan.is_any_modality[:, :plan.seq_len]

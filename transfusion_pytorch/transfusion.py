@@ -75,6 +75,8 @@ from .slot_adanorm import (
     ResolvedSlotCond,
     resolve_slot_time_cond,
     split_slot_cond_for_experts,
+    build_chunked_slot_time_cond,
+    use_compact_time_cond_enabled,
     slot_adanorm_pre,
     slot_adanorm_post
 )
@@ -83,14 +85,18 @@ from .mps_fused_ops import (
     mps_qk_rmsnorm_rope,
     mps_rope_qk,
     can_use_mps_attn_res,
-    mps_attention_residual
+    mps_attention_residual,
+    can_use_mps_swiglu,
+    mps_swiglu
 )
 from .triton_fused_ops import (
     can_use_triton_qk_rope,
     triton_qk_rmsnorm_rope,
     triton_rope_qk,
     can_use_triton_attn_res,
-    triton_attention_residual
+    triton_attention_residual,
+    can_use_triton_swiglu,
+    triton_swiglu
 )
 
 from .attn_rules import (
@@ -2491,6 +2497,24 @@ def _build_no_pos_plan(
 
 # mixture of transformers (MoT) expert routing
 
+class _BijectionPermute(torch.autograd.Function):
+    # backward of a bijective index_select(perm) is index_select(inv_perm) -- zero atomics, zero scatter
+
+    @staticmethod
+    def forward(ctx, x: Tensor, dim: int, perm: Tensor, inv_perm: Tensor) -> Tensor:
+        ctx.dim = dim
+        ctx.inv_perm = inv_perm
+        return x.index_select(dim, perm)
+
+    @staticmethod
+    def backward(ctx, grad_out: Tensor):
+        return grad_out.index_select(ctx.dim, ctx.inv_perm), None, None, None
+
+def _bijection_index_select(t: Tensor, dim: int, perm: Tensor, inv_perm: Tensor) -> Tensor:
+    if torch.is_grad_enabled() and t.requires_grad:
+        return _BijectionPermute.apply(t, dim, perm, inv_perm)
+    return t.index_select(dim, perm)
+
 class ExpertRoute(NamedTuple):
     single: int | None
     active: tuple[tuple[int, int], ...]
@@ -2514,11 +2538,11 @@ class ExpertRoute(NamedTuple):
                 return (t,) * len(self.active)
             if self.is_sorted:
                 return t.split(self.sizes, dim = 1)
-            return t.index_select(1, self.order).split(self.sizes, dim = 1)
+            return _bijection_index_select(t, 1, self.order, self.inv_order).split(self.sizes, dim = 1)
         flat = t.reshape(-1, *t.shape[2:])
         if self.is_sorted:
             return flat.split(self.sizes, dim = 0)
-        return flat.index_select(0, self.order).split(self.sizes, dim = 0)
+        return _bijection_index_select(flat, 0, self.order, self.inv_order).split(self.sizes, dim = 0)
 
     def split_cpu(self, t: Tensor | None) -> tuple[Tensor | None, ...]:
         if not exists(t) or (not self.is_sorted and not exists(self.order_cpu)):
@@ -2533,11 +2557,11 @@ class ExpertRoute(NamedTuple):
     def merge(self, outs: list[Tensor]) -> Tensor:
         if self.uniform:
             merged = cat(outs, dim = 1)
-            return merged if self.is_sorted else merged.index_select(1, self.inv_order)
+            return merged if self.is_sorted else _bijection_index_select(merged, 1, self.inv_order, self.order)
         b, n = self.batch_shape
         merged = cat(outs, dim = 0)
         if not self.is_sorted:
-            merged = merged.index_select(0, self.inv_order)
+            merged = _bijection_index_select(merged, 0, self.inv_order, self.order)
         return merged.reshape(b, n, *merged.shape[1:])
 
 def build_expert_route(
@@ -2781,6 +2805,27 @@ class AdaptiveWrapper(Module):
                 outs.append(norm(h, cond_c[i], mod_c[i], mode = 'post', modality_only = modality_only, _slot_cond = slot_c[i]))
             return route.merge(outs)
 
+        # fuse pre-AdaNorm + QKV/gates/val_res and to_out + post-AdaNorm into 2 expert permutes
+
+        if isinstance(self.fn, Attention):
+            x_c = route.split(x)
+            out_c, orig_v, kv_cache = self.fn._forward_expert_chunks(
+                x_c, route,
+                pre_norms = self.ada_norms,
+                post_norms = self.ada_norms,
+                cond_c = cond_c,
+                mod_c = mod_c,
+                slot_c = slot_c,
+                modality_only = modality_only,
+                **kwargs
+            )
+            out: Any = route.merge(out_c)
+            if kwargs.get('return_values', False):
+                out = (out, orig_v)
+            if kwargs.get('return_kv_cache', False):
+                return out, kv_cache
+            return out
+
         def apply_routed_norm(t: Tensor, mode: str) -> Tensor:
             chunks = route.split(t)
             return route.merge([
@@ -2865,17 +2910,73 @@ class GEGLU(Module):
         x, gates = x.chunk(2, dim = -1)
         return F.gelu(gates) * x
 
+def _fused_swiglu(x: Tensor, bias: Tensor | None = None) -> Tensor | None:
+    if can_use_triton_swiglu(x, bias):
+        return triton_swiglu(x, bias)
+    if can_use_mps_swiglu(x, bias):
+        return mps_swiglu(x, bias)
+    return None
+
+class SwiGLU(Module):
+    def forward(self, x: Tensor) -> Tensor:
+        fused = _fused_swiglu(x)
+        if exists(fused):
+            return fused
+        x, gates = x.chunk(2, dim = -1)
+        return F.silu(gates) * x
+
+def _has_module_hooks(mod: Module) -> bool:
+    return bool(mod._forward_hooks or mod._forward_pre_hooks or mod._backward_hooks or mod._backward_pre_hooks)
+
+class _SwiGLUExpert(nn.Sequential):
+    def __init__(self, dim: int, dim_inner: int, dropout: float = 0., bias: bool = True):
+        super().__init__(
+            Linear(dim, dim_inner * 2, bias = bias),
+            SwiGLU(),
+            nn.Dropout(dropout),
+            Linear(dim_inner, dim, bias = bias),
+        )
+
+    def forward(self, x: Tensor) -> Tensor:
+        if (
+            x.device.type in ('cuda', 'mps')
+            and (not self.training or self[2].p == 0.)
+            and not any(_has_module_hooks(m) for m in self)
+        ):
+            w_in, b_in = self[0].weight, self[0].bias
+            w_out, b_out = self[3].weight, self[3].bias
+            up = F.linear(x, w_in)
+            act = _fused_swiglu(up, b_in)
+            if exists(act):
+                return F.linear(act, w_out, b_out)
+            if exists(b_in):
+                up = up + b_in.to(up.dtype)
+            val, gates = up.chunk(2, dim = -1)
+            return F.linear(F.silu(gates) * val, w_out, b_out)
+        return super().forward(x)
+
 class FeedForward(Module):
-    def __init__(self, dim, expansion_factor = 4., dropout = 0., num_experts: int = 1):
+    def __init__(
+        self,
+        dim,
+        expansion_factor = 4.,
+        dropout = 0.,
+        num_experts: int = 1,
+        swiglu: bool = False,
+        bias: bool = True,
+    ):
         super().__init__()
         dim_inner = int(dim * expansion_factor * 2 / 3)
+        self.swiglu = swiglu
 
         def make_ff():
+            if swiglu:
+                return _SwiGLUExpert(dim, dim_inner, dropout = dropout, bias = bias)
             return nn.Sequential(
-                Linear(dim, dim_inner * 2),
+                Linear(dim, dim_inner * 2, bias = bias),
                 GEGLU(),
                 nn.Dropout(dropout),
-                Linear(dim_inner, dim)
+                Linear(dim_inner, dim, bias = bias)
             )
 
         self.experts = ModuleList([make_ff() for _ in range(num_experts)])
@@ -2985,15 +3086,18 @@ class AttnExpert(Module):
         q, k, v = self._project_qkv(x)
         return q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2)
 
-    def qkv_tuple_fused(self, x: Tensor, rot: _RotaryCache | None, qk_rope_fn) -> tuple[Tensor, Tensor, Tensor]:
+    def qkv_tuple_fused_cs(self, x: Tensor, cos_flat: Tensor | None, sin_flat: Tensor | None, qk_rope_fn) -> tuple[Tensor, Tensor, Tensor]:
         b, n, _ = x.shape
         q_g = (self.q_norm.gamma + self.q_norm.init_scale) if self.qk_rmsnorm else None
         k_g = (self.k_norm.gamma + self.k_norm.init_scale) if self.qk_rmsnorm else None
         eps = self.q_norm.eps if self.qk_rmsnorm else 1e-6
-        cos, sin = (rot.cos_flat, rot.sin_flat) if exists(rot) else (None, None)
-        q, k = qk_rope_fn(self.to_qk(x), q_g, k_g, cos, sin, heads = self.heads, dim_head = self.dim_head, eps = eps)
+        q, k = qk_rope_fn(self.to_qk(x), q_g, k_g, cos_flat, sin_flat, heads = self.heads, dim_head = self.dim_head, eps = eps)
         v = self.to_v(x).view(b, n, self.heads, self.dim_head).transpose(1, 2)
         return q, k, v
+
+    def qkv_tuple_fused(self, x: Tensor, rot: _RotaryCache | None, qk_rope_fn) -> tuple[Tensor, Tensor, Tensor]:
+        cos, sin = (rot.cos_flat, rot.sin_flat) if exists(rot) else (None, None)
+        return self.qkv_tuple_fused_cs(x, cos, sin, qk_rope_fn)
 
     def forward(self, x: Tensor, *, mode: Literal['qkv', 'gates', 'val_res', 'out'] = 'qkv') -> Tensor:
         if mode == 'qkv':
@@ -3025,6 +3129,8 @@ class Attention(Module):
         num_experts: int = 1
     ):
         super().__init__()
+        self.heads = heads
+        self.dim_head = dim_head
         self.scale = dim_head ** -0.5
         self.gate_values = gate_values
         self.learned_value_residual_mix = learned_value_residual_mix
@@ -3191,30 +3297,31 @@ class Attention(Module):
             return_lse = return_lse
         )
 
-    def forward(
+    def _attend_from_qkv(
         self,
-        x,
-        attn_mask: Tensor | None = None, # for manual masking
-        rotary_emb: Tensor | _RotaryCache | tuple[Tensor, ...] | None = None,
-        cache: Tensor | None = None,
-        causal = False,
-        block_mask = None, # only passed in for flex attention
-        attn_plan: TransfusionAttnPlan | None = None, # block-sparse plan for triton transfusion attention
-        return_kv_cache = False,
-        return_values = False,
+        q: Tensor,
+        k: Tensor,
+        v: Tensor,
+        *,
+        b: int,
+        n: int,
+        device: torch.device,
+        rot: _RotaryCache | tuple[Tensor, ...] | None,
+        used_fused_rope: bool = False,
+        raw_mix: Tensor | None = None,
         value_residual: Tensor | None = None,
-        expert_ids: ExpertRoute | Int['b n'] | None = None,
+        attn_mask: Tensor | None = None,
+        block_mask = None,
+        attn_plan: TransfusionAttnPlan | None = None,
+        causal: bool = False,
+        cache: Tensor | None = None,
+        return_kv_cache: bool = False,
         _causal_mask_2d: Tensor | None = None,
         _kv_workspace: tuple[Tensor, int] | None = None,
         _no_pos_plan: _NoPosPlan | None = None
-    ):
-        device = x.device
+    ) -> tuple[Tensor, Tensor, Tensor | None]:
         is_decoding_with_cache = exists(cache) or exists(_kv_workspace)
         dropout_p = self.dropout.p if self.dropout.training else 0.
-
-        # handle maybe mask
-        # if receiving kv cache, assume decoding and turn off all masking
-        # (an explicit `attn_mask`, `attn_plan`, or `causal` is still honored)
 
         if is_decoding_with_cache and not exists(attn_mask) and not exists(attn_plan):
             block_mask = attn_mask = attn_plan = None
@@ -3225,46 +3332,16 @@ class Attention(Module):
         assert not (not self.use_flex_attn and exists(block_mask)), 'you cannot pass in the `block_mask` if `use_flex_attn` was not set to be `True`'
         assert not (not (self.use_triton_attn or self.use_mps_attn) and exists(attn_plan)), 'you cannot pass in `attn_plan` unless `use_triton_attn` or `use_mps_attn` is enabled'
 
-        # per-expert QKV projection & QK RMSNorm -> one shared self-attention across all tokens
-
-        b, n, _ = x.shape
-        single_expert = None
-        if len(self.experts) == 1 or not exists(expert_ids):
-            single_expert = self.experts[0]
-        elif isinstance(expert_ids, ExpertRoute) and exists(expert_ids.single):
-            single_expert = self.experts[expert_ids.single]
-
-        rot = None
-        if exists(rotary_emb):
-            rot = rotary_emb if isinstance(rotary_emb, (_RotaryCache, tuple)) else _precompute_rotary(rotary_emb, n)
-
         has_no_pos = exists(_no_pos_plan) and exists(rot)
         has_no_pos_q = has_no_pos and (_no_pos_plan.mode != 'keys')
         has_no_pos_k = has_no_pos and exists(_no_pos_plan.k_gather_idx)
-
-        used_fused_rope = False
-        if exists(single_expert):
-            dh = single_expert.dim_head
-            eff_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else x.dtype
-            fused_rot = None if has_no_pos else rot
-            rot_ok = not exists(fused_rot) or (isinstance(fused_rot, _RotaryCache) and fused_rot.supports_fused(b, n, dh, device))
-            fused_qk_fn = _pick_fused_qk_rope(x, dh, eff_dtype) if rot_ok else None
-            if exists(fused_qk_fn):
-                q, k, v = single_expert.qkv_tuple_fused(x, fused_rot, fused_qk_fn)
-                used_fused_rope = exists(fused_rot)
-            else:
-                q, k, v = single_expert.qkv_tuple(x)
-        else:
-            qkv = route_experts(x, self.experts, expert_ids, mode = 'qkv')
-            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(dim = 0)
 
         # value residual
 
         orig_v = v
 
         if exists(value_residual):
-            if self.learned_value_residual_mix:
-                raw_mix = single_expert(x, mode = 'val_res') if exists(single_expert) else route_experts(x, self.experts, expert_ids, mode = 'val_res')
+            if exists(raw_mix):
                 mix = raw_mix.transpose(1, 2).unsqueeze(-1)
             else:
                 mix = 0.5
@@ -3323,8 +3400,7 @@ class Attention(Module):
 
         # maybe kv cache
 
-        if return_kv_cache:
-            kv_cache = stack((k, v))
+        kv_cache = stack((k, v)) if return_kv_cache else None
 
         # laser attention (float32 to avoid fp16 exp(15) overflow & eps underflow)
 
@@ -3391,16 +3467,203 @@ class Attention(Module):
         if self.laser:
             out = log(out).to(orig_v_dtype)
 
-        # maybe gate values
+        return out, orig_v, kv_cache
+
+    def _forward_expert_chunks(
+        self,
+        x_c: list[Tensor] | tuple[Tensor, ...],
+        route: ExpertRoute,
+        *,
+        pre_norms: ModuleList | None = None,
+        post_norms: ModuleList | None = None,
+        cond_c: tuple[Tensor | None, ...] | None = None,
+        mod_c: tuple[Tensor | None, ...] | None = None,
+        slot_c: tuple[ResolvedSlotCond | None, ...] | None = None,
+        modality_only: bool = False,
+        attn_mask: Tensor | None = None,
+        rotary_emb: Tensor | _RotaryCache | tuple[Tensor, ...] | None = None,
+        cache: Tensor | None = None,
+        causal: bool = False,
+        block_mask = None,
+        attn_plan: TransfusionAttnPlan | None = None,
+        return_kv_cache: bool = False,
+        return_values: bool = False,
+        value_residual: Tensor | None = None,
+        _causal_mask_2d: Tensor | None = None,
+        _kv_workspace: tuple[Tensor, int] | None = None,
+        _no_pos_plan: _NoPosPlan | None = None,
+        _expert_rot_chunks: tuple[tuple[Tensor, Tensor], ...] | None = None
+    ) -> tuple[list[Tensor], Tensor, Tensor | None]:
+        b, n = route.batch_shape
+        device = x_c[0].device
+        rot = None
+        if exists(rotary_emb):
+            rot = rotary_emb if isinstance(rotary_emb, (_RotaryCache, tuple)) else _precompute_rotary(rotary_emb, n)
+
+        has_no_pos = exists(_no_pos_plan) and exists(rot)
+        eff_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else x_c[0].dtype
+        fused_qk_fn = None
+        if route.uniform and not has_no_pos:
+            rot_ok = not exists(rot) or (isinstance(rot, _RotaryCache) and rot.supports_fused(b, n, self.dim_head, device))
+            if rot_ok:
+                fused_qk_fn = _pick_fused_qk_rope(x_c[0], self.dim_head, eff_dtype)
+
+        need_mix = exists(value_residual) and self.learned_value_residual_mix
+        gate_outs: list[Tensor] | None = [] if self.gate_values else None
+        mix_outs: list[Tensor] | None = [] if need_mix else None
+        used_fused_rope = False
+
+        if exists(fused_qk_fn):
+            rot_chunks = _expert_rot_chunks
+            if not exists(rot_chunks) and exists(rot):
+                cos_c, sin_c = route.split(rot.cos_flat), route.split(rot.sin_flat)
+                rot_chunks = tuple((c.contiguous(), s.contiguous()) for c, s in zip(cos_c, sin_c))
+            used_fused_rope = exists(rot)
+            qs, ks, vs = [], [], []
+            for i, (idx, _) in enumerate(route.active):
+                h = (
+                    pre_norms[idx](x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i])
+                    if exists(pre_norms) else x_c[i]
+                )
+                exp = self.experts[idx]
+                cos_i, sin_i = rot_chunks[i] if exists(rot_chunks) else (None, None)
+                qi, ki, vi = exp.qkv_tuple_fused_cs(h, cos_i, sin_i, fused_qk_fn)
+                qs.append(qi)
+                ks.append(ki)
+                vs.append(vi)
+                if self.gate_values:
+                    gate_outs.append(exp.to_gates(h))
+                if need_mix:
+                    mix_outs.append(exp.to_learned_value_residual(h))
+
+            q_cat, k_cat, v_cat = cat(qs, dim = 2), cat(ks, dim = 2), cat(vs, dim = 2)
+            if route.is_sorted:
+                q, k, v = q_cat, k_cat, v_cat
+            else:
+                q = _bijection_index_select(q_cat, 2, route.inv_order, route.order)
+                k = _bijection_index_select(k_cat, 2, route.inv_order, route.order)
+                v = _bijection_index_select(v_cat, 2, route.inv_order, route.order)
+        else:
+            qkv_outs: list[Tensor] = []
+            for i, (idx, _) in enumerate(route.active):
+                h = (
+                    pre_norms[idx](x_c[i], cond_c[i], mod_c[i], mode = 'pre', modality_only = modality_only, _slot_cond = slot_c[i])
+                    if exists(pre_norms) else x_c[i]
+                )
+                exp = self.experts[idx]
+                qkv_outs.append(stack(exp._project_qkv(h), dim = -3))
+                if self.gate_values:
+                    gate_outs.append(exp.to_gates(h))
+                if need_mix:
+                    mix_outs.append(exp.to_learned_value_residual(h))
+
+            qkv = route.merge(qkv_outs)
+            q, k, v = qkv.permute(2, 0, 3, 1, 4).unbind(dim = 0)
+
+        raw_mix = route.merge(mix_outs) if need_mix else None
+
+        out_bhnd, orig_v, kv_cache = self._attend_from_qkv(
+            q, k, v,
+            b = b, n = n, device = device, rot = rot, used_fused_rope = used_fused_rope,
+            raw_mix = raw_mix, value_residual = value_residual,
+            attn_mask = attn_mask, block_mask = block_mask, attn_plan = attn_plan,
+            causal = causal, cache = cache, return_kv_cache = return_kv_cache,
+            _causal_mask_2d = _causal_mask_2d, _kv_workspace = _kv_workspace, _no_pos_plan = _no_pos_plan
+        )
+
+        out_seq = out_bhnd.transpose(1, 2).reshape(b, n, self.heads * self.dim_head)
+        out_chunks = route.split(out_seq)
+        out_c: list[Tensor] = []
+
+        for i, (idx, _) in enumerate(route.active):
+            oc = out_chunks[i]
+            if self.gate_values:
+                oc = (oc.view(*oc.shape[:-1], self.heads, self.dim_head) * gate_outs[i].unsqueeze(-1).sigmoid()).reshape_as(oc)
+            y = self.experts[idx].to_out(oc)
+            if exists(post_norms):
+                y = post_norms[idx](y, cond_c[i], mod_c[i], mode = 'post', modality_only = modality_only, _slot_cond = slot_c[i])
+            out_c.append(y)
+
+        return out_c, orig_v, kv_cache
+
+    def forward(
+        self,
+        x,
+        attn_mask: Tensor | None = None, # for manual masking
+        rotary_emb: Tensor | _RotaryCache | tuple[Tensor, ...] | None = None,
+        cache: Tensor | None = None,
+        causal = False,
+        block_mask = None, # only passed in for flex attention
+        attn_plan: TransfusionAttnPlan | None = None, # block-sparse plan for triton transfusion attention
+        return_kv_cache = False,
+        return_values = False,
+        value_residual: Tensor | None = None,
+        expert_ids: ExpertRoute | Int['b n'] | None = None,
+        _causal_mask_2d: Tensor | None = None,
+        _kv_workspace: tuple[Tensor, int] | None = None,
+        _no_pos_plan: _NoPosPlan | None = None
+    ):
+        device = x.device
+        b, n, _ = x.shape
+
+        route = None
+        single_expert = None
+        if len(self.experts) == 1 or not exists(expert_ids):
+            single_expert = self.experts[0]
+        else:
+            route = expert_ids if isinstance(expert_ids, ExpertRoute) else build_expert_route(expert_ids, len(self.experts))
+            if not exists(route):
+                single_expert = self.experts[0]
+            elif exists(route.single):
+                single_expert = self.experts[route.single]
+
+        if not exists(single_expert):
+            out_c, orig_v, kv_cache = self._forward_expert_chunks(
+                route.split(x), route,
+                attn_mask = attn_mask, rotary_emb = rotary_emb, cache = cache, causal = causal,
+                block_mask = block_mask, attn_plan = attn_plan, return_kv_cache = return_kv_cache,
+                return_values = return_values, value_residual = value_residual,
+                _causal_mask_2d = _causal_mask_2d, _kv_workspace = _kv_workspace, _no_pos_plan = _no_pos_plan
+            )
+            out: Any = route.merge(out_c)
+            if return_values:
+                out = (out, orig_v)
+            return (out, kv_cache) if return_kv_cache else out
+
+        rot = None
+        if exists(rotary_emb):
+            rot = rotary_emb if isinstance(rotary_emb, (_RotaryCache, tuple)) else _precompute_rotary(rotary_emb, n)
+
+        has_no_pos = exists(_no_pos_plan) and exists(rot)
+        used_fused_rope = False
+        dh = single_expert.dim_head
+        eff_dtype = torch.get_autocast_dtype(device.type) if torch.is_autocast_enabled(device.type) else x.dtype
+        fused_rot = None if has_no_pos else rot
+        rot_ok = not exists(fused_rot) or (isinstance(fused_rot, _RotaryCache) and fused_rot.supports_fused(b, n, dh, device))
+        fused_qk_fn = _pick_fused_qk_rope(x, dh, eff_dtype) if rot_ok else None
+        if exists(fused_qk_fn):
+            q, k, v = single_expert.qkv_tuple_fused(x, fused_rot, fused_qk_fn)
+            used_fused_rope = exists(fused_rot)
+        else:
+            q, k, v = single_expert.qkv_tuple(x)
+
+        raw_mix = single_expert(x, mode = 'val_res') if (exists(value_residual) and self.learned_value_residual_mix) else None
+
+        out, orig_v, kv_cache = self._attend_from_qkv(
+            q, k, v,
+            b = b, n = n, device = device, rot = rot, used_fused_rope = used_fused_rope,
+            raw_mix = raw_mix, value_residual = value_residual,
+            attn_mask = attn_mask, block_mask = block_mask, attn_plan = attn_plan,
+            causal = causal, cache = cache, return_kv_cache = return_kv_cache,
+            _causal_mask_2d = _causal_mask_2d, _kv_workspace = _kv_workspace, _no_pos_plan = _no_pos_plan
+        )
 
         if self.gate_values:
-            raw_gates = single_expert(x, mode = 'gates') if exists(single_expert) else route_experts(x, self.experts, expert_ids, mode = 'gates')
+            raw_gates = single_expert(x, mode = 'gates')
             out = out * raw_gates.transpose(1, 2).unsqueeze(-1).sigmoid()
 
-        # combine heads and out per-expert
-
         out = out.transpose(1, 2).reshape(b, n, out.shape[1] * out.shape[-1])
-        out = single_expert(out, mode = 'out') if exists(single_expert) else route_experts(out, self.experts, expert_ids, mode = 'out')
+        out = single_expert(out, mode = 'out')
 
         if return_values:
             out = (out, orig_v)
@@ -3421,6 +3684,7 @@ class Transformer(Module):
         heads = 8,
         dropout = 0.,
         ff_expansion_factor = 4,
+        ff_swiglu: bool = False,
         attn_kwargs: dict = dict(),
         ff_kwargs: dict = dict(),
         attn_laser = False,
@@ -3471,7 +3735,7 @@ class Transformer(Module):
 
             attn = Attention(dim = dim, dim_head = dim_head, heads = heads, dropout = dropout, use_flex_attn = use_flex_attn, use_triton_attn = use_triton_attn, use_mps_attn = use_mps_attn, learned_value_residual_mix = not is_first and use_value_residual, laser = attn_laser, qk_rmsnorm = qk_rmsnorm, num_experts = num_experts, **attn_kwargs)
 
-            ff = FeedForward(dim = dim, expansion_factor = ff_expansion_factor, num_experts = num_experts, **{'dropout': dropout, **ff_kwargs})
+            ff = FeedForward(dim = dim, expansion_factor = ff_expansion_factor, num_experts = num_experts, **{'dropout': dropout, 'swiglu': ff_swiglu, **ff_kwargs})
 
             attn = AdaptiveWrapper(attn, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
             ff = AdaptiveWrapper(ff, dim = dim, dim_cond = dim * 4, num_experts = num_experts)
@@ -3623,7 +3887,11 @@ class Transformer(Module):
 
         cond = None
         resolved_slot_cond = None
-        use_slot_cond = exists(slot_time_cond) and not is_decoding_with_cache and not modality_only
+        use_slot_cond = (
+            exists(slot_time_cond)
+            and not modality_only
+            and (not is_decoding_with_cache or slot_time_cond.layout.total_len == x.shape[1])
+        )
 
         if use_slot_cond:
             resolved_slot_cond = resolve_slot_time_cond(slot_time_cond, self.to_time_cond)
@@ -3729,10 +3997,14 @@ class Transformer(Module):
 
         multi_expert = exists(expert_route) and not exists(expert_route.single)
         adaptive_kwargs = dict(expert_ids = expert_route)
+        eff_mod_only = modality_only
+        empty_chunks = (None,) * len(expert_route.active) if multi_expert else ()
+        cond_c = mod_c = slot_c = empty_chunks
 
         if exists(resolved_slot_cond):
             if multi_expert:
-                adaptive_kwargs['_slot_cond_chunks'] = split_slot_cond_for_experts(resolved_slot_cond, expert_route)
+                slot_c = split_slot_cond_for_experts(resolved_slot_cond, expert_route)
+                adaptive_kwargs['_slot_cond_chunks'] = slot_c
             else:
                 adaptive_kwargs['_slot_cond'] = resolved_slot_cond
         else:
@@ -3743,7 +4015,8 @@ class Transformer(Module):
                 split_cond = eff_cond
                 if exists(split_cond) and split_cond.shape[:-1] != x.shape[:-1] and not expert_route.uniform:
                     split_cond = split_cond.expand(*x.shape[:-1], -1)
-                adaptive_kwargs.update(_cond_chunks = expert_route.split(split_cond), _mod_chunks = expert_route.split(eff_is_mod))
+                cond_c, mod_c = expert_route.split(split_cond), expert_route.split(eff_is_mod)
+                adaptive_kwargs.update(_cond_chunks = cond_c, _mod_chunks = mod_c)
 
         # handle cache / preallocated workspace
 
@@ -3752,100 +4025,179 @@ class Transformer(Module):
 
         # transformer layers as usual, using mask from above
 
-        skips = []
         value_residual = None
-
         new_cache = [] if return_kv_cache else None
         initial_embeds = x if return_intermediates else None
         layer_hiddens = [] if return_intermediates else None
         hiddens = [x]
-        inv_rms_list = [_rms_inv(x)]
+
         if multi_expert:
-            x_splits, rms_splits = expert_route.split(x), expert_route.split(inv_rms_list[0])
-            expert_hiddens = [[chunk] for chunk in x_splits]
-            expert_inv_rms = [[chunk] for chunk in rms_splits]
+            # keep residual stream in expert-bucketed order across the entire transformer depth:
+            # only 1 merge (QKV into shared self-attention) + 1 split (attention output back to experts) per layer
+            active = expert_route.active
+            x_c = list(expert_route.split(x))
+            skips_c: list[list[Tensor]] = []
+            expert_hiddens = [[xc] for xc in x_c]
+            expert_inv_rms = [[_rms_inv(xc)] for xc in x_c]
 
-        single_expert_idx = expert_route.single if (exists(expert_route) and exists(expert_route.single)) else 0
+            expert_rot_chunks = None
+            if (
+                expert_route.uniform
+                and not exists(no_pos_plan)
+                and isinstance(rotary_cos_sin, _RotaryCache)
+                and rotary_cos_sin.supports_fused(batch, x.shape[1], self.dim_head, device)
+                and exists(_pick_fused_qk_rope(x, self.dim_head, self._effective_dtype(x)))
+            ):
+                cos_c, sin_c = expert_route.split(rotary_cos_sin.cos_flat), expert_route.split(rotary_cos_sin.sin_flat)
+                expert_rot_chunks = tuple((c.contiguous(), s.contiguous()) for c, s in zip(cos_c, sin_c))
 
-        for ind, (skip_proj, attn, ff, attn_res) in enumerate(self.layers):
-            layer = ind + 1
+            for ind, (skip_proj, attn, ff, attn_res) in enumerate(self.layers):
+                layer = ind + 1
+                is_first_half = layer <= (depth // 2)
+                is_later_half = not is_first_half
 
-            # skip connection
+                if self.unet_skips and is_first_half:
+                    skips_c.append(list(x_c))
 
-            is_first_half = layer <= (depth // 2)
-            is_later_half = not is_first_half
+                if is_later_half and exists(skip_proj):
+                    skip_list = skips_c.pop()
+                    x_c = [
+                        skip_proj[idx](cat((xc, sc), dim = -1)) + xc
+                        for (idx, _), xc, sc in zip(active, x_c, skip_list)
+                    ]
 
-            if self.unet_skips and is_first_half:
-                skips.append(x)
+                need_values = self.use_value_residual and ind == 0
+                layer_ws = (ws_tensor[ind], ws_prefix) if exists(ws_tensor) else None
 
-            if is_later_half and exists(skip_proj):
-                skip = skips.pop()
+                attn_out_c, orig_v, kv_cache = attn.fn._forward_expert_chunks(
+                    x_c, expert_route,
+                    pre_norms = attn.ada_norms,
+                    post_norms = attn.ada_norms,
+                    cond_c = cond_c,
+                    mod_c = mod_c,
+                    slot_c = slot_c,
+                    modality_only = eff_mod_only,
+                    rotary_emb = rotary_cos_sin,
+                    cache = next(iter_cache, None) if exists(iter_cache) else None,
+                    return_kv_cache = return_kv_cache,
+                    return_values = need_values,
+                    value_residual = value_residual,
+                    _kv_workspace = layer_ws,
+                    _no_pos_plan = no_pos_plan,
+                    _expert_rot_chunks = expert_rot_chunks,
+                    **attn_mask_kwargs
+                )
 
-                residual = x
-                x = cat((x, skip), dim = -1)
-                x = (skip_proj[single_expert_idx](x) if not multi_expert else route_experts(x, skip_proj, expert_route)) + residual
+                if return_kv_cache:
+                    new_cache.append(kv_cache)
 
-            # attention and feedforward
+                if need_values:
+                    value_residual = orig_v
 
-            need_values = self.use_value_residual and ind == 0
-            layer_ws = (ws_tensor[ind], ws_prefix) if exists(ws_tensor) else None
+                for i, (idx, _) in enumerate(active):
+                    xc = x_c[i] + attn_out_c[i]
+                    ff_norm = ff.ada_norms[idx]
+                    h_ff = ff_norm(xc, cond_c[i], mod_c[i], mode = 'pre', modality_only = eff_mod_only, _slot_cond = slot_c[i])
+                    h_ff = ff.fn.experts[idx](h_ff)
+                    x_c[i] = xc + ff_norm(h_ff, cond_c[i], mod_c[i], mode = 'post', modality_only = eff_mod_only, _slot_cond = slot_c[i])
 
-            attn_out = attn(
-                x,
-                rotary_emb = rotary_cos_sin,
-                cache = next(iter_cache, None) if exists(iter_cache) else None,
-                return_kv_cache = return_kv_cache,
-                return_values = need_values,
-                value_residual = value_residual,
-                _kv_workspace = layer_ws,
-                _no_pos_plan = no_pos_plan,
-                **attn_mask_kwargs,
-                **adaptive_kwargs
-            )
+                if return_hiddens and (early_stop or ind < active_layers - 1):
+                    hiddens.append(expert_route.merge(x_c))
 
-            if return_kv_cache:
-                attn_out, kv_cache = attn_out
-                new_cache.append(kv_cache)
+                if early_stop and ind == stop_at_layer:
+                    if return_intermediates:
+                        layer_hiddens.append(expert_route.merge(x_c))
+                    break
 
-            if need_values:
-                attn_out, value_residual = attn_out
+                for i, (idx, _) in enumerate(active):
+                    expert_hiddens[i].append(x_c[i])
+                    expert_inv_rms[i].append(_rms_inv(x_c[i]))
+                    x_c[i] = attn_res[idx].forward_fast(expert_hiddens[i], expert_inv_rms[i])
 
-            x = attn_out + x
+                if return_intermediates:
+                    layer_hiddens.append(expert_route.merge(x_c))
 
-            ff_out = ff(x, **adaptive_kwargs)
+            if not early_stop:
+                assert len(skips_c) == 0
+                x_c = [self.norm[idx](xc) for (idx, _), xc in zip(active, x_c)]
 
-            x = ff_out + x
+            out = expert_route.merge(x_c)
+            if return_hiddens and not early_stop:
+                hiddens.append(out)
+        else:
+            skips = []
+            inv_rms_list = [_rms_inv(x)]
+            single_expert_idx = expert_route.single if (exists(expert_route) and exists(expert_route.single)) else 0
 
-            hiddens.append(x)
+            for ind, (skip_proj, attn, ff, attn_res) in enumerate(self.layers):
+                layer = ind + 1
 
-            if early_stop and ind == stop_at_layer:
+                # skip connection
+
+                is_first_half = layer <= (depth // 2)
+                is_later_half = not is_first_half
+
+                if self.unet_skips and is_first_half:
+                    skips.append(x)
+
+                if is_later_half and exists(skip_proj):
+                    skip = skips.pop()
+
+                    residual = x
+                    x = cat((x, skip), dim = -1)
+                    x = skip_proj[single_expert_idx](x) + residual
+
+                # attention and feedforward
+
+                need_values = self.use_value_residual and ind == 0
+                layer_ws = (ws_tensor[ind], ws_prefix) if exists(ws_tensor) else None
+
+                attn_out = attn(
+                    x,
+                    rotary_emb = rotary_cos_sin,
+                    cache = next(iter_cache, None) if exists(iter_cache) else None,
+                    return_kv_cache = return_kv_cache,
+                    return_values = need_values,
+                    value_residual = value_residual,
+                    _kv_workspace = layer_ws,
+                    _no_pos_plan = no_pos_plan,
+                    **attn_mask_kwargs,
+                    **adaptive_kwargs
+                )
+
+                if return_kv_cache:
+                    attn_out, kv_cache = attn_out
+                    new_cache.append(kv_cache)
+
+                if need_values:
+                    attn_out, value_residual = attn_out
+
+                x = attn_out + x
+
+                ff_out = ff(x, **adaptive_kwargs)
+
+                x = ff_out + x
+
+                hiddens.append(x)
+
+                if early_stop and ind == stop_at_layer:
+                    if return_intermediates:
+                        layer_hiddens.append(x)
+                    break
+
+                inv_rms = _rms_inv(x)
+                inv_rms_list.append(inv_rms)
+                x = attn_res[single_expert_idx].forward_fast(hiddens, inv_rms_list)
+
                 if return_intermediates:
                     layer_hiddens.append(x)
-                break
 
-            inv_rms = _rms_inv(x)
-            inv_rms_list.append(inv_rms)
+            if not early_stop:
+                assert len(skips) == 0
+                x = self.norm[single_expert_idx](x)
+                hiddens[-1] = x
 
-            if not multi_expert:
-                x = attn_res[single_expert_idx].forward_fast(hiddens, inv_rms_list)
-            else:
-                x_splits, rms_splits = expert_route.split(x), expert_route.split(inv_rms)
-                outs = []
-                for i, (idx, _) in enumerate(expert_route.active):
-                    expert_hiddens[i].append(x_splits[i])
-                    expert_inv_rms[i].append(rms_splits[i])
-                    outs.append(attn_res[idx].forward_fast(expert_hiddens[i], expert_inv_rms[i]))
-                x = expert_route.merge(outs)
-
-            if return_intermediates:
-                layer_hiddens.append(x)
-
-        if not early_stop:
-            assert len(skips) == 0
-            x = self.norm[single_expert_idx](x) if not multi_expert else route_experts(x, self.norm, expert_route)
-            hiddens[-1] = x
-
-        out = x
+            out = x
 
         if return_hiddens:
             hiddens = hiddens[1:]
@@ -3884,6 +4236,15 @@ class EmbeddedChunks(NamedTuple):
     next_rot: int
     open_discrete: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None
     p_fixed_starts: dict[int, int] | None = None
+    expert_ids_cpu: Tensor | None = None
+    slot_spans: tuple[tuple[int, int, float | Tensor], ...] | None = None
+    has_no_pos_q: bool = False
+    has_no_pos_k: bool = False
+    has_pad_roles: bool = False
+    forced_tail_len: int = 0
+    pre_forced_rot: int | None = None
+    last_chunk_id: int | None = None
+    last_token_id: int | None = None
 
 class _ChunkedRow(NamedTuple):
     tokens: Tensor
@@ -3897,6 +4258,10 @@ class _ChunkedRow(NamedTuple):
     no_pos_k: Tensor
     chunk_attn: Tensor
     prefix: PrefilledContext | None = None
+    expert_ids_cpu: Tensor | None = None
+    slot_spans: tuple[tuple[int, int, float | Tensor], ...] | None = None
+    has_no_pos_q: bool = False
+    has_no_pos_k: bool = False
 
 class _PrefillStream(NamedTuple):
     chunks: EmbeddedChunks
@@ -3938,8 +4303,16 @@ def _pad_bool_prefix_mask(
         return None, None
     return out_cpu.to(device), out_cpu
 
+def _stack_or_pad(tensors: list[Tensor], value = 0) -> Tensor:
+    n0 = tensors[0].shape[0]
+    if all(t.shape[0] == n0 for t in tensors):
+        return stack(tensors, dim = 0)
+    return pad_sequence(tensors, dim = 0, value = value)
+
 def pad_kv_caches(caches: list[Tensor], max_seq_len: int) -> Tensor:
     # right-pad each sample's kv cache (layers, k/v, batch, heads, seq, dim_head) and concat along batch
+    if all(c.shape[-2] == max_seq_len for c in caches):
+        return cat(caches, dim = 2)
     return cat([pad_right_at_dim_to(cache, max_seq_len, dim = -2) for cache in caches], dim = 2)
 
 def slice_kv_cache(new_cache: Tensor, ind: int, seq_len: int, max_seq_len: int, block_len: int = 1) -> Tensor:
@@ -3995,6 +4368,11 @@ class PrefilledContext:
     pre_forced_logits: Tensor | None = None
     is_done: bool = False                  # whether generation terminated (e.g. sampled [eos])
     open_discrete: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None # (key, target_shape, prefix_len) when trailing discrete prompt is unclosed (no [eod])
+    forced_tail_len: int | None = None      # CPU token count of trailing `'forced'` chunk (avoids GPU->CPU sync)
+    pre_forced_tokens_seen: int | None = None
+    last_chunk_id: int | None = None        # CPU chunk id of final cached KV token
+    last_token_id: int | None = None        # CPU token id of final text/framing token in `sample[-1]`
+    own_has_pad_roles: bool | None = None   # CPU flag: whether any cached KV token has ROLE_PAD
 
     @property
     def uncond_cache(self) -> Tensor | None:
@@ -4018,13 +4396,13 @@ class PrefilledContext:
 
     @property
     def has_pad_roles(self) -> bool:
-        own = exists(self.cache_roles) and bool((self.cache_roles == ROLE_PAD).any())
+        own = self.own_has_pad_roles if exists(self.own_has_pad_roles) else (exists(self.cache_roles) and bool((self.cache_roles == ROLE_PAD).any()))
         return own or (exists(self.uncond) and self.uncond.has_pad_roles)
 
     def forced_tail_tokens(self) -> Tensor | None:
         if not (self.has_forced_tail and exists(self.cache_chunk_ids) and self.sample and is_int_tensor(self.sample[-1])):
             return None
-        n_forced = int((self.cache_chunk_ids == len(self.chunk_metas) - 1).sum().item())
+        n_forced = self.forced_tail_len if exists(self.forced_tail_len) else int((self.cache_chunk_ids == len(self.chunk_metas) - 1).sum().item())
         return self.sample[-1][-n_forced:] if n_forced > 0 else None
 
     def can_commit_modality(self, mod_id: int, context_time: float) -> bool:
@@ -4055,13 +4433,22 @@ class PrefilledContext:
         if not self.has_forced_tail:
             return self
 
-        keep = int((self.cache_chunk_ids != len(self.chunk_metas) - 1).sum().item())
-        next_rot = (
-            int(self.cache_rot_pos[keep].item())
-            if (exists(self.cache_rot_pos) and keep < self.cache_rot_pos.numel())
-            else max((r for r in self.chunk_rot_ends[:-1] if r >= 0), default = 0)
-        )
-        n_forced = self.seq_len - keep
+        if exists(self.forced_tail_len):
+            n_forced = self.forced_tail_len
+            keep = self.seq_len - n_forced
+            next_rot = (
+                self.pre_forced_tokens_seen
+                if exists(self.pre_forced_tokens_seen) else
+                max((r for r in self.chunk_rot_ends[:-1] if r >= 0), default = 0)
+            )
+        else:
+            keep = int((self.cache_chunk_ids != len(self.chunk_metas) - 1).sum().item())
+            next_rot = (
+                int(self.cache_rot_pos[keep].item())
+                if (exists(self.cache_rot_pos) and keep < self.cache_rot_pos.numel())
+                else max((r for r in self.chunk_rot_ends[:-1] if r >= 0), default = 0)
+            )
+            n_forced = self.seq_len - keep
 
         uncond = self.uncond.strip_forced_prefix() if exists(self.uncond) else None
         u_drop = (self.uncond.seq_len - uncond.seq_len) if exists(uncond) else n_forced
@@ -4083,7 +4470,11 @@ class PrefilledContext:
             chunk_metas = self.chunk_metas[:-1],
             chunk_rot_ends = self.chunk_rot_ends[:-1],
             uncond = uncond,
-            uncond_sample = u_sample
+            uncond_sample = u_sample,
+            forced_tail_len = 0,
+            pre_forced_tokens_seen = None,
+            last_chunk_id = None,
+            last_token_id = None,
         )
 
     def with_uncond(self, u_ctx: PrefilledContext, uncond_sample: ModalitySample | None = None) -> PrefilledContext:
@@ -4091,6 +4482,42 @@ class PrefilledContext:
 
     def as_uncond_prefix(self) -> PrefilledContext:
         return default(self.uncond, self)
+
+class _RolloutPlan(NamedTuple):
+    pref_c_ids: Tensor
+    mid_cg_ids: Tensor
+    eomg: Tensor
+    step0_len: int
+    stepk_len: int
+    route0: ExpertRoute | None
+    routek: ExpertRoute | None
+    route_g: ExpertRoute | None
+    stc0: SlotTimeCond | None
+    stck: SlotTimeCond | None
+    masks: tuple[Tensor, ...]
+    rot0_rel: Tensor
+    rot0_adv: int
+    rotk_rel: Tensor
+    rotk_adv: int
+    ts: Tensor
+
+def _ensure_device(t: Tensor, device: torch.device) -> Tensor:
+    return t if t.device == device else t.to(device)
+
+def _stack_prefilled_caches(ctxs: list[PrefilledContext], device: torch.device) -> Tensor:
+    # deduplicate repeated contexts (e.g. E envs broadcast across K candidates)
+    uniq, counts = [], []
+    for c in ctxs:
+        if uniq and c.cache is uniq[-1]:
+            counts[-1] += 1
+        else:
+            uniq.append(c.cache)
+            counts.append(1)
+
+    if len(uniq) < len(ctxs) and len(set(counts)) == 1:
+        base = cat([_ensure_device(u, device) for u in uniq], dim = 2)
+        return base.repeat_interleave(counts[0], dim = 2)
+    return cat([_ensure_device(c.cache, device) for c in ctxs], dim = 2)
 
 @dataclass
 class _SamplingState:
@@ -4145,6 +4572,9 @@ class _SamplingState:
     pending_token_meta: tuple[int, int, int] | None = None # explicit (mod_id, chunk_id, role) for pending commit
     pending_chunk_kind: str | None = None # explicit ChunkMeta kind for pending commit (e.g. 'forced' for trailing [som]/[sod])
     prompt_context_time: float = 1. # context_time used when prefilling the prompt (preserved for lazy CFG recompute)
+    last_token_id: int | None = None
+    last_chunk_id: int | None = None
+    own_has_pad_roles: bool | None = None
 
     def record_chunk_rot(self, cid: int, mod_id: int, kind: str, rot_end: int):
         while len(self.chunk_metas) <= cid:
@@ -4167,6 +4597,9 @@ class _SamplingState:
         self.cache_roles = append_full(self.cache_roles, role, length)
         self.cache_rot_pos = append_full(self.cache_rot_pos, max(0, self.tokens_seen - 1), length)
         self.cache_no_pos_keys = append_full(self.cache_no_pos_keys, False, length)
+        self.last_chunk_id = cid
+        if role == ROLE_PAD:
+            self.own_has_pad_roles = True
         self.record_chunk_rot(cid, mod_id, kind, self.tokens_seen)
 
     def clear_discrete(self):
@@ -4199,7 +4632,10 @@ class _SamplingState:
 
         n_chunks = len(ctx.chunk_metas)
         has_cids = exists(ctx.cache_chunk_ids) and ctx.cache_chunk_ids.numel() > 0
-        last_cid = int(ctx.cache_chunk_ids[-1].item()) if has_cids else max(0, n_chunks - 1)
+        last_cid = (
+            ctx.last_chunk_id if exists(ctx.last_chunk_id) else
+            (int(ctx.cache_chunk_ids[-1].item()) if has_cids else max(0, n_chunks - 1))
+        )
         next_cid = max(n_chunks, last_cid + 1)
 
         open_disc = ctx.open_discrete
@@ -4246,7 +4682,10 @@ class _SamplingState:
             discrete_prefix_len = d_pref,
             is_done = ctx.is_done,
             last_logits = ctx.last_logits[0].to(device),
-            prompt_context_time = ctx.context_time
+            prompt_context_time = ctx.context_time,
+            last_token_id = ctx.last_token_id,
+            last_chunk_id = last_cid if has_cids else None,
+            own_has_pad_roles = ctx.own_has_pad_roles if exists(ctx.own_has_pad_roles) else (False if not keep_meta else None)
         )
 
     @classmethod
@@ -4293,6 +4732,7 @@ class _SamplingState:
         uncond_sample: ModalitySample | None = None,
         pre_forced_logits: Tensor | None = None
     ) -> PrefilledContext:
+        is_forced_tail = bool(self.chunk_metas) and self.chunk_metas[-1].kind == 'forced'
         return PrefilledContext(
             sample = list(self.sample),
             cache = self.cache,
@@ -4311,7 +4751,11 @@ class _SamplingState:
             uncond = uncond,
             uncond_sample = uncond_sample,
             pre_forced_logits = pre_forced_logits,
-            is_done = self.is_done
+            is_done = self.is_done,
+            forced_tail_len = None if is_forced_tail else 0,
+            last_chunk_id = self.last_chunk_id,
+            last_token_id = self.last_token_id,
+            own_has_pad_roles = self.own_has_pad_roles
         )
 
 def eval_prefix_attn_rule(
@@ -4419,10 +4863,14 @@ class ArBatchSession:
             device = self.device, dtype = first_cache.dtype
         )
 
-        for batch_idx, (init_len, state) in enumerate(zip(self.init_lens, group)):
-            self.workspace[:, :, batch_idx : batch_idx + 1, :, :init_len, :].copy_(state.cache)
-            if init_len < self.max_init:
-                self.workspace[:, :, batch_idx, :, init_len : self.max_init, :].zero_()
+        if self.uniform_init:
+            if self.max_init > 0:
+                self.workspace[..., :self.max_init, :].copy_(cat([state.cache for state in group], dim = 2))
+        else:
+            for batch_idx, (init_len, state) in enumerate(zip(self.init_lens, group)):
+                self.workspace[:, :, batch_idx : batch_idx + 1, :, :init_len, :].copy_(state.cache)
+                if init_len < self.max_init:
+                    self.workspace[:, :, batch_idx, :, init_len : self.max_init, :].zero_()
 
         self.steps = 0
         self.flushed = False
@@ -4503,7 +4951,11 @@ class ArBatchSession:
         pending_kinds = [state.pending_chunk_kind for state in self.group] if self.track_meta else None
 
         mask = self._build_step_mask(cur_pos, query_meta)
-        ar_expert_ids = model._token_expert_ids(last_tokens)
+        ar_expert_ids = (
+            None if model.num_experts <= 1 else
+            ExpertRoute.for_single(0, self.batch, 1) if not model._has_discrete_experts else
+            model._token_expert_ids(last_tokens)
+        )
         step_npk = pad_right_at_dim_to(self.init_no_pos_keys, cur_pos + 1, dim = -1, value = False) if exists(self.init_no_pos_keys) else None
         step_npk_cpu = pad_right_at_dim_to(self.init_no_pos_keys_cpu, cur_pos + 1, dim = -1, value = False) if exists(self.init_no_pos_keys_cpu) else None
 
@@ -4546,9 +4998,14 @@ class ArBatchSession:
         self.flushed = True
         end_pos = self.max_init + self.steps
 
-        for batch_idx, (init_len, state) in enumerate(zip(self.init_lens, self.group)):
-            kv = self.workspace[:, :, batch_idx : batch_idx + 1]
-            state.cache = kv[..., :end_pos, :].clone() if init_len == self.max_init else cat((kv[..., :init_len, :], kv[..., self.max_init : end_pos, :]), dim = -2)
+        if self.uniform_init:
+            full_kv = self.workspace[..., :end_pos, :].clone()
+            for batch_idx, state in enumerate(self.group):
+                state.cache = full_kv[:, :, batch_idx : batch_idx + 1]
+        else:
+            for batch_idx, (init_len, state) in enumerate(zip(self.init_lens, self.group)):
+                kv = self.workspace[:, :, batch_idx : batch_idx + 1]
+                state.cache = kv[..., :end_pos, :].clone() if init_len == self.max_init else cat((kv[..., :init_len, :], kv[..., self.max_init : end_pos, :]), dim = -2)
 
 
 class Transfusion(Module):
@@ -4923,9 +5380,12 @@ class Transfusion(Module):
         self.to_text_logits = Linear(dim, effective_num_text_tokens, bias = False)
 
         token_id_to_expert = torch.zeros(effective_num_text_tokens, dtype = torch.long)
+        has_discrete_experts = False
         for dmod in self._discrete_modality_info.values():
             exp_id = self.attn_mod_to_expert[self.attn_mod_key_to_id[dmod.key]]
             token_id_to_expert[dmod.token_offset : dmod.token_offset + dmod.num_tokens] = exp_id
+            has_discrete_experts |= (exp_id != 0)
+        self._has_discrete_experts = has_discrete_experts
         self.register_buffer('_token_id_to_expert', token_id_to_expert, persistent = False)
 
         non_discrete_mask = torch.ones(effective_num_text_tokens, dtype = torch.bool)
@@ -5275,17 +5735,17 @@ class Transfusion(Module):
 
         modality_shape = default(forced_modality_shape, fixed_modality_shape)
 
-        maybe_meta_tensor = get_tokens_since_rightmost_id(seq, self.meta_id)
-
         mod = self.get_modality_info_by_slot(modality_id)
 
         default_shape = mod.default_shape
         maybe_modality_num_dim = mod.num_dim
         meta_str_to_modality_shape = mod.to_shape_fn
 
-        if not exists(modality_shape) and maybe_meta_tensor.numel() > 0:
-            meta_str = self.decode_chars(maybe_meta_tensor[:-1])
-            modality_shape = parse_modality_shape(meta_str, meta_str_to_modality_shape)
+        if not exists(modality_shape):
+            maybe_meta_tensor = get_tokens_since_rightmost_id(seq, self.meta_id)
+            if maybe_meta_tensor.numel() > 0:
+                meta_str = self.decode_chars(maybe_meta_tensor[:-1])
+                modality_shape = parse_modality_shape(meta_str, meta_str_to_modality_shape)
 
             if not exists(modality_shape):
                 assert exists(default_shape), 'invalid modality meta information detected, please set `modality_default_shape` in order to properly fallback'
@@ -5437,14 +5897,14 @@ class Transfusion(Module):
 
         return ema
 
-    def build_forced_tokens(self, kind: str, target: ModalityKey, shape: tuple[int, ...] | None) -> Tensor:
+    def build_forced_tokens(self, kind: str, target: ModalityKey, shape: tuple[int, ...] | None, *, device: torch.device | None = None) -> Tensor:
         assert kind != 'learned', f'cannot force a learned token block ({target!r}) for generation'
-        device = self.device
+        device = default(device, self.device)
         shape_str = join([*map(str, shape)], ',') if exists(shape) else None
 
         if kind == 'discrete':
             prefix, _ = get_cached_discrete_frame(self, self.get_discrete_modality_info(target), shape_str)
-            return prefix.to(device)
+            return prefix if prefix.device == device else prefix.to(device)
 
         if exists(shape_str):
             meta_tensor, shape_tokens, som_tensor, _ = get_cached_meta_tokens(self, device, shape_str, target)
@@ -5454,13 +5914,15 @@ class Transfusion(Module):
 
     def _resolve_forced_tokens(
         self,
-        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None
+        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None,
+        *,
+        device: torch.device | None = None
     ) -> tuple[ModalityKey | None, tuple[int, ...] | None, Tensor | None, int | None]:
         forced_id, forced_shape = parse_forced_modality_at_start(force_modality_at_start)
         if not exists(forced_id):
             return None, None, None, None
         kind, target = self.resolve_modality_key(forced_id)
-        return forced_id, forced_shape, self.build_forced_tokens(kind, target, forced_shape), self.attn_mod_key_to_id[forced_id]
+        return forced_id, forced_shape, self.build_forced_tokens(kind, target, forced_shape, device = device), self.attn_mod_key_to_id[forced_id]
 
     def maybe_force_modality_at_start(
         self,
@@ -5480,6 +5942,67 @@ class Transfusion(Module):
 
         return sample, forced_modality_id, forced_modality_shape
 
+    def _batch_encode_prompt_items(
+        self,
+        items: list[tuple[str, Tensor, Any]],
+        *,
+        run_encoders: bool = True
+    ) -> list[Tensor]:
+        device = self.device
+        if not items:
+            return []
+        if not run_encoders:
+            return [t.to(device) for _, t, _ in items]
+
+        out: list[Tensor | None] = [None] * len(items)
+        groups: dict[tuple[str, Any, tuple[int, ...]], list[tuple[int, Tensor]]] = defaultdict(list)
+        for i, (kind, raw_t, target) in enumerate(items):
+            groups[(kind, target, tuple(raw_t.shape))].append((i, raw_t))
+
+        for (kind, target, _), entries in groups.items():
+            idxs = [i for i, _ in entries]
+            raws = [t for _, t in entries]
+            mod = self.get_discrete_modality_info(target) if kind == 'discrete' else self.get_modality_info_by_slot(target)
+
+            if exists(mod.encoder):
+                with torch.no_grad(), temp_eval(mod.encoder):
+                    if self.modality_encoder_decoder_requires_batch_dim:
+                        enc = mod.encoder(stack([t.to(device) for t in raws], dim = 0)).detach()
+                    else:
+                        enc = stack([mod.encoder(t.to(device)).detach() for t in raws], dim = 0)
+            else:
+                enc = stack([t.to(device) for t in raws], dim = 0)
+
+            if kind == 'continuous' and exists(mod.normalizer):
+                enc = apply_latent_normalizer(mod.normalizer, enc, mod.channel_first_latent, batched = True)
+
+            for i, res in zip(idxs, enc.unbind(0)):
+                out[i] = res
+
+        return out
+
+    def _move_text_items_to_device(self, items: list[Any], device: torch.device) -> list[Any]:
+        return self._move_text_items_batch([items], device)[0]
+
+    def _move_text_items_batch(self, lists: list[list[Any]], device: torch.device) -> list[list[Any]]:
+        if device.type == 'cpu' or not lists:
+            return lists
+        slots: list[tuple[int, int, Tensor]] = []
+        for li, items in enumerate(lists):
+            for i, it in enumerate(items):
+                if is_int_tensor(it) and it.device != device:
+                    slots.append((li, i, it))
+        if not slots:
+            return lists
+        outs = [list(items) for items in lists]
+        lens = [t.numel() for _, _, t in slots]
+        shapes = [tuple(t.shape) for _, _, t in slots]
+        packed = (slots[0][2].reshape(-1) if len(slots) == 1 else cat([t.reshape(-1) for _, _, t in slots], dim = 0)).to(device)
+        moved = packed.split(lens, dim = 0) if len(slots) > 1 else (packed,)
+        for (li, i, _), m, sh in zip(slots, moved, shapes):
+            outs[li][i] = m.view(sh)
+        return outs
+
     def prepare_prompt_parts(
         self,
         prompt: SamplePrompt,
@@ -5487,19 +6010,14 @@ class Transfusion(Module):
         open_last_discrete: bool = False,
         open_discrete_shape: tuple[int, ...] | None = None,
         attn_rules = None,
-        schema: SampleSchema | None = None
+        schema: SampleSchema | None = None,
+        _frame_on_cpu: bool = False
     ) -> ModalitySample:
         """ normalize, encode, and frame prompt items without prepending [sos] """
 
         device = self.device
+        frame_dev = torch.device('cpu') if _frame_on_cpu else device
         raw_parts = self._normalize_raw_prompt_parts(prompt, schema = schema)
-
-        def is_text_with_edge_token(item, token_id, edge):
-            inner = item.item if isinstance(item, Chunk) else item
-            if parse_learned_item(self, inner)[0]:
-                return False
-            parsed = parse_modality_item(inner)
-            return parsed.kind == 'text' and parsed.tensor.numel() > 0 and parsed.tensor.reshape(-1)[edge].item() == token_id
 
         parsed_parts = [unwrap_chunk_item(self, part) for part in raw_parts]
         part_parsed = [None if p.is_learned else self.parse_item(p.inner) for p in parsed_parts]
@@ -5510,7 +6028,28 @@ class Transfusion(Module):
         eff_rules = self._effective_attn_rules_cpu(attn_rules) if self.num_learned_token_modalities > 0 else None
         learned_reach = self._learned_reachability(parsed_parts, item_info, eff_rules) if exists(eff_rules) else {}
 
-        prepared = []
+        enc_jobs: list[tuple[int, str, Tensor, Any]] = [
+            (ind, info_t[0], info_t[1], info_t[2])
+            for ind, (p, info_t) in enumerate(zip(parsed_parts, part_parsed))
+            if not p.is_learned and info_t[0] in ('discrete', 'continuous')
+        ]
+        encoded_by_ind = dict(zip(
+            (ind for ind, *_ in enc_jobs),
+            self._batch_encode_prompt_items([(k, t, tgt) for _, k, t, tgt in enc_jobs], run_encoders = True)
+        ))
+
+        local_pref_cache: dict[tuple[str, int], tuple[Tensor, Tensor]] = {}
+        prepared: list[Any] = []
+        last_edge_id: int | None = None
+
+        def next_text_starts_with(next_ind: int, token_id: int) -> bool:
+            if next_ind >= len(item_info):
+                return False
+            nxt = item_info[next_ind]
+            if not exists(nxt) or nxt[0] != 'text' or nxt[1].numel() == 0:
+                return False
+            return int(nxt[1].reshape(-1)[0].item()) == token_id
+
         for ind, (part, p, info_t) in enumerate(zip(raw_parts, parsed_parts, part_parsed)):
             outer = p.outer
             if p.is_learned:
@@ -5524,6 +6063,7 @@ class Transfusion(Module):
                 )
                 if attended or pw > 0:
                     prepared.append(part)
+                    last_edge_id = None
                 continue
 
             kind, raw_tensor, target, loss_weight = info_t
@@ -5534,47 +6074,62 @@ class Transfusion(Module):
                 return replace(outer, item = item_val, loss_weight = None) if has_chunk_wrap else item_val
 
             if kind == 'text':
-                t_out = raw_tensor.to(device).reshape(-1)
+                t_out = raw_tensor.to(frame_dev).reshape(-1)
+                last_edge_id = int(t_out[-1].item()) if t_out.numel() > 0 else None
                 prepared.append(maybe_rewrap((t_out, False) if loss_weight is False else t_out))
                 continue
 
             def append_framed(item_val, open_id: int, close_id: int, pref_t: Tensor, suff_t: Tensor, not_attended: bool):
-                if not (len(prepared) > 0 and is_text_with_edge_token(prepared[-1], open_id, -1)):
+                nonlocal last_edge_id
+                if last_edge_id != open_id:
                     prepared.append((pref_t, False) if not_attended else pref_t)
                 prepared.append(maybe_rewrap(item_val))
-                if not ((ind + 1) < len(raw_parts) and is_text_with_edge_token(raw_parts[ind + 1], close_id, 0)):
+                if not next_text_starts_with(ind + 1, close_id):
                     prepared.append((suff_t, False) if not_attended else suff_t)
+                    last_edge_id = close_id
+                else:
+                    last_edge_id = None
 
             not_attended = normalize_item_spec(loss_weight)[1]
 
             if kind == 'discrete':
                 dmod = self.get_discrete_modality_info(target)
                 is_open_tail = open_last_discrete and ind == len(raw_parts) - 1
-                enc_in = self._encode_prompt_item('discrete', raw_tensor, target)
+                enc_in = encoded_by_ind[ind]
                 tokens = validate_discrete_tokens(enc_in, dmod, check_ndim = not is_open_tail).to(device)
                 discrete_item = (dmod.key, tokens, loss_weight) if exists(loss_weight) else (dmod.key, tokens)
                 if is_open_tail:
                     eff_shape = default(open_discrete_shape, dmod.default_shape)
                     shape_str = join([*map(str, eff_shape)], ',') if exists(eff_shape) else None
                     prefix, _ = get_cached_discrete_frame(self, dmod, shape_str)
-                    if not (len(prepared) > 0 and is_text_with_edge_token(prepared[-1], dmod.sod_id, -1)):
-                        prepared.append((prefix.to(device), False) if not_attended else prefix.to(device))
+                    if last_edge_id != dmod.sod_id:
+                        pref_dev = prefix if frame_dev.type == 'cpu' else prefix.to(frame_dev)
+                        prepared.append((pref_dev, False) if not_attended else pref_dev)
                     prepared.append(maybe_rewrap(discrete_item))
+                    last_edge_id = None
                 else:
                     shape_str = join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None
                     prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
-                    append_framed(discrete_item, dmod.sod_id, dmod.eod_id, prefix.to(device), suffix.to(device), not_attended)
+                    pref_dev = prefix if frame_dev.type == 'cpu' else prefix.to(frame_dev)
+                    suff_dev = suffix if frame_dev.type == 'cpu' else suffix.to(frame_dev)
+                    append_framed(discrete_item, dmod.sod_id, dmod.eod_id, pref_dev, suff_dev, not_attended)
                 continue
 
             modality_id = target
             ext_key = self.continuous_id_to_key[modality_id]
             mod = self.get_modality_info_by_slot(modality_id)
-            modality = self._encode_prompt_item('continuous', raw_tensor, modality_id)
+            modality = encoded_by_ind[ind]
             validate_modality(modality, modality_id, self)
             modality_item = (ext_key, modality, loss_weight) if exists(loss_weight) else (ext_key, modality)
             meta_shape = tuple(modality.shape[1:]) if mod.channel_first_latent else tuple(modality.shape[:-1])
-            meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(self, device, join([*map(str, meta_shape)], ','), modality_id)
-            append_framed(modality_item, mod.som_id, mod.eom_id, cat((meta_t, shape_t, som_t)), eom_t, not_attended)
+            shape_str = join([*map(str, meta_shape)], ',')
+            mk = (shape_str, modality_id)
+            cached_ps = local_pref_cache.get(mk)
+            if not exists(cached_ps):
+                meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(self, frame_dev, shape_str, modality_id)
+                cached_ps = (cat((meta_t, shape_t, som_t)), eom_t)
+                local_pref_cache[mk] = cached_ps
+            append_framed(modality_item, mod.som_id, mod.eom_id, cached_ps[0], cached_ps[1], not_attended)
 
         return prepared
 
@@ -5599,7 +6154,8 @@ class Transfusion(Module):
         *,
         prepend_sos: bool = True
     ) -> tuple[ModalitySample, ModalityKey | None, tuple[int, ...] | None]:
-        parts = [tensor([self.sos_id], device = self.device), *prepared] if prepend_sos else list(prepared)
+        sos_dev = torch.device('cpu') if (prepared and is_int_tensor(prepared[0]) and prepared[0].device.type == 'cpu') else self.device
+        parts = [tensor([self.sos_id], device = sos_dev), *prepared] if prepend_sos else list(prepared)
         sample = concat_contiguous_text(parts) if parts else []
         if not sample:
             _, _, forced_tokens, _ = self._resolve_forced_tokens(force_modality_at_start)
@@ -5607,6 +6163,7 @@ class Transfusion(Module):
             sample = [forced_tokens]
             forced_id, forced_shape = parse_forced_modality_at_start(force_modality_at_start)
             return sample, forced_id, forced_shape
+        sample = self._move_text_items_to_device(sample, self.device)
         return self.maybe_force_modality_at_start(sample, force_modality_at_start)
 
     def prepare_prompt_sample(
@@ -5685,242 +6242,472 @@ class Transfusion(Module):
         reach = compute_learned_attended(metas, attn)
         return {idx: reach.get(cid, False) for idx, cid in idx_to_cid.items() if parsed_parts[idx].is_learned}
 
+    def _embed_chunked_parts_batch(
+        self,
+        specs: list[tuple[list[Any], dict]]
+    ) -> list[EmbeddedChunks]:
+        if not specs:
+            return []
+
+        device = self.device
+        parsed_specs = []
+        enc_run_jobs: list[tuple[int, int, str, Tensor, Any]] = []
+        enc_raw_jobs: list[tuple[int, int, str, Tensor, Any]] = []
+
+        # pass 1: parse all specs & gather all discrete/continuous tensors across the batch
+
+        for s_idx, (raw_parts, kw) in enumerate(specs):
+            prepend_sos = kw.get('prepend_sos', False)
+            force_modality_at_start = kw.get('force_modality_at_start', None)
+            run_encoders = kw.get('run_encoders', True)
+            start_user_idx = kw.get('start_user_idx', 0)
+            rules_cpu = kw.get('rules_cpu', None)
+            user_chunk_mask = kw.get('user_chunk_mask', None)
+            prefix_metas = kw.get('prefix_metas', None)
+            eff_rules = default(rules_cpu, self._effective_attn_rules_cpu())
+
+            parsed_parts = [unwrap_chunk_item(self, raw_item) for raw_item in raw_parts]
+            part_parsed = [None if p.is_learned else self.parse_item(p.inner) for p in parsed_parts]
+
+            if exists(user_chunk_mask) and start_user_idx > 0:
+                um_cpu = user_chunk_mask.detach().cpu()
+                assert not bool(um_cpu[:start_user_idx, start_user_idx:].any()), \
+                    'chunk_attn_mask cannot allow a frozen prefilled prefix chunk to attend to a newly appended suffix chunk'
+
+            item_info = [
+                None if p.is_learned else (info[0], info[1], info[2], normalize_item_spec(resolve_chunk_loss_weight(p.outer, info[3]))[1])
+                for p, info in zip(parsed_parts, part_parsed)
+            ]
+            pf = scan_preframed_items(
+                self, parsed_parts, item_info,
+                allow_trailing_open = not exists(force_modality_at_start),
+                keep_empty_text = exists(user_chunk_mask)
+            )
+            learned_reachable_by_idx = self._learned_reachability(
+                parsed_parts, item_info, eff_rules,
+                prefix_metas = prefix_metas, prepend_sos = prepend_sos,
+                start_user_idx = start_user_idx, user_chunk_mask = user_chunk_mask,
+                skip_indices = pf.drop_empty
+            )
+
+            for idx, p in enumerate(parsed_parts):
+                if idx in pf.drop_empty or p.is_learned:
+                    continue
+                kind, raw_tensor, target, _ = item_info[idx]
+                if kind in ('discrete', 'continuous'):
+                    (enc_run_jobs if run_encoders else enc_raw_jobs).append((s_idx, idx, kind, raw_tensor, target))
+
+            parsed_specs.append((kw, eff_rules, parsed_parts, item_info, pf, learned_reachable_by_idx))
+
+        # pass 2: batched encode, normalize, latent_to_model & pos_emb across all specs & slices
+
+        encoded_map: dict[tuple[int, int], Tensor] = {}
+        if enc_run_jobs:
+            enc_res = self._batch_encode_prompt_items([(k, t, tgt) for _, _, k, t, tgt in enc_run_jobs], run_encoders = True)
+            for (s_idx, idx, *_), res in zip(enc_run_jobs, enc_res):
+                encoded_map[(s_idx, idx)] = res
+        for s_idx, idx, _, raw_t, _ in enc_raw_jobs:
+            encoded_map[(s_idx, idx)] = raw_t.to(device)
+
+        cont_groups: dict[tuple[int, tuple[int, ...]], list[tuple[int, int, Tensor]]] = defaultdict(list)
+        for s_idx, idx, kind, _, target in (*enc_run_jobs, *enc_raw_jobs):
+            if kind == 'continuous':
+                t = encoded_map[(s_idx, idx)]
+                cont_groups[(target, tuple(t.shape))].append((s_idx, idx, t))
+
+        cont_emb_map: dict[tuple[int, int], tuple[Tensor, tuple[int, ...]]] = {}
+        for (target, _), entries in cont_groups.items():
+            mod = self.get_modality_info_by_slot(target)
+            stacked = stack([t for _, _, t in entries], dim = 0)
+            enc_axial = tuple(stacked.shape[2:]) if mod.channel_first_latent else tuple(stacked.shape[1:-1])
+            proj = mod.latent_to_model(stacked)
+            proj_axial = tuple(proj.shape[1:-1])
+            proj_flat = proj.reshape(len(entries), -1, self.dim)
+            if exists(mod.pos_emb_mlp) and len(proj_axial) > 0:
+                proj_flat = proj_flat + mod.pos_emb_mlp(tensor(proj_axial, device = device), flatten = True)
+            for (s_idx, idx, _), emb in zip(entries, proj_flat.unbind(0)):
+                cont_emb_map[(s_idx, idx)] = (emb, enc_axial)
+
+        # pass 3: build per-spec layouts and collect all text IDs for one single text_embed call
+
+        all_text_ids: list[Tensor] = []
+        all_text_lens: list[int] = []
+        staged_specs = []
+
+        for s_idx, (kw, eff_rules, parsed_parts, item_info, pf, learned_reachable_by_idx) in enumerate(parsed_specs):
+            prepend_sos = kw.get('prepend_sos', False)
+            force_modality_at_start = kw.get('force_modality_at_start', None)
+            context_time = kw.get('context_time', 1.)
+            cont_times = kw.get('cont_times', None)
+            null_text = kw.get('null_text', False)
+            start_chunk_id = kw.get('start_chunk_id', 0)
+            start_user_idx = kw.get('start_user_idx', 0)
+            start_rot = kw.get('start_rot', 0)
+            skip_non_attended_learned = kw.get('skip_non_attended_learned', False)
+            open_last_discrete = kw.get('open_last_discrete', False)
+            open_discrete_shape = kw.get('open_discrete_shape', None)
+
+            segments: list[tuple[str, Any]] = []
+            slot_spans: list[tuple[int, int, float | Tensor]] = []
+            rot_spans_cpu: list[Tensor] = []
+            mod_id_spans_cpu: list[tuple[int, int]] = []
+            cid_spans_cpu: list[tuple[int, int]] = []
+            role_spans_cpu: list[tuple[int, int]] = []
+            exp_spans_cpu: list[tuple[int, int]] = []
+            is_mod_spans_cpu: list[tuple[int, int]] = []
+            no_pos_q_spans_cpu: list[tuple[int, int]] = []
+            no_pos_k_spans_cpu: list[tuple[int, int]] = []
+            chunk_metas, chunk_rot_ends, p_chunks, c_token_locs = [], [], [], []
+            p_fixed_starts: dict[int, int] = {}
+            offset, rot, num_cont, next_cid, next_uid = 0, start_rot, 0, start_chunk_id, start_user_idx
+            open_discrete_meta: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None
+            last_token_id: int | None = None
+            has_pad_roles = False
+
+            def emit_meta(
+                ln: int,
+                *,
+                time_val: float | Tensor | None,
+                is_mod: bool,
+                rot_span: Tensor,
+                mod_id: int,
+                cid: int,
+                role: int,
+                rot_advance: int,
+                expert_id: int = 0,
+                no_pos_q: bool = False,
+                no_pos_k: bool = False,
+            ):
+                nonlocal offset, rot, last_token_id, has_pad_roles
+                if is_mod:
+                    slot_spans.append((offset, offset + ln, time_val))
+                    is_mod_spans_cpu.append((offset, offset + ln))
+                    last_token_id = None
+                if role == ROLE_PAD:
+                    has_pad_roles = True
+                if no_pos_q:
+                    no_pos_q_spans_cpu.append((offset, offset + ln))
+                if no_pos_k:
+                    no_pos_k_spans_cpu.append((offset, offset + ln))
+                rot_spans_cpu.append(rot_span)
+                mod_id_spans_cpu.append((offset, offset + ln, mod_id))
+                cid_spans_cpu.append((offset, offset + ln, cid))
+                role_spans_cpu.append((offset, offset + ln, role))
+                if expert_id != 0:
+                    exp_spans_cpu.append((offset, offset + ln, expert_id))
+                offset += ln
+                rot += rot_advance
+
+            def emit_text(ids: Tensor, mod_id: int, cid: int, role: int, *, apply_null: bool, expert_id: int = 0):
+                nonlocal last_token_id
+                ids = ids.reshape(-1)
+                ln = ids.numel()
+                if ln == 0:
+                    return
+                if apply_null and null_text:
+                    ids = torch.where((ids >= 0) & (ids < self.null_text_id), self.null_text_id, ids)
+                last_token_id = int(ids[-1].item()) if ids.device.type == 'cpu' else None
+                t_slot = len(all_text_ids)
+                all_text_ids.append(ids)
+                all_text_lens.append(ln)
+                segments.append(('text', t_slot))
+                emit_meta(
+                    ln, time_val = None, is_mod = False,
+                    rot_span = torch.arange(rot, rot + ln, dtype = torch.long),
+                    mod_id = mod_id, cid = cid, role = role, rot_advance = ln, expert_id = expert_id
+                )
+
+            if prepend_sos is not False:
+                cid, next_cid = next_cid, next_cid + 1
+                custom_sos = not isinstance(prepend_sos, bool)
+                sos_t = tensor([prepend_sos if custom_sos else self.sos_id], dtype = torch.long)
+                emit_text(sos_t, 0, cid, ROLE_CAUSAL, apply_null = not custom_sos)
+                chunk_metas.append(ChunkMeta(attn_mod_id = 0, kind = 'sos'))
+                chunk_rot_ends.append(rot)
+
+            for idx, p in enumerate(parsed_parts):
+                if idx in pf.drop_empty:
+                    continue
+                cid, uid = next_cid, next_uid
+
+                if p.is_learned:
+                    info = self.get_learned_token_info(p.token_key)
+                    mod_id = self.attn_mod_key_to_id[p.token_key]
+                    eff_lw = resolve_learned_loss_weight(p.outer, p.inner, p.token_key)
+                    not_attended = normalize_item_spec(eff_lw)[1] if exists(eff_lw) else False
+                    rule_attended = skip_non_attended_learned and is_learned_attended_by_rules(
+                        p.spec, mod_id, self.attn_mod_kinds, eff_rules, key_to_id = self.attn_mod_key_to_id
+                    )
+                    attended = (not not_attended) and (learned_reachable_by_idx.get(idx, False) or rule_attended)
+                    learned_meta = replace(build_chunk_meta(self, p, None, uid, not_attended), in_p_stream = not attended)
+                    pw = 0 if not_attended else chunk_pos_width(learned_meta, self)
+
+                    if skip_non_attended_learned and not attended:
+                        rot += pw
+                        continue
+
+                    next_cid, next_uid = next_cid + 1, next_uid + 1
+                    chunk_metas.append(learned_meta)
+
+                    if not attended:
+                        p_chunks.append((cid, p.token_key, info.num_tokens, p.token_embed))
+                        if pw > 0:
+                            p_fixed_starts[cid] = rot
+                            rot += pw
+                            chunk_rot_ends.append(rot)
+                        else:
+                            chunk_rot_ends.append(-1)
+                    else:
+                        emb = self.get_learned_token_embed(p.token_key, p.token_embed)
+                        ln = emb.shape[0]
+                        eff_pw = min(pw, ln)
+                        role = chunk_token_role('learned', self_attn_rule(eff_rules, mod_id), not_attended)
+                        c_token_locs.append((cid, offset, offset + ln, p.token_key))
+                        no_pos_q, no_pos_k = chunk_no_pos_flags(learned_meta, self.attn_mod_without_pos)
+                        segments.append(('emb', emb))
+                        emit_meta(
+                            ln, time_val = None, is_mod = False,
+                            rot_span = learned_rotary_span(rot, ln, eff_pw),
+                            mod_id = mod_id, cid = cid, role = role, rot_advance = eff_pw,
+                            expert_id = self.attn_mod_to_expert[mod_id],
+                            no_pos_q = no_pos_q,
+                            no_pos_k = no_pos_k and not not_attended
+                        )
+                        chunk_rot_ends.append(rot)
+                    continue
+
+                validate_non_learned_chunk_spec(p.spec)
+
+                kind, _, target, not_attended = item_info[idx]
+                next_cid, next_uid = next_cid + 1, next_uid + 1
+                meta = build_chunk_meta(self, p, item_info[idx], uid, not_attended)
+                chunk_metas.append(meta)
+                mod_id = meta.attn_mod_id
+
+                if kind == 'text':
+                    role = chunk_token_role('text', self_attn_rule(eff_rules, 0), not_attended)
+                    emit_text(pf.text_slices[idx], 0, cid, role, apply_null = True)
+                    chunk_rot_ends.append(rot)
+                    continue
+
+                if kind == 'discrete':
+                    dmod = self.get_discrete_modality_info(target)
+                    is_open_tail = open_last_discrete and idx == len(parsed_parts) - 1
+                    enc_in = encoded_map[(s_idx, idx)]
+                    tokens = validate_discrete_tokens(enc_in, dmod, check_ndim = not is_open_tail).to(device)
+                    eff_open_shape = default(open_discrete_shape, dmod.default_shape) if is_open_tail else None
+                    shape_str = (
+                        (join([*map(str, eff_open_shape)], ',') if exists(eff_open_shape) else None)
+                        if is_open_tail else
+                        (join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None)
+                    )
+                    prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
+                    shifted = tokens.reshape(-1).long() + dmod.token_offset
+                    role = chunk_token_role('discrete', self_attn_rule(eff_rules, mod_id), not_attended)
+                    emit_text(pf.pref_frames.get(idx, prefix), mod_id, cid, role, apply_null = False)
+                    emit_text(shifted, mod_id, cid, role, apply_null = False, expert_id = self.attn_mod_to_expert[mod_id])
+                    if is_open_tail:
+                        open_discrete_meta = (dmod.key, eff_open_shape, int(shifted.numel()))
+                    else:
+                        emit_text(pf.suff_frames.get(idx, suffix), mod_id, cid, role, apply_null = False)
+                    chunk_rot_ends.append(rot)
+                    continue
+
+                # continuous modality (already batched-projected in pass 2)
+                emb, enc_axial = cont_emb_map[(s_idx, idx)]
+                if idx in pf.pref_frames and idx in pf.suff_frames:
+                    pref_t, suff_t = pf.pref_frames[idx], pf.suff_frames[idx]
+                else:
+                    meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(self, torch.device('cpu'), join([*map(str, enc_axial)], ','), target)
+                    pref_t = pf.pref_frames[idx] if idx in pf.pref_frames else cat((meta_t, shape_t, som_t))
+                    suff_t = pf.suff_frames.get(idx, eom_t)
+                emit_text(pref_t, mod_id, cid, ROLE_PAD if not_attended else ROLE_PREFIX_FRAME, apply_null = False)
+
+                if exists(cont_times):
+                    t_val = cont_times if cont_times.ndim == 0 else (cont_times[num_cont] if num_cont < cont_times.numel() else context_time)
+                else:
+                    t_val = context_time
+                ln = emb.shape[0]
+                cont_role = chunk_token_role('continuous', self_attn_rule(eff_rules, mod_id), not_attended)
+                segments.append(('emb', emb))
+                emit_meta(
+                    ln, time_val = t_val, is_mod = True,
+                    rot_span = torch.full((ln,), rot, dtype = torch.long),
+                    mod_id = mod_id, cid = cid, role = cont_role, rot_advance = 1,
+                    expert_id = self.attn_mod_to_expert[mod_id]
+                )
+                num_cont += 1
+
+                emit_text(suff_t, mod_id, cid, ROLE_PAD if not_attended else ROLE_SUFFIX_FRAME, apply_null = False)
+                chunk_rot_ends.append(rot)
+
+            _, _, forced_tokens, forced_mod_id = self._resolve_forced_tokens(force_modality_at_start, device = torch.device('cpu'))
+            tail_frame = (forced_tokens, forced_mod_id) if exists(forced_tokens) else pf.trailing_open
+            forced_tail_len = 0
+            pre_forced_rot = None
+
+            if exists(tail_frame):
+                frame_ids, f_mod_id = tail_frame
+                pre_forced_rot = rot
+                forced_tail_len = int(frame_ids.numel())
+                emit_text(frame_ids, f_mod_id, next_cid, ROLE_CAUSAL, apply_null = False)
+                chunk_metas.append(ChunkMeta(attn_mod_id = f_mod_id, kind = 'forced'))
+                chunk_rot_ends.append(rot)
+
+            last_chunk_id = cid_spans_cpu[-1][2] if cid_spans_cpu else None
+            staged_specs.append((
+                offset, segments, tuple(slot_spans), rot_spans_cpu,
+                mod_id_spans_cpu, cid_spans_cpu, role_spans_cpu, exp_spans_cpu,
+                is_mod_spans_cpu, no_pos_q_spans_cpu, no_pos_k_spans_cpu,
+                chunk_metas, chunk_rot_ends, p_chunks, c_token_locs,
+                num_cont, rot, open_discrete_meta, p_fixed_starts or None,
+                bool(no_pos_q_spans_cpu), bool(no_pos_k_spans_cpu), has_pad_roles,
+                forced_tail_len, pre_forced_rot, last_chunk_id, last_token_id
+            ))
+
+        # single batched text_embed lookup across all specs & framing/text spans
+
+        if all_text_ids:
+            cpu_slots = [(i, t) for i, t in enumerate(all_text_ids) if t.device != device]
+            if len(cpu_slots) == len(all_text_ids):
+                flat_ids = (all_text_ids[0] if len(all_text_ids) == 1 else cat(all_text_ids, dim = 0)).to(device)
+            elif not cpu_slots:
+                flat_ids = all_text_ids[0] if len(all_text_ids) == 1 else cat(all_text_ids, dim = 0)
+            else:
+                c_lens = [t.numel() for _, t in cpu_slots]
+                moved_cpu = (cpu_slots[0][1] if len(cpu_slots) == 1 else cat([t for _, t in cpu_slots], dim = 0)).to(device)
+                moved_splits = moved_cpu.split(c_lens, dim = 0) if len(cpu_slots) > 1 else (moved_cpu,)
+                dev_ids = list(all_text_ids)
+                for (i, _), m in zip(cpu_slots, moved_splits):
+                    dev_ids[i] = m
+                flat_ids = dev_ids[0] if len(dev_ids) == 1 else cat(dev_ids, dim = 0)
+            flat_text_embs = self.text_embed(self.mask_padding_tokens(flat_ids))
+            text_embs_split = flat_text_embs.split(all_text_lens, dim = 0) if len(all_text_lens) > 1 else (flat_text_embs,)
+        else:
+            text_embs_split = ()
+
+        # assemble CPU metadata across all non-empty specs and transfer to device in ONE coalesced batch
+
+        toks_per_spec: list[Tensor] = []
+        nonempty_idx: list[int] = []
+        nonempty_lens: list[int] = []
+        meta_long_list: list[Tensor] = []
+        meta_bool_list: list[Tensor] = []
+        exps_cpu_map: dict[int, Tensor] = {}
+        float_time_idx: list[int] = []
+        float_time_lens: list[int] = []
+        float_time_cpus: list[Tensor] = []
+        tensor_time_map: dict[int, Tensor] = {}
+        out_dtype = self.zero.dtype
+
+        for si, (
+            total_len, segments, slot_spans, rot_spans_cpu,
+            mod_id_spans_cpu, cid_spans_cpu, role_spans_cpu, exp_spans_cpu,
+            is_mod_spans_cpu, no_pos_q_spans_cpu, no_pos_k_spans_cpu,
+            *_rest
+        ) in enumerate(staged_specs):
+            if total_len == 0:
+                toks_per_spec.append(torch.empty((0, self.dim), device = device, dtype = self.zero.dtype))
+                continue
+            emb_parts = [text_embs_split[val] if kind == 'text' else val for kind, val in segments]
+            toks = emb_parts[0] if len(emb_parts) == 1 else cat(emb_parts, dim = 0)
+            out_dtype = toks.dtype
+            toks_per_spec.append(toks)
+
+            meta_long_cpu = torch.zeros((5, total_len), dtype = torch.int64)
+            meta_long_cpu[0] = rot_spans_cpu[0] if len(rot_spans_cpu) == 1 else cat(rot_spans_cpu, dim = 0)
+            for s, e, v in mod_id_spans_cpu:
+                meta_long_cpu[1, s:e] = v
+            for s, e, v in cid_spans_cpu:
+                meta_long_cpu[2, s:e] = v
+            for s, e, v in role_spans_cpu:
+                meta_long_cpu[3, s:e] = v
+            for s, e, v in exp_spans_cpu:
+                meta_long_cpu[4, s:e] = v
+            exps_cpu_map[si] = meta_long_cpu[4]
+
+            meta_bool_cpu = torch.zeros((3, total_len), dtype = torch.bool)
+            for s, e in is_mod_spans_cpu:
+                meta_bool_cpu[0, s:e] = True
+            for s, e in no_pos_q_spans_cpu:
+                meta_bool_cpu[1, s:e] = True
+            for s, e in no_pos_k_spans_cpu:
+                meta_bool_cpu[2, s:e] = True
+
+            nonempty_idx.append(si)
+            nonempty_lens.append(total_len)
+            meta_long_list.append(meta_long_cpu)
+            meta_bool_list.append(meta_bool_cpu)
+
+            has_tensor_time = any(is_tensor(tv) for _, _, tv in slot_spans)
+            if not has_tensor_time:
+                t_cpu = torch.zeros((total_len,), dtype = toks.dtype)
+                for s, e, tv in slot_spans:
+                    t_cpu[s:e] = float(tv)
+                float_time_idx.append(si)
+                float_time_lens.append(total_len)
+                float_time_cpus.append(t_cpu)
+            else:
+                t_dev = torch.zeros((total_len,), device = device, dtype = toks.dtype)
+                for s, e, tv in slot_spans:
+                    t_dev[s:e] = tv.to(device = device, dtype = toks.dtype) if is_tensor(tv) else float(tv)
+                tensor_time_map[si] = t_dev
+
+        long_dev_map: dict[int, Tensor] = {}
+        bool_dev_map: dict[int, Tensor] = {}
+        if nonempty_idx:
+            all_long_dev = (meta_long_list[0] if len(meta_long_list) == 1 else cat(meta_long_list, dim = 1)).to(device)
+            all_bool_dev = (meta_bool_list[0] if len(meta_bool_list) == 1 else cat(meta_bool_list, dim = 1)).to(device)
+            long_splits = all_long_dev.split(nonempty_lens, dim = 1) if len(nonempty_lens) > 1 else (all_long_dev,)
+            bool_splits = all_bool_dev.split(nonempty_lens, dim = 1) if len(nonempty_lens) > 1 else (all_bool_dev,)
+            for si, ld, bd in zip(nonempty_idx, long_splits, bool_splits):
+                long_dev_map[si] = ld
+                bool_dev_map[si] = bd
+
+        if float_time_idx:
+            all_ft_dev = (float_time_cpus[0] if len(float_time_cpus) == 1 else cat(float_time_cpus, dim = 0)).to(device)
+            ft_splits = all_ft_dev.split(float_time_lens, dim = 0) if len(float_time_lens) > 1 else (all_ft_dev,)
+            for si, td in zip(float_time_idx, ft_splits):
+                tensor_time_map[si] = td
+
+        empty_t = torch.empty((0,), device = device, dtype = out_dtype)
+        empty_b = torch.empty((0,), device = device, dtype = torch.bool)
+        empty_l = torch.empty((0,), device = device, dtype = torch.long)
+        empty_l_cpu = torch.empty((0,), dtype = torch.int64)
+
+        results: list[EmbeddedChunks] = []
+        for si, (
+            total_len, _segments, slot_spans, *_meta_spans,
+            chunk_metas, chunk_rot_ends, p_chunks, c_token_locs,
+            num_cont, next_rot, open_discrete_meta, p_fixed_starts,
+            has_npq, has_npk, has_pad_roles, forced_tail_len, pre_forced_rot, last_chunk_id, last_token_id
+        ) in enumerate(staged_specs):
+            toks = toks_per_spec[si]
+            if total_len == 0:
+                times_out, is_mod_out, no_pos_q_out, no_pos_k_out = empty_t, empty_b, empty_b, empty_b
+                rot_out = mod_ids_out = cids_out = roles_out = exps_out = empty_l
+                exps_cpu = empty_l_cpu
+            else:
+                rot_out, mod_ids_out, cids_out, roles_out, exps_out = long_dev_map[si].unbind(0)
+                is_mod_out, no_pos_q_out, no_pos_k_out = bool_dev_map[si].unbind(0)
+                times_out = tensor_time_map[si]
+                exps_cpu = exps_cpu_map[si]
+
+            results.append(EmbeddedChunks(
+                toks, times_out, is_mod_out, rot_out, mod_ids_out, cids_out, roles_out, exps_out, no_pos_q_out, no_pos_k_out,
+                chunk_metas, chunk_rot_ends, p_chunks, c_token_locs, num_cont, next_rot, open_discrete_meta,
+                p_fixed_starts, exps_cpu, slot_spans,
+                has_npq, has_npk, has_pad_roles, forced_tail_len, pre_forced_rot, last_chunk_id, last_token_id
+            ))
+
+        return results
+
     def _embed_chunked_parts(
         self,
         raw_parts: list[Any],
-        *,
-        prepend_sos: bool | int = False,
-        force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None = None,
-        context_time: float = 1.,
-        cont_times: Tensor | None = None,
-        null_text: bool = False,
-        run_encoders: bool = True,
-        start_chunk_id: int = 0,
-        start_user_idx: int = 0,
-        start_rot: int = 0,
-        skip_non_attended_learned: bool = False,
-        rules_cpu: Tensor | None = None,
-        user_chunk_mask: Tensor | None = None,
-        prefix_metas: list[ChunkMeta] | None = None,
-        open_last_discrete: bool = False,
-        open_discrete_shape: tuple[int, ...] | None = None
+        **kwargs
     ) -> EmbeddedChunks:
-        device = self.device
-        eff_rules = default(rules_cpu, self._effective_attn_rules_cpu())
-
-        embed_chunks, time_chunks, mod_mask_chunks, rot_chunks, mod_id_chunks, chunk_id_chunks, role_chunks, exp_id_chunks, no_pos_q_chunks, no_pos_k_chunks = ([] for _ in range(10))
-        chunk_metas, chunk_rot_ends, p_chunks, c_token_locs = [], [], [], []
-        p_fixed_starts: dict[int, int] = {}
-        offset, rot, num_cont, next_cid, next_uid = 0, start_rot, 0, start_chunk_id, start_user_idx
-        open_discrete_meta: tuple[ModalityKey, tuple[int, ...] | None, int] | None = None
-
-        def emit(emb: Tensor, *, time_val: float | Tensor, is_mod: bool, rot_span: Tensor, mod_id: int, cid: int, role: int, rot_advance: int, expert_id: int = 0, no_pos_q: bool = False, no_pos_k: bool = False):
-            nonlocal offset, rot
-            ln = emb.shape[0]
-            embed_chunks.append(emb)
-            if is_tensor(time_val):
-                time_chunks.append(time_val.to(device = device, dtype = emb.dtype).expand(ln))
-            else:
-                time_chunks.append(torch.full((ln,), time_val, device = device, dtype = emb.dtype))
-            mod_mask_chunks.append(torch.full((ln,), is_mod, device = device, dtype = torch.bool))
-            rot_chunks.append(rot_span)
-            mod_id_chunks.append(torch.full((ln,), mod_id, device = device, dtype = torch.long))
-            chunk_id_chunks.append(torch.full((ln,), cid, device = device, dtype = torch.long))
-            role_chunks.append(torch.full((ln,), role, device = device, dtype = torch.long))
-            exp_id_chunks.append(torch.full((ln,), expert_id, device = device, dtype = torch.long))
-            no_pos_q_chunks.append(torch.full((ln,), no_pos_q, device = device, dtype = torch.bool))
-            no_pos_k_chunks.append(torch.full((ln,), no_pos_k, device = device, dtype = torch.bool))
-            offset += ln
-            rot += rot_advance
-
-        def emit_text(ids: Tensor, mod_id: int, cid: int, role: int, *, apply_null: bool, expert_id: int = 0):
-            ids = ids.to(device).reshape(-1)
-            ln = ids.numel()
-            if ln == 0:
-                return
-            if apply_null and null_text:
-                ids = torch.where((ids >= 0) & (ids < self.null_text_id), self.null_text_id, ids)
-            emit(
-                self.text_embed(self.mask_padding_tokens(ids)),
-                time_val = 0., is_mod = False,
-                rot_span = torch.arange(rot, rot + ln, device = device, dtype = torch.long),
-                mod_id = mod_id, cid = cid, role = role, rot_advance = ln, expert_id = expert_id
-            )
-
-        if prepend_sos is not False:
-            cid, next_cid = next_cid, next_cid + 1
-            custom_sos = not isinstance(prepend_sos, bool)
-            sos_t = tensor([prepend_sos if custom_sos else self.sos_id], device = device, dtype = torch.long)
-            emit_text(sos_t, 0, cid, ROLE_CAUSAL, apply_null = not custom_sos)
-            chunk_metas.append(ChunkMeta(attn_mod_id = 0, kind = 'sos'))
-            chunk_rot_ends.append(rot)
-
-        parsed_parts = [unwrap_chunk_item(self, raw_item) for raw_item in raw_parts]
-        part_parsed = [None if p.is_learned else self.parse_item(p.inner) for p in parsed_parts]
-
-        if exists(user_chunk_mask) and start_user_idx > 0:
-            um_cpu = user_chunk_mask.detach().cpu()
-            assert not bool(um_cpu[:start_user_idx, start_user_idx:].any()), \
-                'chunk_attn_mask cannot allow a frozen prefilled prefix chunk to attend to a newly appended suffix chunk'
-
-        item_info = [
-            None if p.is_learned else (info[0], info[1], info[2], normalize_item_spec(resolve_chunk_loss_weight(p.outer, info[3]))[1])
-            for p, info in zip(parsed_parts, part_parsed)
-        ]
-        pf = scan_preframed_items(
-            self, parsed_parts, item_info,
-            allow_trailing_open = not exists(force_modality_at_start),
-            keep_empty_text = exists(user_chunk_mask)
-        )
-
-        learned_reachable_by_idx = self._learned_reachability(
-            parsed_parts, item_info, eff_rules,
-            prefix_metas = prefix_metas, prepend_sos = prepend_sos,
-            start_user_idx = start_user_idx, user_chunk_mask = user_chunk_mask,
-            skip_indices = pf.drop_empty
-        )
-
-        for idx, p in enumerate(parsed_parts):
-            if idx in pf.drop_empty:
-                continue
-            cid, uid = next_cid, next_uid
-
-            if p.is_learned:
-                info = self.get_learned_token_info(p.token_key)
-                mod_id = self.attn_mod_key_to_id[p.token_key]
-                eff_lw = resolve_learned_loss_weight(p.outer, p.inner, p.token_key)
-                not_attended = normalize_item_spec(eff_lw)[1] if exists(eff_lw) else False
-                rule_attended = skip_non_attended_learned and is_learned_attended_by_rules(
-                    p.spec, mod_id, self.attn_mod_kinds, eff_rules, key_to_id = self.attn_mod_key_to_id
-                )
-                attended = (not not_attended) and (learned_reachable_by_idx.get(idx, False) or rule_attended)
-                learned_meta = replace(build_chunk_meta(self, p, None, uid, not_attended), in_p_stream = not attended)
-                pw = 0 if not_attended else chunk_pos_width(learned_meta, self)
-
-                if skip_non_attended_learned and not attended:
-                    rot += pw
-                    continue
-
-                next_cid, next_uid = next_cid + 1, next_uid + 1
-                chunk_metas.append(learned_meta)
-
-                if not attended:
-                    p_chunks.append((cid, p.token_key, info.num_tokens, p.token_embed))
-                    if pw > 0:
-                        p_fixed_starts[cid] = rot
-                        rot += pw
-                        chunk_rot_ends.append(rot)
-                    else:
-                        chunk_rot_ends.append(-1)
-                else:
-                    emb = self.get_learned_token_embed(p.token_key, p.token_embed)
-                    ln = emb.shape[0]
-                    eff_pw = min(pw, ln)
-                    role = chunk_token_role('learned', self_attn_rule(eff_rules, mod_id), not_attended)
-                    c_token_locs.append((cid, offset, offset + ln, p.token_key))
-                    no_pos_q, no_pos_k = chunk_no_pos_flags(learned_meta, self.attn_mod_without_pos)
-                    emit(
-                        emb, time_val = 0., is_mod = False,
-                        rot_span = learned_rotary_span(rot, ln, eff_pw, device = device),
-                        mod_id = mod_id, cid = cid, role = role, rot_advance = eff_pw,
-                        expert_id = self.attn_mod_to_expert[mod_id],
-                        no_pos_q = no_pos_q,
-                        no_pos_k = no_pos_k and not not_attended
-                    )
-                    chunk_rot_ends.append(rot)
-                continue
-
-            validate_non_learned_chunk_spec(p.spec)
-
-            kind, raw_tensor, target, not_attended = item_info[idx]
-            next_cid, next_uid = next_cid + 1, next_uid + 1
-            meta = build_chunk_meta(self, p, item_info[idx], uid, not_attended)
-            chunk_metas.append(meta)
-            mod_id = meta.attn_mod_id
-
-            if kind == 'text':
-                role = chunk_token_role('text', self_attn_rule(eff_rules, 0), not_attended)
-                emit_text(pf.text_slices[idx], 0, cid, role, apply_null = True)
-                chunk_rot_ends.append(rot)
-                continue
-
-            if kind == 'discrete':
-                dmod = self.get_discrete_modality_info(target)
-                is_open_tail = open_last_discrete and idx == len(parsed_parts) - 1
-                enc_in = self._encode_prompt_item('discrete', raw_tensor, target, run_encoders = run_encoders)
-                tokens = validate_discrete_tokens(enc_in, dmod, check_ndim = not is_open_tail).to(device)
-                eff_open_shape = default(open_discrete_shape, dmod.default_shape) if is_open_tail else None
-                shape_str = (
-                    (join([*map(str, eff_open_shape)], ',') if exists(eff_open_shape) else None)
-                    if is_open_tail else
-                    (join([*map(str, tokens.shape)], ',') if needs_discrete_meta(dmod, tokens) else None)
-                )
-                prefix, suffix = get_cached_discrete_frame(self, dmod, shape_str)
-                shifted = tokens.reshape(-1).long() + dmod.token_offset
-                role = chunk_token_role('discrete', self_attn_rule(eff_rules, mod_id), not_attended)
-                emit_text(pf.pref_frames.get(idx, prefix), mod_id, cid, role, apply_null = False)
-                emit_text(shifted, mod_id, cid, role, apply_null = False, expert_id = self.attn_mod_to_expert[mod_id])
-                if is_open_tail:
-                    open_discrete_meta = (dmod.key, eff_open_shape, int(shifted.numel()))
-                else:
-                    emit_text(pf.suff_frames.get(idx, suffix), mod_id, cid, role, apply_null = False)
-                chunk_rot_ends.append(rot)
-                continue
-
-            # continuous modality
-            mod = self.get_modality_info_by_slot(target)
-            modality = self._encode_prompt_item('continuous', raw_tensor, target, run_encoders = run_encoders)
-            enc_axial = tuple(modality.shape[1:]) if mod.channel_first_latent else tuple(modality.shape[:-1])
-            proj = mod.latent_to_model(modality.unsqueeze(0))
-            proj_axial = tuple(proj.shape[1:-1])
-            emb = proj.reshape(-1, self.dim)
-            if exists(mod.pos_emb_mlp) and len(proj_axial) > 0:
-                emb = emb + mod.pos_emb_mlp(tensor(proj_axial, device = device), flatten = True)
-
-            meta_t, shape_t, som_t, eom_t = get_cached_meta_tokens(self, device, join([*map(str, enc_axial)], ','), target)
-            pref_t = pf.pref_frames[idx] if idx in pf.pref_frames else cat((meta_t, shape_t, som_t))
-            emit_text(pref_t, mod_id, cid, ROLE_PAD if not_attended else ROLE_PREFIX_FRAME, apply_null = False)
-
-            if exists(cont_times):
-                t_val = cont_times if cont_times.ndim == 0 else (cont_times[num_cont] if num_cont < cont_times.numel() else context_time)
-            else:
-                t_val = context_time
-            ln = emb.shape[0]
-            cont_role = chunk_token_role('continuous', self_attn_rule(eff_rules, mod_id), not_attended)
-            emit(
-                emb, time_val = t_val, is_mod = True,
-                rot_span = torch.full((ln,), rot, device = device, dtype = torch.long),
-                mod_id = mod_id, cid = cid, role = cont_role, rot_advance = 1,
-                expert_id = self.attn_mod_to_expert[mod_id]
-            )
-            num_cont += 1
-
-            emit_text(pf.suff_frames.get(idx, eom_t), mod_id, cid, ROLE_PAD if not_attended else ROLE_SUFFIX_FRAME, apply_null = False)
-            chunk_rot_ends.append(rot)
-
-        _, _, forced_tokens, forced_mod_id = self._resolve_forced_tokens(force_modality_at_start)
-        tail_frame = (forced_tokens, forced_mod_id) if exists(forced_tokens) else pf.trailing_open
-
-        if exists(tail_frame):
-            frame_ids, f_mod_id = tail_frame
-            emit_text(frame_ids, f_mod_id, next_cid, ROLE_CAUSAL, apply_null = False)
-            chunk_metas.append(ChunkMeta(attn_mod_id = f_mod_id, kind = 'forced'))
-            chunk_rot_ends.append(rot)
-
-        if embed_chunks:
-            chunk_lists = (embed_chunks, time_chunks, mod_mask_chunks, rot_chunks, mod_id_chunks, chunk_id_chunks, role_chunks, exp_id_chunks, no_pos_q_chunks, no_pos_k_chunks)
-            toks, times_out, is_mod_out, rot_out, mod_ids_out, cids_out, roles_out, exps_out, no_pos_q_out, no_pos_k_out = (cat(cs, dim = 0) for cs in chunk_lists)
-        else:
-            toks = torch.empty((0, self.dim), device = device, dtype = self.zero.dtype)
-            times_out = torch.empty((0,), device = device, dtype = self.zero.dtype)
-            is_mod_out = no_pos_q_out = no_pos_k_out = torch.empty((0,), device = device, dtype = torch.bool)
-            rot_out = mod_ids_out = cids_out = roles_out = exps_out = torch.empty((0,), device = device, dtype = torch.long)
-
-        return EmbeddedChunks(
-            toks, times_out, is_mod_out, rot_out, mod_ids_out, cids_out, roles_out, exps_out, no_pos_q_out, no_pos_k_out,
-            chunk_metas, chunk_rot_ends, p_chunks, c_token_locs, num_cont, rot, open_discrete_meta,
-            p_fixed_starts or None
-        )
+        return self._embed_chunked_parts_batch([(raw_parts, kwargs)])[0]
 
     def _run_chunked_transformer(
         self,
@@ -5934,52 +6721,82 @@ class Transfusion(Module):
         device = self.device
         total_rows = len(rows)
         has_prefix = any(exists(r.prefix) for r in rows)
-        any_no_pos_q = any(bool(r.no_pos_q.any().item()) for r in rows)
+        any_no_pos_q = any(r.has_no_pos_q for r in rows)
         any_no_pos_k = any(
-            bool(r.no_pos_k.any().item()) or (exists(r.prefix) and exists(r.prefix.cache_no_pos_keys))
+            r.has_no_pos_k or (exists(r.prefix) and exists(r.prefix.cache_no_pos_keys))
             for r in rows
         )
         total_kv = max_prefix + max_step
 
-        tok_chunk_id = torch.full((total_rows, total_kv), -1, device = device, dtype = torch.long)
-        tok_role = torch.full((total_rows, total_kv), ROLE_PAD, device = device, dtype = torch.long)
-        chunk_attn_padded = torch.zeros((total_rows, max_chunks, max_chunks), device = device, dtype = torch.bool)
-        cache_rows = [] if has_prefix else None
-        prefix_rot_pos = torch.zeros((total_rows, max_prefix), device = device, dtype = torch.long) if (any_no_pos_q and has_prefix) else None
-        no_pos_keys = torch.zeros((total_rows, total_kv), device = device, dtype = torch.bool) if any_no_pos_k else None
+        uniform_step = all(r.tokens.shape[0] == max_step for r in rows)
+        uniform_prefix = has_prefix and all(exists(r.prefix) and r.prefix.seq_len == max_prefix for r in rows)
+        uniform_fast = uniform_step and (not has_prefix or uniform_prefix) and not any_no_pos_q and not any_no_pos_k
 
-        for b, r in enumerate(rows):
-            s_len = r.tokens.shape[0]
-            if exists(r.prefix):
-                pre = r.prefix
-                cache_rows.append(pad_right_at_dim_to(pre.cache.to(device), max_prefix, dim = -2))
-                tok_chunk_id[b, :pre.seq_len] = pre.cache_chunk_ids.to(device)
-                tok_role[b, :pre.seq_len] = pre.cache_roles.to(device)
-                if exists(prefix_rot_pos):
-                    assert exists(pre.cache_rot_pos), 'PrefilledContext is missing `cache_rot_pos` required for `attend_without_pos`'
-                    rot_pre = pre.cache_rot_pos.to(device)
-                    if exists(pre.cache_no_pos_keys):
-                        rot_pre = torch.where(pre.cache_no_pos_keys.to(device), 0, rot_pre)
-                    prefix_rot_pos[b, :pre.seq_len] = rot_pre
-                if exists(no_pos_keys):
-                    if exists(pre.cache_no_pos_keys):
-                        no_pos_keys[b, :pre.seq_len] = pre.cache_no_pos_keys.to(device)
-                    no_pos_keys[b, max_prefix : max_prefix + s_len] = r.no_pos_k
-                tok_chunk_id[b, max_prefix : max_prefix + s_len] = r.chunk_ids
-                tok_role[b, max_prefix : max_prefix + s_len] = r.roles
+        prefix_rot_pos = None
+        no_pos_keys = None
+        if uniform_fast:
+            if has_prefix:
+                cache_tensor = cat([_ensure_device(r.prefix.cache, device) for r in rows], dim = 2)
+                pre_cids = stack([_ensure_device(r.prefix.cache_chunk_ids, device) for r in rows], dim = 0)
+                pre_roles = stack([_ensure_device(r.prefix.cache_roles, device) for r in rows], dim = 0)
+                tok_chunk_id = cat((pre_cids, stack([r.chunk_ids for r in rows], dim = 0)), dim = 1)
+                tok_role = cat((pre_roles, stack([r.roles for r in rows], dim = 0)), dim = 1)
             else:
-                tok_chunk_id[b, :s_len] = r.chunk_ids
-                tok_role[b, :s_len] = r.roles
-                if exists(no_pos_keys):
-                    no_pos_keys[b, :s_len] = r.no_pos_k
-            n_b = r.chunk_attn.shape[0]
-            chunk_attn_padded[b, :n_b, :n_b] = r.chunk_attn.to(device)
+                cache_tensor = None
+                tok_chunk_id = stack([r.chunk_ids for r in rows], dim = 0)
+                tok_role = stack([r.roles for r in rows], dim = 0)
 
-        tokens_in = pad_sequence([r.tokens for r in rows], dim = 0)
+            ca0 = rows[0].chunk_attn
+            if ca0.shape[0] == max_chunks and all(r.chunk_attn is ca0 for r in rows):
+                chunk_attn_padded = _ensure_device(ca0, device).unsqueeze(0).expand(total_rows, -1, -1)
+            elif all(r.chunk_attn.shape[0] == max_chunks for r in rows):
+                chunk_attn_padded = stack([_ensure_device(r.chunk_attn, device) for r in rows], dim = 0)
+            else:
+                chunk_attn_padded = torch.zeros((total_rows, max_chunks, max_chunks), device = device, dtype = torch.bool)
+                for b, r in enumerate(rows):
+                    n_b = r.chunk_attn.shape[0]
+                    chunk_attn_padded[b, :n_b, :n_b] = _ensure_device(r.chunk_attn, device)
+        else:
+            tok_chunk_id = torch.full((total_rows, total_kv), -1, device = device, dtype = torch.long)
+            tok_role = torch.full((total_rows, total_kv), ROLE_PAD, device = device, dtype = torch.long)
+            chunk_attn_padded = torch.zeros((total_rows, max_chunks, max_chunks), device = device, dtype = torch.bool)
+            cache_rows = [] if has_prefix else None
+            prefix_rot_pos = torch.zeros((total_rows, max_prefix), device = device, dtype = torch.long) if (any_no_pos_q and has_prefix) else None
+            no_pos_keys = torch.zeros((total_rows, total_kv), device = device, dtype = torch.bool) if any_no_pos_k else None
+
+            for b, r in enumerate(rows):
+                s_len = r.tokens.shape[0]
+                if exists(r.prefix):
+                    pre = r.prefix
+                    cache_rows.append(pad_right_at_dim_to(pre.cache.to(device), max_prefix, dim = -2))
+                    tok_chunk_id[b, :pre.seq_len] = pre.cache_chunk_ids.to(device)
+                    tok_role[b, :pre.seq_len] = pre.cache_roles.to(device)
+                    if exists(prefix_rot_pos):
+                        assert exists(pre.cache_rot_pos), 'PrefilledContext is missing `cache_rot_pos` required for `attend_without_pos`'
+                        rot_pre = pre.cache_rot_pos.to(device)
+                        if exists(pre.cache_no_pos_keys):
+                            rot_pre = torch.where(pre.cache_no_pos_keys.to(device), 0, rot_pre)
+                        prefix_rot_pos[b, :pre.seq_len] = rot_pre
+                    if exists(no_pos_keys):
+                        if exists(pre.cache_no_pos_keys):
+                            no_pos_keys[b, :pre.seq_len] = pre.cache_no_pos_keys.to(device)
+                        no_pos_keys[b, max_prefix : max_prefix + s_len] = r.no_pos_k
+                    tok_chunk_id[b, max_prefix : max_prefix + s_len] = r.chunk_ids
+                    tok_role[b, max_prefix : max_prefix + s_len] = r.roles
+                else:
+                    tok_chunk_id[b, :s_len] = r.chunk_ids
+                    tok_role[b, :s_len] = r.roles
+                    if exists(no_pos_keys):
+                        no_pos_keys[b, :s_len] = r.no_pos_k
+                n_b = r.chunk_attn.shape[0]
+                chunk_attn_padded[b, :n_b, :n_b] = r.chunk_attn if r.chunk_attn.device == device else r.chunk_attn.to(device)
+            cache_tensor = cat(cache_rows, dim = 2) if has_prefix else None
+
+        tokens_in = _stack_or_pad([r.tokens for r in rows])
 
         no_pos_queries = no_pos_queries_cpu = prefix_rotary_emb = None
         if any_no_pos_q:
-            no_pos_queries = pad_sequence([r.no_pos_q for r in rows], dim = 0, value = False)
+            no_pos_queries = _stack_or_pad([r.no_pos_q for r in rows], value = False)
             step_is_pad = tok_role[:, max_prefix : max_prefix + max_step] == ROLE_PAD
             if bool((no_pos_queries | step_is_pad).all().item()):
                 no_pos_queries = torch.ones_like(no_pos_queries)
@@ -5991,15 +6808,62 @@ class Transfusion(Module):
         chunk_kw = self._chunk_attn_kwargs(tokens_in, tok_chunk_id, tok_role, chunk_attn_padded, q_offset = max_prefix)
         chunk_meta_for_no_pos = (tok_chunk_id, tok_role, chunk_attn_padded, max_prefix) if ((any_no_pos_q or any_no_pos_k) and 'block_mask' in chunk_kw) else None
 
+        # build zero-sync ExpertRoute when CPU expert IDs are available
+
+        expert_ids_arg = None
+        if self.num_experts > 1:
+            if all(exists(r.expert_ids_cpu) for r in rows):
+                exp_cpu = _stack_or_pad([r.expert_ids_cpu for r in rows], value = 0)
+                expert_ids_arg = build_expert_route(None, self.num_experts, ids_cpu = exp_cpu, device = device)
+            else:
+                expert_ids_arg = _stack_or_pad([r.expert_ids for r in rows], value = 0)
+
+        # build compact deduplicated SlotTimeCond so prefill / extend_prefill / cached forward_learned_tokens
+        # never project to_time_cond / to_film / to_ada_ln_zero per token or on text/framing tokens
+
+        slot_time_cond = None
+        if use_compact_time_cond_enabled() and max_step > 0 and all(exists(r.slot_spans) for r in rows):
+            slot_idx_cpu = torch.zeros((total_rows, max_step), dtype = torch.int64)
+            float_slot_map: dict[float, int] = {}
+            tensor_slot_map: dict[int, int] = {}
+            compact_vals: list[Tensor] = []
+            next_slot = 1
+
+            for b, r in enumerate(rows):
+                for s, e, t_val in r.slot_spans:
+                    if e <= s:
+                        continue
+                    if not is_tensor(t_val):
+                        fv = float(t_val)
+                        sid = float_slot_map.get(fv)
+                        if not exists(sid):
+                            sid = next_slot
+                            next_slot += 1
+                            float_slot_map[fv] = sid
+                            compact_vals.append(tensor([fv], device = device, dtype = tokens_in.dtype))
+                    else:
+                        tid = id(t_val)
+                        sid = tensor_slot_map.get(tid)
+                        if not exists(sid):
+                            sid = next_slot
+                            next_slot += 1
+                            tensor_slot_map[tid] = sid
+                            compact_vals.append(t_val.reshape(1).to(device = device, dtype = tokens_in.dtype))
+                    slot_idx_cpu[b, s:e] = sid
+
+            compact_times = cat(compact_vals, dim = 0) if compact_vals else tokens_in.new_empty((0,))
+            slot_time_cond = build_chunked_slot_time_cond(slot_idx_cpu, compact_times, device)
+
         return self.transformer(
             tokens_in,
-            times = pad_sequence([r.times for r in rows], dim = 0),
-            rotary_emb = self._rotary_emb_for(pad_sequence([r.rot_pos for r in rows], dim = 0, value = 0)),
-            is_any_modality = pad_sequence([r.is_mod for r in rows], dim = 0, value = False),
-            cache = cat(cache_rows, dim = 2) if has_prefix else None,
+            times = None if exists(slot_time_cond) else _stack_or_pad([r.times for r in rows]),
+            rotary_emb = self._rotary_emb_for(_stack_or_pad([r.rot_pos for r in rows], value = 0)),
+            is_any_modality = None if exists(slot_time_cond) else _stack_or_pad([r.is_mod for r in rows], value = False),
+            cache = cache_tensor,
             decode_length = max_step if has_prefix else None,
             return_kv_cache = return_kv_cache,
-            expert_ids = pad_sequence([r.expert_ids for r in rows], dim = 0, value = 0) if self.num_experts > 1 else None,
+            expert_ids = expert_ids_arg,
+            slot_time_cond = slot_time_cond,
             no_pos_queries = no_pos_queries,
             no_pos_keys = no_pos_keys,
             prefix_rotary_emb = prefix_rotary_emb,
@@ -6027,16 +6891,20 @@ class Transfusion(Module):
 
         is_extend = exists(prefilled_list)
         uncond_map = [(b, uec) for b, uec in enumerate(uncond_ec_list) if exists(uec)] if exists(uncond_ec_list) else []
+        local_attn_cache: dict[tuple, Tensor] = {}
 
         def build_stream(chunks: EmbeddedChunks, prefix: PrefilledContext | None) -> _PrefillStream:
             has_pre_npk = exists(prefix) and exists(prefix.cache_no_pos_keys)
-            has_step_npk = self.num_learned_token_modalities > 0 and chunks.no_pos_k.numel() > 0 and bool(chunks.no_pos_k.any().item())
+            has_step_npk = chunks.has_no_pos_k
             if exists(prefix):
                 all_metas = [*prefix.chunk_metas, *chunks.metas]
-                all_cids = cat((prefix.cache_chunk_ids.to(device), chunks.chunk_ids), dim = 0)
-                all_roles = cat((prefix.cache_roles.to(device), chunks.roles), dim = 0)
-                all_mids = cat((prefix.cache_mod_ids.to(device), chunks.mod_ids), dim = 0)
-                all_rot_pos = cat((prefix.cache_rot_pos.to(device), chunks.rot_pos), dim = 0) if exists(prefix.cache_rot_pos) else chunks.rot_pos
+                all_cids = cat((_ensure_device(prefix.cache_chunk_ids, device), chunks.chunk_ids), dim = 0)
+                all_roles = cat((_ensure_device(prefix.cache_roles, device), chunks.roles), dim = 0)
+                all_mids = cat((_ensure_device(prefix.cache_mod_ids, device), chunks.mod_ids), dim = 0)
+                all_rot_pos = (
+                    cat((_ensure_device(prefix.cache_rot_pos, device), chunks.rot_pos), dim = 0)
+                    if exists(prefix.cache_rot_pos) else chunks.rot_pos
+                )
                 all_rot_ends = (*prefix.chunk_rot_ends, *chunks.rot_ends)
                 if has_pre_npk or has_step_npk:
                     pre_npk = prefix.cache_no_pos_keys.to(device) if has_pre_npk else torch.zeros((prefix.seq_len,), device = device, dtype = torch.bool)
@@ -6049,7 +6917,14 @@ class Transfusion(Module):
                 all_rot_pos = chunks.rot_pos
                 all_rot_ends = tuple(chunks.rot_ends)
                 all_no_pos_k = chunks.no_pos_k if has_step_npk else None
-            c_attn = build_sample_chunk_attn(all_metas, eff_rules, self.attn_mod_key_to_id, self._attn_cross_levels).to(device)
+
+            can_cache_attn = all(not exists(m.spec) or m.spec.is_empty() for m in all_metas)
+            a_key = tuple((m.attn_mod_id, m.kind, m.not_attended, exists(m.user_chunk_idx)) for m in all_metas) if can_cache_attn else None
+            c_attn = local_attn_cache.get(a_key) if can_cache_attn else None
+            if not exists(c_attn):
+                c_attn = build_sample_chunk_attn(all_metas, eff_rules, self.attn_mod_key_to_id, self._attn_cross_levels).to(device)
+                if can_cache_attn:
+                    local_attn_cache[a_key] = c_attn
             return _PrefillStream(chunks, prefix, all_metas, all_cids, all_roles, all_mids, all_rot_pos, all_no_pos_k, all_rot_ends, c_attn)
 
         cond_streams = [
@@ -6070,7 +6945,9 @@ class Transfusion(Module):
             _ChunkedRow(
                 s.chunks.tokens, s.chunks.times, s.chunks.is_mod, s.chunks.rot_pos,
                 s.chunks.chunk_ids, s.chunks.roles, s.chunks.expert_ids,
-                s.chunks.no_pos_q, s.chunks.no_pos_k, s.chunk_attn, s.prefix
+                s.chunks.no_pos_q, s.chunks.no_pos_k, s.chunk_attn, s.prefix,
+                s.chunks.expert_ids_cpu, s.chunks.slot_spans,
+                s.chunks.has_no_pos_q, s.chunks.has_no_pos_k
             )
             for s in all_streams
         ]
@@ -6086,6 +6963,13 @@ class Transfusion(Module):
             p_len, s_len = (s.prefix.seq_len if exists(s.prefix) else 0), s.chunks.tokens.shape[0]
             kv = new_cache[:, :, row_idx : row_idx + 1]
             row_kv = kv[..., :p_len + s_len, :] if (not is_extend or p_len == max_prefix) else cat((kv[..., :p_len, :], kv[..., max_prefix : max_prefix + s_len, :]), dim = -2)
+            pre_pad = s.prefix.own_has_pad_roles if exists(s.prefix) else False
+            own_pad = (pre_pad or s.chunks.has_pad_roles) if exists(pre_pad) else None
+            last_cid = s.chunks.last_chunk_id if exists(s.chunks.last_chunk_id) else (s.prefix.last_chunk_id if exists(s.prefix) else None)
+            last_tid = s.chunks.last_token_id if s_len > 0 else (s.prefix.last_token_id if exists(s.prefix) else None)
+            is_forced_tail = bool(s.metas) and s.metas[-1].kind == 'forced'
+            f_len = s.chunks.forced_tail_len if (is_forced_tail and s.chunks.forced_tail_len > 0) else (0 if not is_forced_tail else None)
+            pre_f_rot = s.chunks.pre_forced_rot if (is_forced_tail and exists(s.chunks.pre_forced_rot)) else None
             return PrefilledContext(
                 sample = sample, cache = row_kv, tokens_seen = int(s.chunks.next_rot), seq_len = p_len + s_len,
                 num_past_modalities = num_past + s.chunks.num_cont, last_logits = last_logits,
@@ -6094,7 +6978,12 @@ class Transfusion(Module):
                 cache_rot_pos = s.rot_pos, cache_no_pos_keys = s.no_pos_k,
                 chunk_metas = tuple(s.metas), chunk_rot_ends = s.rot_ends,
                 uncond = uncond, uncond_sample = uncond_sample,
-                open_discrete = s.chunks.open_discrete
+                open_discrete = s.chunks.open_discrete,
+                forced_tail_len = f_len,
+                pre_forced_tokens_seen = pre_f_rot,
+                last_chunk_id = last_cid,
+                last_token_id = last_tid,
+                own_has_pad_roles = own_pad
             )
 
         results = []
@@ -6111,7 +7000,11 @@ class Transfusion(Module):
 
             pre_forced_logits = None
             if stream.metas and stream.metas[-1].kind == 'forced':
-                keep_len = int((stream.chunk_ids != len(stream.metas) - 1).sum().item())
+                keep_len = (
+                    (prefix_len + stream.chunks.tokens.shape[0] - stream.chunks.forced_tail_len)
+                    if stream.chunks.forced_tail_len > 0 else
+                    int((stream.chunk_ids != len(stream.metas) - 1).sum().item())
+                )
                 if keep_len > prefix_len:
                     pre_forced_logits = self.to_text_logits(embed[b : b + 1, keep_len - prefix_len - 1])
                 elif exists(ctx) and keep_len == prefix_len:
@@ -6130,7 +7023,7 @@ class Transfusion(Module):
     @typecheck
     def prefill_many(
         self,
-        prompts: list[SamplePrompt],
+        prompts: list[SamplePrompt] | ModalityBatch,
         *,
         force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None = None,
         cache_uncond: bool = False,
@@ -6145,6 +7038,8 @@ class Transfusion(Module):
         """ encode a batch of multimodal prompts in one forward pass and return reusable `PrefilledContext`s """
 
         assert 0. <= context_time <= 1., '`context_time` must be in [0., 1.]'
+        if isinstance(prompts, ModalityBatch):
+            prompts = prompts.unbind()
         if len(prompts) == 0:
             return []
 
@@ -6158,31 +7053,40 @@ class Transfusion(Module):
             run_encoders = False
         )
 
-        cond_list, samples, uncond_ec_list, uncond_samples = [], [], [], []
+        embed_specs: list[tuple[list[Any], dict]] = []
+        samples, uncond_samples = [], []
+        uncond_spec_idx: list[int | None] = []
         for prompt, u_prompt, is_open, open_sh in zip(prompts, u_list, open_list, shape_list):
-            prepared = self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema)
+            prepared = self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema, _frame_on_cpu = True)
             sample, _, _ = self._finalize_prompt_sample(prepared, force_modality_at_start, prepend_sos = prepend_sos)
-            cond = self._embed_chunked_parts(
-                prepared, null_text = False,
-                open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
-            )
+            embed_specs.append((prepared, dict(null_text = False, open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw)))
             if exists(u_prompt):
-                u_prep = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema)
-                uncond_ec = self._embed_chunked_parts(
-                    u_prep, null_text = False,
-                    open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
-                )
+                u_prep = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema, _frame_on_cpu = True)
+                uncond_spec_idx.append(len(embed_specs))
+                embed_specs.append((u_prep, dict(null_text = False, open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw)))
                 u_sample = self._finalize_prompt_sample(u_prep, force_modality_at_start, prepend_sos = prepend_sos)[0]
-            else:
-                uncond_ec = self._embed_chunked_parts(
-                    prepared, null_text = True,
-                    open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw
-                ) if cache_uncond else None
+            elif cache_uncond:
+                uncond_spec_idx.append(len(embed_specs))
+                embed_specs.append((prepared, dict(null_text = True, open_last_discrete = is_open, open_discrete_shape = open_sh, **embed_kw)))
                 u_sample = None
-            cond_list.append(cond)
+            else:
+                uncond_spec_idx.append(None)
+                u_sample = None
             samples.append(sample)
-            uncond_ec_list.append(uncond_ec)
             uncond_samples.append(u_sample)
+
+        all_ecs = self._embed_chunked_parts_batch(embed_specs)
+        cond_list: list[EmbeddedChunks] = []
+        uncond_ec_list: list[EmbeddedChunks | None] = []
+        cursor = 0
+        for u_idx in uncond_spec_idx:
+            cond_list.append(all_ecs[cursor])
+            cursor += 1
+            if exists(u_idx):
+                uncond_ec_list.append(all_ecs[u_idx])
+                cursor += 1
+            else:
+                uncond_ec_list.append(None)
 
         return self._run_prefill_batch(
             cond_list, samples = samples, eff_rules = eff_rules,
@@ -6224,7 +7128,7 @@ class Transfusion(Module):
 
     def _prefill_uncond_histories(self, histories: list[ModalitySample], context_times: list[float], eff_rules: Tensor) -> list[PrefilledContext]:
         # strip leading 1-token [sos] / [null_text_id] so chunk 0 stays `kind='sos'` with `user_chunk_idx=None`
-        u_ecs = []
+        specs = []
         for h, c_t in zip(histories, context_times):
             h_parts, sos_arg = list(h), False
             if h_parts and is_int_tensor(h_parts[0]) and h_parts[0].numel() > 0:
@@ -6232,11 +7136,12 @@ class Transfusion(Module):
                 if int(lead[0].item()) in (self.sos_id, self.null_text_id):
                     sos_arg = int(lead[0].item())
                     h_parts = [lead[1:], *h_parts[1:]] if lead.numel() > 1 else h_parts[1:]
-            u_ecs.append(self._embed_chunked_parts(
-                h_parts, prepend_sos = sos_arg,
+            specs.append((h_parts, dict(
+                prepend_sos = sos_arg,
                 context_time = c_t, null_text = False, run_encoders = False,
                 skip_non_attended_learned = True, rules_cpu = eff_rules
-            ))
+            )))
+        u_ecs = self._embed_chunked_parts_batch(specs)
         return self._run_prefill_batch(u_ecs, samples = histories, eff_rules = eff_rules, context_times = context_times)
 
     @torch.no_grad()
@@ -6245,7 +7150,7 @@ class Transfusion(Module):
     def extend_prefill_many(
         self,
         prefilled_list: list[PrefilledContext],
-        prompts: list[SamplePrompt] | None = None,
+        prompts: list[SamplePrompt] | ModalityBatch | None = None,
         *,
         force_modality_at_start: ModalityKey | tuple[ModalityKey, tuple[int, ...]] | None = None,
         cache_uncond: bool | list[bool] | None = None,
@@ -6257,6 +7162,9 @@ class Transfusion(Module):
     ) -> list[PrefilledContext]:
         """ incrementally extend a batch of `PrefilledContext`s in one batched forward pass """
 
+        if isinstance(prompts, ModalityBatch):
+            prompts = prompts.unbind()
+
         n = len(prefilled_list)
         if n == 0:
             return []
@@ -6266,7 +7174,7 @@ class Transfusion(Module):
         cu_list = normalize_batch_arg(cache_uncond, n, 'cache_uncond')
         open_list = normalize_batch_arg(open_last_discrete, n, 'open_last_discrete')
         shape_list = normalize_batch_arg(open_discrete_shape, n, 'open_discrete_shape')
-        forced_id, _, forced_tokens, _ = self._resolve_forced_tokens(force_modality_at_start)
+        forced_id, _, forced_tokens, _ = self._resolve_forced_tokens(force_modality_at_start, device = torch.device('cpu'))
 
         eff_rules = self._effective_attn_rules_cpu(attn_rules)
         out: list[PrefilledContext | None] = list(prefilled_list)
@@ -6291,16 +7199,6 @@ class Transfusion(Module):
         def append_forced(parts: list[Any]) -> list[Any]:
             return [*parts, forced_tokens] if exists(forced_tokens) else parts
 
-        def prep_u_prompt(ctx: PrefilledContext, u_prompt, is_open: bool, open_sh: tuple[int, ...] | None) -> tuple[EmbeddedChunks, ModalitySample]:
-            u_extra = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema)
-            u_ec = self._embed_chunked_parts(u_extra, null_text = False, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh))
-            u_base = (
-                ctx.uncond_sample if exists(ctx.uncond_sample) else
-                ctx.sample if not exists(ctx.uncond) else
-                [null_text_tokens(it, self.null_text_id) for it in ctx.sample]
-            )
-            return u_ec, concat_contiguous_text([*u_base, *append_forced(u_extra)])
-
         def advance_ctx_rot(ctx: PrefilledContext, new_rot: int, parts: list[Any], *, sync_uncond: bool) -> PrefilledContext:
             delta = new_rot - ctx.tokens_seen
             return replace(
@@ -6314,20 +7212,42 @@ class Transfusion(Module):
                 )
             )
 
-        for ind, (ctx, prompt, u_prompt, cu, is_open, open_sh) in enumerate(zip(prefilled_list, p_list, u_list, cu_list, open_list, shape_list)):
-            extra_parts = self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema) if exists(prompt) else []
-            cond = self._embed_chunked_parts(extra_parts, null_text = False, **embed_kw_for(ctx, is_open, open_sh)) if (extra_parts or exists(forced_id)) else None
+        extra_parts_list = [
+            self.prepare_prompt_parts(prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema, _frame_on_cpu = True) if exists(prompt) else []
+            for prompt, is_open, open_sh in zip(p_list, open_list, shape_list)
+        ]
+
+        cond_spec_map: dict[int, int] = {}
+        cond_specs: list[tuple[list[Any], dict]] = []
+        for ind, (ctx, extra_parts, is_open, open_sh) in enumerate(zip(prefilled_list, extra_parts_list, open_list, shape_list)):
+            if extra_parts or exists(forced_id):
+                cond_spec_map[ind] = len(cond_specs)
+                cond_specs.append((extra_parts, dict(null_text = False, **embed_kw_for(ctx, is_open, open_sh))))
+        cond_ecs_batch = self._embed_chunked_parts_batch(cond_specs)
+
+        u_specs: list[tuple[list[Any], dict]] = []
+        u_empty_jobs: list[tuple[int, int, PrefilledContext, ModalitySample]] = []
+        u_active_spec_idx: list[int | None] = []
+        raw_full_extras: list[list[Any]] = []
+        active_ctxs_for_samples: list[PrefilledContext] = []
+
+        for ind, (ctx, extra_parts, u_prompt, cu, is_open, open_sh) in enumerate(zip(prefilled_list, extra_parts_list, u_list, cu_list, open_list, shape_list)):
+            cond = cond_ecs_batch[cond_spec_map[ind]] if ind in cond_spec_map else None
 
             if not exists(cond) or cond.tokens.shape[0] == 0:
                 if exists(cond) and cond.next_rot != ctx.tokens_seen:
-                    out[ind] = advance_ctx_rot(ctx, int(cond.next_rot), extra_parts, sync_uncond = not exists(u_prompt))
+                    out[ind] = advance_ctx_rot(ctx, int(cond.next_rot), self._move_text_items_to_device(extra_parts, self.device), sync_uncond = not exists(u_prompt))
                 if exists(u_prompt):
-                    u_ec, u_samp = prep_u_prompt(out[ind], u_prompt, is_open, open_sh)
+                    u_extra = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema, _frame_on_cpu = True)
                     u_pre = out[ind].as_uncond_prefix()
-                    if u_ec.tokens.shape[0] > 0:
-                        uncond_only.append((ind, u_pre, u_ec, u_samp))
-                    elif u_ec.next_rot != u_pre.tokens_seen:
-                        out[ind] = out[ind].with_uncond(replace(u_pre, tokens_seen = int(u_ec.next_rot)), u_samp)
+                    u_base = (
+                        out[ind].uncond_sample if exists(out[ind].uncond_sample) else
+                        out[ind].sample if not exists(out[ind].uncond) else
+                        [null_text_tokens(it, self.null_text_id) for it in out[ind].sample]
+                    )
+                    u_samp = self._move_text_items_to_device(concat_contiguous_text([*u_base, *append_forced(u_extra)]), self.device)
+                    u_empty_jobs.append((ind, len(u_specs), u_pre, u_samp))
+                    u_specs.append((u_extra, dict(null_text = False, **embed_kw_for(u_pre, is_open, open_sh))))
                 elif cu is True and not exists(out[ind].uncond):
                     need_fresh_uncond.append(ind)
                 continue
@@ -6338,21 +7258,57 @@ class Transfusion(Module):
 
             full_extra = append_forced(extra_parts)
             if exists(u_prompt):
-                uncond_ec, u_sample = prep_u_prompt(ctx, u_prompt, is_open, open_sh)
+                u_extra = self.prepare_prompt_parts(u_prompt, open_last_discrete = is_open, open_discrete_shape = open_sh, attn_rules = attn_rules, schema = schema, _frame_on_cpu = True)
+                u_base = (
+                    ctx.uncond_sample if exists(ctx.uncond_sample) else
+                    ctx.sample if not exists(ctx.uncond) else
+                    [null_text_tokens(it, self.null_text_id) for it in ctx.sample]
+                )
+                u_sample = self._move_text_items_to_device(concat_contiguous_text([*u_base, *append_forced(u_extra)]), self.device)
+                u_active_spec_idx.append(len(u_specs))
+                u_specs.append((u_extra, dict(null_text = False, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh))))
             else:
-                uncond_ec = self._embed_chunked_parts(extra_parts, null_text = True, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh)) if extend_uncond else None
+                if extend_uncond:
+                    u_active_spec_idx.append(len(u_specs))
+                    u_specs.append((extra_parts, dict(null_text = True, **embed_kw_for(ctx.as_uncond_prefix(), is_open, open_sh))))
+                else:
+                    u_active_spec_idx.append(None)
                 u_sample = (
-                    concat_contiguous_text([*ctx.uncond_sample, *(null_text_tokens(it, self.null_text_id) for it in full_extra)])
+                    self._move_text_items_to_device(concat_contiguous_text([*ctx.uncond_sample, *(null_text_tokens(it, self.null_text_id) for it in full_extra)]), self.device)
                     if exists(ctx.uncond_sample) else None
                 )
 
             active_idx.append(ind)
             active_ctx.append(ctx)
             cond_list.append(cond)
-            samples.append(concat_contiguous_text([*ctx.sample, *full_extra]))
+            raw_full_extras.append(concat_contiguous_text(full_extra))
+            active_ctxs_for_samples.append(ctx)
             ctx_times.append(ctx.context_time)
-            uncond_ec_list.append(uncond_ec)
             uncond_samples.append(u_sample)
+
+        if raw_full_extras:
+            moved_extras = self._move_text_items_batch(raw_full_extras, self.device)
+            for ctx, extra_dev in zip(active_ctxs_for_samples, moved_extras):
+                base = ctx.sample
+                if (
+                    base and extra_dev
+                    and is_int_tensor(base[-1]) and is_int_tensor(extra_dev[0])
+                    and not any(isinstance(m, Chunk) for m in base)
+                    and not any(isinstance(m, Chunk) for m in extra_dev)
+                ):
+                    seam = cat((base[-1].to(self.device), extra_dev[0]), dim = 0)
+                    samples.append([*base[:-1], seam, *extra_dev[1:]])
+                else:
+                    samples.append([*base, *extra_dev])
+
+        u_ecs_batch = self._embed_chunked_parts_batch(u_specs)
+        for ind, u_si, u_pre, u_samp in u_empty_jobs:
+            u_ec = u_ecs_batch[u_si]
+            if u_ec.tokens.shape[0] > 0:
+                uncond_only.append((ind, u_pre, u_ec, u_samp))
+            elif u_ec.next_rot != u_pre.tokens_seen:
+                out[ind] = out[ind].with_uncond(replace(u_pre, tokens_seen = int(u_ec.next_rot)), u_samp)
+        uncond_ec_list = [u_ecs_batch[u_si] if exists(u_si) else None for u_si in u_active_spec_idx]
 
         if active_idx:
             extended = self._run_prefill_batch(
@@ -6457,8 +7413,8 @@ class Transfusion(Module):
 
         if not exists(prefilled):
             if not exists(times):
-                max_cont = max((sum(self._is_continuous_item(it) for it in s) for s in batch_samples), default = 0)
-                times = torch.full((batch, max_cont), context_time, device = device) if max_cont > 0 else None
+                has_cont = any(self._is_continuous_item(it) for s in batch_samples for it in s)
+                times = tensor(context_time, device = device) if has_cont else None
 
             return self.forward(
                 batch_samples, times = times, return_loss = False, return_learned_tokens = True,
@@ -6484,22 +7440,33 @@ class Transfusion(Module):
         max_prefix_len = max(ctx.seq_len for ctx in prefilled_list)
         max_chunks, max_suf_len = 1, 0
 
+        suf_specs = []
         for b, (sample, ctx) in enumerate(zip(batch_samples, prefilled_list)):
             prev_metas = list(ctx.chunk_metas)
-            ec = self._embed_chunked_parts(
-                sample, prepend_sos = False, context_time = context_time,
+            suf_specs.append((sample, dict(
+                prepend_sos = False, context_time = context_time,
                 cont_times = times_dev[b] if exists(times_dev) else None,
                 run_encoders = encode_modalities, start_chunk_id = len(prev_metas),
                 start_user_idx = sum(exists(m.user_chunk_idx) for m in prev_metas),
                 start_rot = ctx.tokens_seen, skip_non_attended_learned = False,
                 rules_cpu = eff_rules, user_chunk_mask = user_masks[b],
                 prefix_metas = prev_metas
-            )
+            )))
+        suf_ecs = self._embed_chunked_parts_batch(suf_specs)
+        local_attn_cache: dict[tuple, Tensor] = {}
 
+        for b, (ec, ctx) in enumerate(zip(suf_ecs, prefilled_list)):
+            prev_metas = list(ctx.chunk_metas)
             all_metas = [*prev_metas, *ec.metas]
-            chunk_attn = build_sample_chunk_attn(
-                all_metas, eff_rules, self.attn_mod_key_to_id, self._attn_cross_levels, user_chunk_mask = user_masks[b]
-            )
+            can_cache_attn = not exists(user_masks[b]) and all(not exists(m.spec) or m.spec.is_empty() for m in all_metas)
+            a_key = tuple((m.attn_mod_id, m.kind, m.not_attended, exists(m.user_chunk_idx)) for m in all_metas) if can_cache_attn else None
+            chunk_attn = local_attn_cache.get(a_key) if can_cache_attn else None
+            if not exists(chunk_attn):
+                chunk_attn = build_sample_chunk_attn(
+                    all_metas, eff_rules, self.attn_mod_key_to_id, self._attn_cross_levels, user_chunk_mask = user_masks[b]
+                )
+                if can_cache_attn:
+                    local_attn_cache[a_key] = chunk_attn
             all_rot_ends = [*ctx.chunk_rot_ends, *ec.rot_ends]
             max_chunks = max(max_chunks, len(all_metas))
 
@@ -6510,17 +7477,19 @@ class Transfusion(Module):
             ]
             p_rots = resolve_p_stream_rotary(p_entries, chunk_attn, all_rot_ends, device = device, fixed_starts = ec.p_fixed_starts)
 
-            p_embs, p_cids, p_roles, p_exps, p_no_pos_q, p_no_pos_k = ([] for _ in range(6))
+            p_embs, p_cids, p_roles, p_exps, p_exps_cpu, p_no_pos_q, p_no_pos_k = ([] for _ in range(7))
             sample_token_locs = list(ec.c_token_locs)
             p_cur = ec.tokens.shape[0]
 
             for cid, token_key, k_len, custom_embed in ordered_p_chunks:
                 meta = all_metas[cid]
                 p_role = chunk_token_role('learned', self_attn_rule(eff_rules, meta.attn_mod_id), meta.not_attended)
+                p_exp_id = self.attn_mod_to_expert[meta.attn_mod_id]
                 p_embs.append(self.get_learned_token_embed(token_key, custom_embed))
                 p_cids.append(torch.full((k_len,), cid, device = device, dtype = torch.long))
                 p_roles.append(torch.full((k_len,), p_role, device = device, dtype = torch.long))
-                p_exps.append(torch.full((k_len,), self.attn_mod_to_expert[meta.attn_mod_id], device = device, dtype = torch.long))
+                p_exps.append(torch.full((k_len,), p_exp_id, device = device, dtype = torch.long))
+                p_exps_cpu.append(torch.full((k_len,), p_exp_id, dtype = torch.int64))
                 p_no_pos_q.append(torch.full((k_len,), chunk_no_pos_flags(meta, self.attn_mod_without_pos)[0], device = device, dtype = torch.bool))
                 p_no_pos_k.append(torch.full((k_len,), chunk_needs_no_pos_k(meta, cid, chunk_attn, self.attn_mod_without_pos), device = device, dtype = torch.bool))
                 sample_token_locs.append((cid, p_cur, p_cur + k_len, token_key))
@@ -6539,16 +7508,21 @@ class Transfusion(Module):
                 suf_cids = cat((ec.chunk_ids, *p_cids), dim = 0)
                 suf_roles = cat((ec.roles, *p_roles), dim = 0)
                 suf_exps = cat((ec.expert_ids, *p_exps), dim = 0)
+                suf_exps_cpu = cat((ec.expert_ids_cpu, *p_exps_cpu), dim = 0) if exists(ec.expert_ids_cpu) else None
                 suf_no_pos_q = cat((ec.no_pos_q, *p_no_pos_q), dim = 0)
                 suf_no_pos_k = cat((ec.no_pos_k, *p_no_pos_k), dim = 0)
             else:
-                suf_toks, suf_times, suf_is_mod, suf_rot, suf_cids, suf_roles, suf_exps, suf_no_pos_q, suf_no_pos_k = (
-                    ec.tokens, ec.times, ec.is_mod, ec.rot_pos, ec.chunk_ids, ec.roles, ec.expert_ids, ec.no_pos_q, ec.no_pos_k
+                suf_toks, suf_times, suf_is_mod, suf_rot, suf_cids, suf_roles, suf_exps, suf_exps_cpu, suf_no_pos_q, suf_no_pos_k = (
+                    ec.tokens, ec.times, ec.is_mod, ec.rot_pos, ec.chunk_ids, ec.roles, ec.expert_ids, ec.expert_ids_cpu, ec.no_pos_q, ec.no_pos_k
                 )
 
             max_suf_len = max(max_suf_len, suf_toks.shape[0])
             per_sample_data.append((
-                _ChunkedRow(suf_toks, suf_times, suf_is_mod, suf_rot, suf_cids, suf_roles, suf_exps, suf_no_pos_q, suf_no_pos_k, chunk_attn, ctx),
+                _ChunkedRow(
+                    suf_toks, suf_times, suf_is_mod, suf_rot, suf_cids, suf_roles, suf_exps,
+                    suf_no_pos_q, suf_no_pos_k, chunk_attn, ctx, suf_exps_cpu, ec.slot_spans,
+                    ec.has_no_pos_q or bool(p_embs), ec.has_no_pos_k or bool(p_embs)
+                ),
                 sample_token_locs
             ))
 
@@ -7049,22 +8023,30 @@ class Transfusion(Module):
         prefilled_indices = [i for i, ctx in enumerate(prefilled_list) if exists(ctx)]
 
         if prefilled_indices:
-            ext_ctxs = self.extend_prefill_many(
-                [prefilled_list[i] for i in prefilled_indices],
-                [prompts[i] for i in prefilled_indices],
-                force_modality_at_start = force_modality_at_start,
-                cache_uncond = [
-                    use_cfg and exists(prefilled_list[i].uncond) and (exists(prompts[i]) or not exists(uncond_prompts_list[i]))
-                    for i in prefilled_indices
-                ],
-                uncond_prompts = [
-                    uncond_prompts_list[i] if exists(prompts[i]) else None
-                    for i in prefilled_indices
-                ] if use_cfg else None,
-                open_last_discrete = [open_flags[i] for i in prefilled_indices],
-                open_discrete_shape = [open_shapes[i] for i in prefilled_indices],
-                schema = schema
+            need_extend = (
+                exists(force_modality_at_start)
+                or any(exists(prompts[i]) for i in prefilled_indices)
+                or (use_cfg and any(exists(uncond_prompts_list[i]) or exists(prefilled_list[i].uncond) for i in prefilled_indices))
             )
+            if not need_extend:
+                ext_ctxs = [prefilled_list[i] for i in prefilled_indices]
+            else:
+                ext_ctxs = self.extend_prefill_many(
+                    [prefilled_list[i] for i in prefilled_indices],
+                    [prompts[i] for i in prefilled_indices],
+                    force_modality_at_start = force_modality_at_start,
+                    cache_uncond = [
+                        use_cfg and exists(prefilled_list[i].uncond) and (exists(prompts[i]) or not exists(uncond_prompts_list[i]))
+                        for i in prefilled_indices
+                    ],
+                    uncond_prompts = [
+                        uncond_prompts_list[i] if exists(prompts[i]) else None
+                        for i in prefilled_indices
+                    ] if use_cfg else None,
+                    open_last_discrete = [open_flags[i] for i in prefilled_indices],
+                    open_discrete_shape = [open_shapes[i] for i in prefilled_indices],
+                    schema = schema
+                )
 
             standalone_u = []
             for ind, ctx_ext in zip(prefilled_indices, ext_ctxs):
@@ -7191,21 +8173,27 @@ class Transfusion(Module):
         # `None` and raw prompts (tensors / tuples) become a batch of one
         # a list is kept as-is: a list of raw prompts is a batch of prompts, a list of lists is a batch of samples
 
-        if not exists(prompts):
-            if isinstance(prefilled, list):
-                prompts = [None] * len(prefilled)
-            else:
-                prompts = [None]
+        # `None`, `ModalityBatch`, and raw prompts (tensors / tuples) become a batch
+
+        is_modality_batch = isinstance(prompts, ModalityBatch)
+        if is_modality_batch:
+            batch_size = prompts.batch_size
+        elif not exists(prompts):
+            prompts = [None] * len(prefilled) if isinstance(prefilled, list) else [None]
+            batch_size = len(prompts)
         elif not isinstance(prompts, list):
             prompts = [prompts]
+            batch_size = 1
+        else:
+            batch_size = len(prompts)
 
-        if len(prompts) == 0:
+        if batch_size == 0:
             return ([], []) if return_prefilled else []
 
-        prefilled_list: list[PrefilledContext | None] = normalize_batch_arg(prefilled, len(prompts), 'prefilled')
+        prefilled_list: list[PrefilledContext | None] = normalize_batch_arg(prefilled, batch_size, 'prefilled')
         active_schema = resolve_active_schema(self, schema = schema, codecs = codecs)
 
-        if not exists(_step_control) and not exists(force_modality_at_start):
+        if not exists(_step_control) and not exists(force_modality_at_start) and not is_modality_batch:
             output_modality = infer_output_modality(
                 self, prompts,
                 output_modality = output_modality,
@@ -7216,10 +8204,11 @@ class Transfusion(Module):
 
         # targeted output_modality / modality sequence / inline Generate(...) templates
 
-        if not exists(_step_control) and (exists(output_modality) or any(_has_inline_generate(p) for p in prompts)):
+        has_inline_gen = _has_inline_generate(prompts) if is_modality_batch else any(_has_inline_generate(p) for p in prompts)
+        if not exists(_step_control) and (exists(output_modality) or has_inline_gen):
             assert not exists(force_modality_at_start), 'cannot pass both `output_modality` / `Generate(...)` and `force_modality_at_start`'
             assert not return_without_prompt, 'cannot combine `output_modality` / `Generate(...)` with `return_without_prompt = True`'
-            uncond_prompts_list = normalize_batch_arg(uncond_prompts, len(prompts), 'uncond_prompts')
+            uncond_prompts_list = normalize_batch_arg(uncond_prompts, batch_size, 'uncond_prompts')
             return run_sampling_program(
                 self, prompts,
                 output_modality = output_modality,
@@ -7246,6 +8235,9 @@ class Transfusion(Module):
                 schema = active_schema,
                 return_prefilled = return_prefilled,
             )
+
+        if is_modality_batch:
+            prompts = prompts.unbind()
 
         if self.num_text_tokens == 0 and self.num_discrete_modalities == 0:
             assert not return_prefilled, '`return_prefilled` is not supported when `num_text_tokens == 0` and `num_discrete_modalities == 0`'
@@ -7337,7 +8329,7 @@ class Transfusion(Module):
             enter_modality(state, curr_modality_id, modality_shape)
             return True
 
-        def maybe_transition_to_discrete(state, last_token_id = None):
+        def maybe_transition_to_discrete(state, last_token_id = None, *, from_prompt: bool = False):
             f_id = None if state.forced_consumed else forced_modality_id
             f_shape = None if state.forced_consumed else forced_modality_shape
             transition = get_discrete_modality_transition(
@@ -7360,7 +8352,7 @@ class Transfusion(Module):
             state.needs_finalize_discrete = False
             dmod_attn_id = self.attn_mod_key_to_id[key]
             already_in_forced = (
-                not exists(last_token_id)
+                (from_prompt or not exists(last_token_id))
                 and exists(state.cache_mod_ids) and state.cache_mod_ids.numel() > 0
                 and int(state.cache_mod_ids[-1].item()) == dmod_attn_id
             )
@@ -7369,11 +8361,13 @@ class Transfusion(Module):
             state.phase = 'discrete'
             return True
 
-        def close_modality(state: _SamplingState, close_id: int) -> Tensor:
-            close_tok = tensor([close_id], device = device, dtype = torch.long)
+        def close_modality(state: _SamplingState, close_id: int, close_tok: Tensor | None = None) -> Tensor:
+            if not exists(close_tok):
+                close_tok = tensor([close_id], device = device, dtype = torch.long)
             state.curr_seq = close_tok
             state.sample.append(close_tok)
             state.last_token = close_tok
+            state.last_token_id = int(close_id)
             state.needs_commit_last_token = True
             state.num_modalities += 1
             state.has_text_content = False
@@ -7423,6 +8417,7 @@ class Transfusion(Module):
 
             state.discrete_tokens.append(token_id - dmod.token_offset)
             state.last_token = token
+            state.last_token_id = int(token_id)
             state.needs_commit_last_token = True
 
             reached_target = exists(state.discrete_target_len) and len(state.discrete_tokens) >= state.discrete_target_len
@@ -7434,15 +8429,16 @@ class Transfusion(Module):
                 else:
                     state.needs_finalize_discrete = True
 
-        def push_text_token(state, token):
+        def push_text_token(state, token, token_id: int | None = None):
             state.curr_seq = append_text_token(state.sample, token)
             state.last_token = token
+            state.last_token_id = int(token_id) if exists(token_id) else None
             state.needs_commit_last_token = True
             state.num_tokens += 1
 
         def commit_meta_token(state, token, token_id, pbar = None):
             slot, som_id = _step_control.predict_meta_for
-            push_text_token(state, token)
+            push_text_token(state, token, token_id)
             state.meta_tokens += 1
 
             if exists(pbar):
@@ -7476,7 +8472,7 @@ class Transfusion(Module):
                     state.phase = 'done'
                     return
                 if token_id in _step_control.text_allowed_openers:
-                    push_text_token(state, token)
+                    push_text_token(state, token, token_id)
                     opener_key = (
                         self.continuous_id_to_key[self._som_id_to_slot[token_id]] if token_id in self._som_id_to_slot else
                         self.sod_id_to_key.get(token_id)
@@ -7487,7 +8483,7 @@ class Transfusion(Module):
                     state.phase = 'done'
                     return
 
-            push_text_token(state, token)
+            push_text_token(state, token, token_id)
             state.num_text_tokens += 1
 
             if token_id < self.num_text_tokens:
@@ -7543,11 +8539,14 @@ class Transfusion(Module):
         for state in states:
             if state.phase in ('done', 'discrete'):
                 continue
-            if exists(_step_control) and exists(_step_control.predict_meta_for) and state.curr_seq.numel() > 0 and int(state.curr_seq[-1].item()) == self.meta_id:
-                state.phase = 'meta'
-                continue
-            if not maybe_transition_to_modality(state):
-                maybe_transition_to_discrete(state)
+            init_tid = state.last_token_id
+            if exists(_step_control) and exists(_step_control.predict_meta_for) and state.curr_seq.numel() > 0:
+                tail_id = init_tid if exists(init_tid) else int(state.curr_seq[-1].item())
+                if tail_id == self.meta_id:
+                    state.phase = 'meta'
+                    continue
+            if not maybe_transition_to_modality(state, last_token_id = init_tid):
+                maybe_transition_to_discrete(state, last_token_id = init_tid, from_prompt = True)
 
         ar_init_states = [(ind, state) for ind, state in enumerate(states) if state.phase in ('text', 'discrete', 'meta')]
 
@@ -7918,6 +8917,7 @@ class Transfusion(Module):
             # commit the final kv cache, append the sampled modality and the [eom] token
 
             cond_commit_max_len = joint_max_seq_len if keep_uncond_kv else max_seq_len
+            eom_toks = tensor([mod.eom_id for mod in mods], device = device, dtype = torch.long)
 
             for ind, (seq_len, modality_length, proj_length, state, mod) in enumerate(zip(cache_seq_lens, modality_lengths, proj_lengths, group, mods)):
                 if exists(new_kv_cache):
@@ -7942,7 +8942,7 @@ class Transfusion(Module):
                 state.num_tokens += modality_length
                 state.num_past_modalities += 1
                 state.curr_modality_id = None
-                close_tok = close_modality(state, mod.eom_id)
+                close_tok = close_modality(state, mod.eom_id, close_tok = eom_toks[ind : ind + 1])
 
                 if keep_uncond_kv:
                     state.uncond_state = _SamplingState.from_prefilled_modality(
@@ -8083,6 +9083,217 @@ class Transfusion(Module):
             show_pbar = show_pbar,
             **kwargs
         )
+
+    def _get_rollout_plan(
+        self,
+        batch: int,
+        horizon: int,
+        prefix_len: int,
+        c_mod: ModalityInfo,
+        g_mod: ModalityInfo,
+        c_shape: tuple[int, ...],
+        g_shape: tuple[int, ...],
+        ln_c: int,
+        ln_g: int,
+        modality_steps: int,
+        device: torch.device,
+        dtype: torch.dtype
+    ) -> _RolloutPlan:
+        key = (
+            batch, horizon, prefix_len, c_mod.modality_type, g_mod.modality_type,
+            c_shape, g_shape, ln_c, ln_g, modality_steps, device, dtype,
+        )
+
+        def build() -> _RolloutPlan:
+            c_key = self.continuous_id_to_key[c_mod.modality_type]
+            g_key = self.continuous_id_to_key[g_mod.modality_type]
+            e_c = self.attn_mod_to_expert[self.attn_mod_key_to_id[c_key]]
+            e_g = self.attn_mod_to_expert[self.attn_mod_key_to_id[g_key]]
+
+            mc, sc, somc, eomc = get_cached_meta_tokens(self, device, join([*map(str, c_shape)], ','), c_mod.modality_type)
+            mg, sg, somg, eomg = get_cached_meta_tokens(self, device, join([*map(str, g_shape)], ','), g_mod.modality_type)
+            pref_c_ids = cat((mc, sc, somc))
+            mid_cg_ids = cat((eomc, mg, sg, somg))
+            la_p, l_mid = int(pref_c_ids.numel()), int(mid_cg_ids.numel())
+
+            step0_len = la_p + ln_c + l_mid
+            stepk_len = ln_g + 1 + step0_len
+
+            exp0_cpu = tensor([0] * la_p + [e_c] * ln_c + [0] * l_mid, dtype = torch.int64).unsqueeze(0).expand(batch, -1)
+            expk_cpu = tensor([e_g] * ln_g + [0] * (1 + la_p) + [e_c] * ln_c + [0] * l_mid, dtype = torch.int64).unsqueeze(0).expand(batch, -1)
+            route0 = build_expert_route(None, self.num_experts, ids_cpu = exp0_cpu, device = device) if self.num_experts > 1 else None
+            routek = build_expert_route(None, self.num_experts, ids_cpu = expk_cpu, device = device) if self.num_experts > 1 else None
+            route_g = ExpertRoute.for_single(e_g, batch, ln_g) if self.num_experts > 1 else None
+
+            t_one = tensor([1.0], device = device, dtype = dtype)
+            slot0_cpu = torch.zeros((batch, step0_len), dtype = torch.int64)
+            slot0_cpu[:, la_p : la_p + ln_c] = 1
+            stc0 = build_chunked_slot_time_cond(slot0_cpu, t_one, device)
+
+            slotk_cpu = torch.zeros((batch, stepk_len), dtype = torch.int64)
+            slotk_cpu[:, :ln_g] = 1
+            slotk_cpu[:, ln_g + 1 + la_p : ln_g + 1 + la_p + ln_c] = 1
+            stck = build_chunked_slot_time_cond(slotk_cpu, t_one, device)
+
+            # causal mask within each step + bidirectional self-attention within multi-token modalities
+            tril0 = torch.ones((step0_len, step0_len), device = device, dtype = torch.bool).tril_()
+            tril0[la_p : la_p + ln_c, la_p : la_p + ln_c] = True
+            trilk = torch.ones((stepk_len, stepk_len), device = device, dtype = torch.bool).tril_()
+            trilk[:ln_g, :ln_g] = True
+            trilk[ln_g + 1 + la_p : ln_g + 1 + la_p + ln_c, ln_g + 1 + la_p : ln_g + 1 + la_p + ln_c] = True
+
+            masks, pos = [], prefix_len
+            for h in range(horizon):
+                bl, tril = (step0_len, tril0) if h == 0 else (stepk_len, trilk)
+                m = cat((torch.ones((bl, pos), device = device, dtype = torch.bool), tril), dim = -1)
+                masks.append(m.unsqueeze(0).expand(batch, -1, -1))
+                pos += bl
+
+            rot0_rel = tensor([*range(la_p), *[la_p] * ln_c, *range(la_p + 1, la_p + 1 + l_mid)], device = device, dtype = torch.long)
+            rot0_adv = la_p + 1 + l_mid
+            rotk_rel = tensor([*[0] * ln_g, 1, *range(2, 2 + la_p), *[2 + la_p] * ln_c, *range(3 + la_p, 3 + la_p + l_mid)], device = device, dtype = torch.long)
+            rotk_adv = 2 + rot0_adv
+            ts = torch.linspace(0., 1., modality_steps, device = device, dtype = dtype)
+
+            return _RolloutPlan(
+                pref_c_ids = pref_c_ids, mid_cg_ids = mid_cg_ids, eomg = eomg,
+                step0_len = step0_len, stepk_len = stepk_len,
+                route0 = route0, routek = routek, route_g = route_g,
+                stc0 = stc0, stck = stck, masks = tuple(masks),
+                rot0_rel = rot0_rel, rot0_adv = rot0_adv,
+                rotk_rel = rotk_rel, rotk_adv = rotk_adv,
+                ts = ts,
+            )
+
+        return get_lru_cache(self, '_rollout_plan_cache', max_size = 16).get_or_build(key, build)
+
+    @torch.no_grad()
+    def _rollout_continuous_kv(
+        self,
+        ctxs: list[PrefilledContext],
+        cond_key: ModalityKey,
+        cond_latents: Tensor,
+        gen_key: ModalityKey,
+        gen_shape: tuple[int, ...],
+        *,
+        modality_steps: int,
+        init_modality_noise: Tensor | None = None,
+        return_unprocessed_modalities: bool = True,
+    ) -> Tensor:
+        """ Fast fused KV-workspace rollout used transparently by `sample_many` for uniform continuous rollouts. """
+        device, dtype = self.device, self.zero.dtype
+        batch, horizon = cond_latents.shape[0], cond_latents.shape[1]
+        prefix_len, tokens_seen = ctxs[0].seq_len, ctxs[0].tokens_seen
+
+        c_mod = self.get_modality_info(cond_key)
+        g_mod = self.get_modality_info(gen_key)
+        cond = cond_latents.to(device = device, dtype = dtype)
+        c_shape = tuple(cond.shape[3:]) if c_mod.channel_first_latent else tuple(cond.shape[2:-1])
+
+        def run_codec(fn, x: Tensor) -> Tensor:
+            with temp_eval(fn):
+                if self.modality_encoder_decoder_requires_batch_dim:
+                    return fn(x)
+                return stack([fn(t) for t in x.unbind(0)])
+
+        c_flat = cond.reshape(batch * horizon, *cond.shape[2:])
+        if exists(c_mod.encoder):
+            c_flat = run_codec(c_mod.encoder, c_flat)
+            c_shape = tuple(c_flat.shape[2:]) if c_mod.channel_first_latent else tuple(c_flat.shape[1:-1])
+        if exists(c_mod.normalizer):
+            c_flat = apply_latent_normalizer(c_mod.normalizer, c_flat, c_mod.channel_first_latent, batched = True)
+
+        c_proj = c_mod.latent_to_model(c_flat)
+        c_proj_shape = tuple(c_proj.shape[1:-1])
+        ln_c = math.prod(c_proj_shape)
+        c_embs = c_proj.reshape(batch, horizon, ln_c, self.dim)
+        if exists(c_mod.pos_emb_mlp) and len(c_proj_shape) > 0:
+            c_embs = c_embs + c_mod.pos_emb_mlp(tensor(c_proj_shape, device = device), flatten = True)
+
+        g_proj_shape = self._proj_shape_for_latent_shape(g_mod, gen_shape)
+        ln_g = math.prod(g_proj_shape)
+        g_lat_len = math.prod(gen_shape)
+        pos_emb_g = g_mod.pos_emb_mlp(tensor(g_proj_shape, device = device), flatten = True) if (exists(g_mod.pos_emb_mlp) and len(g_proj_shape) > 0) else None
+
+        plan = self._get_rollout_plan(batch, horizon, prefix_len, c_mod, g_mod, c_shape, gen_shape, ln_c, ln_g, modality_steps, device, dtype)
+        emb_pref_c = self.text_embed(plan.pref_c_ids).unsqueeze(0).expand(batch, -1, -1)
+        emb_mid_cg = self.text_embed(plan.mid_cg_ids).unsqueeze(0).expand(batch, -1, -1)
+        emb_eom_g = self.text_embed(plan.eomg).unsqueeze(0).expand(batch, -1, -1)
+
+        init_caches = _stack_prefilled_caches(ctxs, device)
+        num_layers, _, _, num_heads, _, dim_head = init_caches.shape
+        max_ws_len = prefix_len + plan.step0_len + (horizon - 1) * plan.stepk_len + ln_g
+        ws = torch.empty((num_layers, 2, batch, num_heads, max_ws_len, dim_head), device = device, dtype = dtype)
+        ws[..., :prefix_len, :].copy_(init_caches)
+
+        total_rot = plan.rot0_adv + (horizon - 1) * plan.rotk_adv + 1
+        all_rot = self.rotary_emb(torch.arange(tokens_seen, tokens_seen + total_rot, device = device))
+        dt = plan.ts[1] - plan.ts[0]
+
+        def embed_gen(z_flat: Tensor) -> Tensor:
+            raw = g_mod.latent_to_model(unflatten_latent(z_flat, g_mod, gen_shape)).reshape(batch, ln_g, self.dim)
+            return (raw + pos_emb_g) if exists(pos_emb_g) else raw
+
+        cur_pos, rot_cur = prefix_len, 0
+        prev_g_emb: Tensor | None = None
+        preds: list[Tensor] = []
+
+        for h in range(horizon):
+            c_emb = c_embs[:, h]
+            if h == 0:
+                x_blk = cat((emb_pref_c, c_emb, emb_mid_cg), dim = 1)
+                blk_len, route_blk, stc_blk, rot_rel, rot_adv = plan.step0_len, plan.route0, plan.stc0, plan.rot0_rel, plan.rot0_adv
+            else:
+                x_blk = cat((prev_g_emb, emb_eom_g, emb_pref_c, c_emb, emb_mid_cg), dim = 1)
+                blk_len, route_blk, stc_blk, rot_rel, rot_adv = plan.stepk_len, plan.routek, plan.stck, plan.rotk_rel, plan.rotk_adv
+
+            rot_blk = all_rot[rot_cur + rot_rel].view(1, 1, blk_len, -1)
+            self.transformer(
+                x_blk,
+                decode_length = blk_len,
+                rotary_emb = rot_blk,
+                attn_mask = plan.masks[h],
+                expert_ids = route_blk,
+                slot_time_cond = stc_blk,
+                _kv_workspace = (ws, cur_pos),
+            )
+            cur_pos += blk_len
+            rot_cur += rot_adv
+
+            rot_g = all_rot[rot_cur : rot_cur + 1].view(1, 1, 1, -1).expand(-1, -1, ln_g, -1)
+            if exists(init_modality_noise):
+                z0 = self._sample_init_noise(g_mod, gen_shape, init_modality_noise, dtype).reshape(1, g_lat_len, g_mod.dim_latent)
+                z = z0.expand(batch, -1, -1).clone()
+            else:
+                z = stack([self._sample_init_noise(g_mod, gen_shape, None, dtype).reshape(g_lat_len, g_mod.dim_latent) for _ in range(batch)], dim = 0)
+
+            for s_i in range(modality_steps - 1):
+                emb_g = self.transformer(
+                    embed_gen(z),
+                    times = plan.ts[s_i],
+                    decode_length = ln_g,
+                    rotary_emb = rot_g,
+                    is_any_modality = True,
+                    expert_ids = plan.route_g,
+                    _kv_workspace = (ws, cur_pos),
+                )
+                out_g = flatten_latent(g_mod.model_to_latent(emb_g.reshape(batch, *g_proj_shape, self.dim)), g_mod)
+                v = clean_to_flow(out_g, z, plan.ts[s_i], self.eps) if self.model_output_clean else out_g
+                z = z + dt * v
+
+            preds.append(unflatten_latent(z, g_mod, gen_shape))
+            if h < horizon - 1:
+                prev_g_emb = embed_gen(z)
+
+        out = stack(preds, dim = 1)
+        if not return_unprocessed_modalities:
+            flat_out = out.reshape(batch * horizon, *out.shape[2:])
+            if exists(g_mod.normalizer):
+                flat_out = apply_latent_normalizer(g_mod.normalizer, flat_out, g_mod.channel_first_latent, batched = True, denormalize = True)
+            if exists(g_mod.decoder):
+                flat_out = run_codec(g_mod.decoder, flat_out)
+            out = flat_out.reshape(batch, horizon, *flat_out.shape[1:])
+        return out
 
     def mask_padding_tokens(self, text: Tensor) -> Tensor:
         mask = (text == -1) if self.ignore_index == -1 else ((text == -1) | (text == self.ignore_index))
@@ -8897,6 +10108,52 @@ class Transfusion(Module):
             separate = separate_intermediates
         )
 
+    def _build_naive_expert_route(
+        self,
+        batch: int,
+        seq_len: int,
+        noisy_len: int,
+        naive_mod_pos: list[list[tuple[int, int, int]]] | None,
+        noisy_blocks: list[list[tuple[int, int, int, int]]] | None,
+        clean_text_ids: Tensor | None,
+        clean_is_any_modality: Tensor | None,
+        device: torch.device
+    ) -> ExpertRoute | None:
+        if self.num_experts <= 1:
+            return None
+        total_len = seq_len + noisy_len
+        if batch == 0 or total_len == 0:
+            return None
+
+        cont_map = self._cont_id_to_expert_tuple
+        exp_cpu = torch.zeros((batch, total_len), dtype = torch.int64)
+        if exists(naive_mod_pos):
+            for b, mod_pos in enumerate(naive_mod_pos):
+                for mtype, off, ln in mod_pos:
+                    eid = cont_map[mtype]
+                    if eid != 0 and ln > 0:
+                        s, e = off, min(off + ln, seq_len)
+                        if e > s:
+                            exp_cpu[b, s:e] = eid
+            if noisy_len > 0 and exists(noisy_blocks):
+                for b, blocks in enumerate(noisy_blocks):
+                    mod_pos = naive_mod_pos[b]
+                    for _, z_off, ln, m_i in blocks:
+                        if ln <= 0:
+                            continue
+                        eid = cont_map[mod_pos[m_i][0]]
+                        if eid != 0:
+                            exp_cpu[b, seq_len + z_off : seq_len + z_off + ln] = eid
+
+        if not self._has_discrete_experts or not exists(clean_text_ids) or seq_len == 0:
+            return build_expert_route(None, self.num_experts, ids_cpu = exp_cpu, device = device)
+
+        exp_dev = exp_cpu.to(device)
+        disc_exp = self._token_id_to_expert[clean_text_ids.clamp(0, self._token_id_to_expert.shape[0] - 1)]
+        is_disc = (disc_exp > 0) & (~clean_is_any_modality if exists(clean_is_any_modality) else True)
+        exp_dev[:, :seq_len] = torch.where(is_disc, disc_exp, exp_dev[:, :seq_len])
+        return build_expert_route(exp_dev, self.num_experts)
+
     def _append_noisy_rotary(self, base_rotary: Tensor, noisy_blocks, noisy_len: int) -> Tensor:
         noisy_rot = torch.zeros((base_rotary.shape[0], noisy_len), device = base_rotary.device, dtype = torch.long)
         clean_len = base_rotary.shape[1]
@@ -9073,7 +10330,7 @@ class Transfusion(Module):
             not already_lowered and
             not exists(raw_cache) and
             (
-                self.has_custom_attn_rules or
+                self.has_non_default_attn_rules or
                 exists(attn_rules) or
                 exists(chunk_attn_mask) or
                 return_learned_tokens or
@@ -9619,6 +10876,7 @@ class Transfusion(Module):
 
             modality_positions = excluded_spans = None
         elif use_compiled:
+            expert_ids = plan.get_expert_route(self, build_expert_route, clean_text_ids = clean_text_ids)
             rotary_emb = plan.get_rotary_emb(self.rotary_emb, tokens_seen)
             next_tokens_seen = plan.max_rotary_pos_plus_one + tokens_seen
             compiled_kw = self._compiled_attn_kwargs(plan, tokens, excluded_spans, prep.excluded_key)
@@ -9626,6 +10884,10 @@ class Transfusion(Module):
             if exists(attn_plan):
                 modality_positions = excluded_spans = None
         else:
+            expert_ids = self._build_naive_expert_route(
+                batch, seq_len, noisy_len if use_block_causal else 0,
+                naive_mod_pos, noisy_blocks, clean_text_ids, clean_is_any_modality, device
+            )
             rotary_positions = derive_rotary_positions_from_modality_positions(seq_len, modality_positions) + tokens_seen
             next_tokens_seen = ((rotary_positions[..., -1].max() + 1).item() if (return_kv_cache and seq_len > 0 and batch > 0) else tokens_seen)
 
